@@ -115,6 +115,15 @@ export default function SupportPanel({
   >("newest");
   const [search, setSearch] = useState(initialQuery);
   const [body, setBody] = useState("");
+  const [craftedReply, setCraftedReply] = useState<{
+    reply: string;
+    summary: string;
+    reasoning: string;
+    tokens: number;
+    costUsd: number;
+    source: "ai_crafted" | "ai_draft";
+  } | null>(null);
+  const [craftBusy, setCraftBusy] = useState(false);
   const [noteBody, setNoteBody] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [notesPanelOpen, setNotesPanelOpen] = useState(true);
@@ -199,17 +208,20 @@ export default function SupportPanel({
   const loadController = useRef<AbortController | null>(null);
 
   const load = useCallback(
-    async (quiet = false) => {
+    async (quiet = false, overrideSelected?: string) => {
       if (quiet && (document.hidden || loadController.current)) return;
       loadController.current?.abort();
       const controller = new AbortController();
       loadController.current = controller;
+      const rawSelected = overrideSelected !== undefined ? overrideSelected : selected;
+      const ticketParam =
+        rawSelected && rawSelected === deletedTicketIdRef.current ? "" : rawSelected;
       try {
         const next = await readJson<Data>(
           await fetch(
             "/api/support?" +
               new URLSearchParams({
-                ticket: selected,
+                ticket: ticketParam,
                 page: String(page),
                 queue,
                 channel: channelFilter,
@@ -409,7 +421,7 @@ export default function SupportPanel({
       const logs = res.logs || [];
       const matched = preferredMessageId
         ? logs.find((l) => l.messageId === preferredMessageId)
-        : logs[0];
+        : logs.find((l) => l.operationType !== "embedding") || logs[0];
       setTokenInspectModal({
         title,
         logs,
@@ -473,6 +485,7 @@ export default function SupportPanel({
   const openTicket = (ticketId: string) => {
     setSelected(ticketId);
     setBody("");
+    setCraftedReply(null);
     setNoteBody("");
     setPendingAttachments([]);
     setActiveMacro(null);
@@ -482,9 +495,10 @@ export default function SupportPanel({
   };
 
   const closeTicket = () => {
-    if ((body.trim() || pendingAttachments.length > 0) && !confirm("Discard unsent draft?")) return;
+    if ((body.trim() || craftedReply || pendingAttachments.length > 0) && !confirm("Discard unsent draft?")) return;
     setSelected("");
     setBody("");
+    setCraftedReply(null);
     setNoteBody("");
     setPendingAttachments([]);
     setActiveMacro(null);
@@ -503,6 +517,7 @@ export default function SupportPanel({
         .replaceAll("{{customer_email}}", ticket?.customer_email || activeCustomer.email || "")
         .replaceAll("{{order_id}}", orderRef)
     );
+    setCraftedReply(null);
     const hasMacro =
       Boolean(template.macro_status) ||
       Boolean(template.macro_priority) ||
@@ -547,6 +562,7 @@ export default function SupportPanel({
       ? body.slice(0, body.length - slashMatch[0].length).trimEnd()
       : body;
     setBody(cleaned ? `${cleaned}\n${filled}` : filled);
+    setCraftedReply(null);
     const hasMacro =
       Boolean(tpl.macro_status) ||
       Boolean(tpl.macro_priority) ||
@@ -633,9 +649,10 @@ export default function SupportPanel({
         deletedTicketIdRef.current = targetTicketId ?? selected;
         setSelected("");
         setBody("");
+        setCraftedReply(null);
         setPendingAttachments([]);
       }
-      await load();
+      await load(false, result.deleted ? "" : undefined);
       if (result.deliveryError) {
         setError(result.deliveryError);
         // The message was persisted in support_messages (status='failed'), so return true for reply
@@ -657,8 +674,66 @@ export default function SupportPanel({
     }
   }
 
+  async function craftWithAi() {
+    if (!ticket) return;
+    const instruction =
+      body.trim() ||
+      (pendingAttachments.length > 0
+        ? `Politely share the attached file(s) (${pendingAttachments.map((a) => a.name).join(", ")}) with the customer.`
+        : "");
+    if (!instruction) return;
+    setCraftBusy(true);
+    setError("");
+    setNotice("");
+    try {
+      const lastIn = [...chatMessages].reverse().find((m) => m.direction === "inbound");
+      const res = await readJson<{
+        ok: boolean;
+        paraphrasedReply: string;
+        grammarFixesSummary?: string;
+        reasoning?: string;
+        usage?: { totalTokens?: number; estimatedCostUsd?: number };
+      }>(
+        await fetch("/api/support", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "ai_paraphrase_reply",
+            ticketId: ticket.id,
+            customerName:
+              activeCustomer.name ||
+              ticket.external_username ||
+              ticket.customer_name ||
+              "Customer",
+            channel: ticket.channel || "email",
+            customerQuery: cleanTicketPreviewText(
+              String(lastIn?.body || ticket.subject || ""),
+              String(ticket.subject || ""),
+            ),
+            draftResponse: instruction,
+          }),
+          signal: AbortSignal.timeout(60000),
+        }),
+      );
+      setCraftedReply({
+        reply: String(res.paraphrasedReply || "").trim(),
+        summary:
+          res.grammarFixesSummary || "Crafted by Satmi AI from your instruction.",
+        reasoning: res.reasoning || "",
+        tokens: Number(res.usage?.totalTokens || 0),
+        costUsd: Number(res.usage?.estimatedCostUsd || 0),
+        source: "ai_crafted",
+      });
+      void load(true);
+    } catch (e) {
+      setError(requestErrorMessage(e, "AI could not craft the response. Please retry."));
+    } finally {
+      setCraftBusy(false);
+    }
+  }
+
   async function send(resolve = false) {
-    if (!body.trim() && pendingAttachments.length === 0) return;
+    if (!craftedReply?.reply.trim()) return;
     const key = requestKey || crypto.randomUUID();
     setRequestKey(key);
     const attachmentPayload = pendingAttachments.map(({ name, mimeType, dataBase64 }) => ({
@@ -668,7 +743,7 @@ export default function SupportPanel({
     }));
     if (
       await act("reply", {
-        body: body.trim(),
+        body: craftedReply.reply.trim(),
         requestKey: key,
         resolve,
         ...(activeMacro?.macroStatus ? { macroStatus: activeMacro.macroStatus } : {}),
@@ -678,6 +753,7 @@ export default function SupportPanel({
       })
     ) {
       setBody("");
+      setCraftedReply(null);
       setPendingAttachments([]);
       setActiveMacro(null);
       setRequestKey("");
@@ -2001,7 +2077,16 @@ export default function SupportPanel({
                 .find((m) => m.direction === "inbound")?.body ||
               String(ticket.subject || "")
             }
-            onLoadIntoComposer={(rephrasedBody) => setBody(rephrasedBody)}
+            onLoadIntoComposer={(rephrasedBody) =>
+              setCraftedReply({
+                reply: rephrasedBody,
+                summary: "Rephrased by Satmi AI — verify and approve below to send.",
+                reasoning: "",
+                tokens: 0,
+                costUsd: 0,
+                source: "ai_draft",
+              })
+            }
             onRefreshTicket={async () => {
               await load();
             }}
@@ -2131,9 +2216,18 @@ export default function SupportPanel({
                                       size="sm"
                                       className="h-7 px-2.5 text-xs"
                                       disabled={busy}
-                                      onClick={() => setBody(visibleEmailBody(m.body))}
+                                      onClick={() =>
+                                        setCraftedReply({
+                                          reply: visibleEmailBody(m.body),
+                                          summary: "Loaded Satmi AI Draft — verify below and approve to send.",
+                                          reasoning: "",
+                                          tokens: Number(m.token_usage?.totalTokens || 0),
+                                          costUsd: Number(m.token_usage?.estimatedCostUsd || 0),
+                                          source: "ai_draft",
+                                        })
+                                      }
                                     >
-                                      <Sparkles size={12} /> Load Draft into Reply Box
+                                      <Sparkles size={12} /> Review &amp; Approve Draft
                                     </Button>
                                     <Button
                                       variant="secondary"
@@ -2570,7 +2664,102 @@ export default function SupportPanel({
                   </div>
                 )}
 
-                {/* Chat Dialogue Box (+ Left, Send Icon Right) */}
+                {/* AI-Crafted Verification Panel (Required before AI sends to customer) */}
+                {craftedReply && (
+                  <div
+                    data-testid="workspace-ai-verify-card"
+                    className="rounded-2xl border border-success/40 bg-success/5 p-3.5 space-y-2.5 shadow-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-success/15 border border-success/30 px-2.5 py-0.5 text-[11px] font-bold text-success">
+                          <Sparkles size={11} />
+                          {craftedReply.source === "ai_draft"
+                            ? "AI Draft Ready — Verify Before Sending"
+                            : "AI Crafted Reply — Verify Before Sending"}
+                        </span>
+                        {craftedReply.tokens > 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void openTicketTokenBreakdown(
+                                String(ticket.id),
+                                `#${String(ticket.ticket_number).padStart(4, "0")} · AI Decision Process`,
+                              )
+                            }
+                            className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 cursor-pointer"
+                            title="Inspect AI decision-making process and tokens consumed"
+                          >
+                            <Coins size={10} />
+                            {formatTokensCompact(craftedReply.tokens)} tok ·{" "}
+                            {formatCostUsd(craftedReply.costUsd)}
+                            <Eye size={10} />
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCraftedReply(null)}
+                        className="text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        Discard &amp; revise instruction
+                      </button>
+                    </div>
+
+                    <div className="rounded-xl border border-border bg-card px-3.5 py-2.5 text-sm leading-relaxed text-foreground whitespace-pre-wrap break-words max-h-44 overflow-y-auto">
+                      {craftedReply.reply}
+                    </div>
+
+                    {craftedReply.summary && (
+                      <p className="text-[11px] text-muted-foreground">
+                        <strong className="text-foreground">AI Note:</strong> {craftedReply.summary}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] text-muted-foreground">
+                        Want changes? Edit your instruction below and click{" "}
+                        <strong className="text-foreground">Craft with AI</strong> again.
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          data-testid="workspace-approve-resolve-btn"
+                          disabled={busy || craftBusy}
+                          onClick={() => void send(true)}
+                          className="h-8 px-3 text-xs"
+                        >
+                          <CheckCircle2 size={13} /> Approve, AI Send &amp; Resolve
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          data-testid="workspace-approve-send-btn"
+                          disabled={busy || craftBusy}
+                          onClick={() => void send(false)}
+                          className="h-8 px-3.5 text-xs bg-success hover:bg-success/90 border-success text-white"
+                        >
+                          <Send size={13} /> {busy ? "Sending…" : "Approve & AI Send"}
+                        </Button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* AI-Mediated Instruction Box (No Direct Human Send) */}
+                <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground px-1">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Sparkles size={12} className="text-primary shrink-0" />
+                    <span>
+                      <strong className="text-foreground">AI-Assisted Only:</strong> Tell Satmi AI
+                      what to answer — AI crafts the message and sends only after your approval.
+                    </span>
+                  </span>
+                </div>
+
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -2584,7 +2773,7 @@ export default function SupportPanel({
                     type="button"
                     aria-label="Attach files"
                     title="Attach file (max 4 MB per file)"
-                    disabled={busy}
+                    disabled={busy || craftBusy}
                     onClick={() => fileInputRef.current?.click()}
                     className="flex size-9 shrink-0 items-center justify-center rounded-xl border border-border bg-card text-foreground hover:border-primary/50 hover:bg-accent hover:text-primary transition cursor-pointer disabled:opacity-50"
                   >
@@ -2595,7 +2784,7 @@ export default function SupportPanel({
                     type="button"
                     aria-label="Quick replies and macros"
                     title="Quick replies & macros (or type /reply)"
-                    disabled={busy}
+                    disabled={busy || craftBusy}
                     onClick={() => setQuickRepliesOpen((o) => !o)}
                     className={`flex size-9 shrink-0 items-center justify-center rounded-xl border transition cursor-pointer disabled:opacity-50 ${
                       quickRepliesOpen
@@ -2607,10 +2796,11 @@ export default function SupportPanel({
                   </button>
 
                   <textarea
-                    aria-label="Customer reply"
+                    aria-label="Tell AI what to answer"
                     value={body}
                     onChange={(e) => {
                       setBody(e.target.value);
+                      if (craftedReply) setCraftedReply(null);
                       setSlashIndex(0);
                     }}
                     onKeyDown={(e) => {
@@ -2642,41 +2832,38 @@ export default function SupportPanel({
                       }
                       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                         e.preventDefault();
-                        void send(false);
+                        if (craftedReply) {
+                          void send(false);
+                        } else {
+                          void craftWithAi();
+                        }
                       }
                     }}
                     rows={2}
                     placeholder={
                       ticket.channel === "instagram"
-                        ? `Message ${ticket.external_username || ticket.customer_email} on Instagram (type /reply for macros)…`
+                        ? `Tell AI what to reply to ${ticket.external_username || ticket.customer_email} on Instagram (type /reply for macros)…`
                         : ticket.channel === "facebook"
-                          ? `Message ${ticket.customer_name || ticket.customer_email} on Facebook (type /reply for macros)…`
-                          : `Reply by email to ${ticket.customer_email} (type /reply for macros)…`
+                          ? `Tell AI what to reply to ${ticket.customer_name || ticket.customer_email} on Facebook (type /reply for macros)…`
+                          : `Tell AI what to email ${ticket.customer_email} (e.g. 'apologize for delay, share tracking update', or type /reply)…`
                     }
                     className="flex-1 min-h-[42px] max-h-40 border-0 bg-transparent px-2 py-1.5 text-sm text-foreground placeholder:text-muted-foreground outline-none resize-y"
                   />
 
                   <div className="flex items-center gap-1.5 shrink-0">
                     <Button
-                      variant="secondary"
-                      size="sm"
-                      title="Send reply and resolve ticket"
-                      disabled={busy || (!body.trim() && pendingAttachments.length === 0)}
-                      onClick={() => void send(true)}
-                      className="h-9 px-2.5 text-xs hidden sm:inline-flex"
-                    >
-                      <CheckCircle2 size={14} /> Resolve
-                    </Button>
-                    <button
                       type="button"
-                      aria-label="Send reply"
-                      title="Send reply (Cmd/Ctrl + Enter)"
-                      disabled={busy || (!body.trim() && pendingAttachments.length === 0)}
-                      onClick={() => void send(false)}
-                      className="flex size-9 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-xs hover:opacity-95 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      variant="primary"
+                      size="sm"
+                      data-testid="workspace-craft-ai-btn"
+                      title="Ask Satmi AI to craft a polished customer reply for your verification (Cmd/Ctrl + Enter)"
+                      disabled={busy || craftBusy || (!body.trim() && pendingAttachments.length === 0)}
+                      onClick={() => void craftWithAi()}
+                      className="h-9 px-3.5 text-xs"
                     >
-                      <Send size={16} />
-                    </button>
+                      <Sparkles size={14} className={craftBusy ? "spin" : ""} />
+                      <span>{craftBusy ? "Crafting…" : craftedReply ? "Re-craft with AI" : "Craft with AI"}</span>
+                    </Button>
                   </div>
                 </div>
               </footer>

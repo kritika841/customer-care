@@ -45,9 +45,8 @@ export default function DeclineReplyModal({
   }) => Promise<void>;
 }) {
   const [declineReason, setDeclineReason] = useState("");
-  const [responseDraft, setResponseDraft] = useState("");
-  const [originalBeforeParaphrase, setOriginalBeforeParaphrase] = useState<string | null>(null);
-  const [isParaphrased, setIsParaphrased] = useState(false);
+  const [instructionText, setInstructionText] = useState("");
+  const [craftedReply, setCraftedReply] = useState("");
   const [paraphraseBusy, setParaphraseBusy] = useState(false);
   const [paraphraseSummary, setParaphraseSummary] = useState("");
   const [paraphraseError, setParaphraseError] = useState("");
@@ -55,15 +54,16 @@ export default function DeclineReplyModal({
 
   if (!ticket) return null;
 
+  const isCrafted = Boolean(craftedReply.trim());
   const canInteract = !busy && !paraphraseBusy;
-  const hasRequiredFields = Boolean(declineReason.trim() && responseDraft.trim());
+  const hasRequiredFields = Boolean(declineReason.trim() && craftedReply.trim());
 
   async function handleParaphrase() {
-    if (!ticket || !responseDraft.trim() || !canInteract) return;
+    if (!ticket || !instructionText.trim() || !canInteract) return;
     setParaphraseBusy(true);
     setParaphraseError("");
     try {
-      const rawText = responseDraft.trim();
+      const rawText = instructionText.trim();
       const res = await readJson<{
         ok: boolean;
         paraphrasedReply: string;
@@ -84,28 +84,26 @@ export default function DeclineReplyModal({
           }),
         }),
       );
-      setOriginalBeforeParaphrase(rawText);
-      setResponseDraft(res.paraphrasedReply || rawText);
+      setCraftedReply(res.paraphrasedReply || rawText);
       setParaphraseSummary(
-        res.grammarFixesSummary || "Polished grammar, clarity, and Satmi tone.",
+        res.grammarFixesSummary || "Crafted by Satmi AI with polished grammar and tone.",
       );
-      setIsParaphrased(true);
     } catch (err) {
-      setParaphraseError(requestErrorMessage(err, "Could not paraphrase response"));
+      setParaphraseError(requestErrorMessage(err, "Could not craft response with AI"));
     } finally {
       setParaphraseBusy(false);
     }
   }
 
   async function handleSend() {
-    if (!ticket || !declineReason.trim() || !responseDraft.trim() || !canInteract) return;
+    if (!ticket || !declineReason.trim() || !craftedReply.trim() || !canInteract) return;
     await onSubmit({
       ticketId: ticket.id,
       version: ticket.version,
       customerQuery: ticket.customerQuery,
       proposedReply: ticket.proposedReply,
       declineReason: declineReason.trim(),
-      correctedReply: responseDraft.trim(),
+      correctedReply: craftedReply.trim(),
       saveToMemory: isAdmin ? saveToMemory : false,
     });
   }
@@ -148,7 +146,7 @@ export default function DeclineReplyModal({
         <form
           onSubmit={async (e) => {
             e.preventDefault();
-            if (!isParaphrased) {
+            if (!isCrafted) {
               await handleParaphrase();
             } else {
               await handleSend();
@@ -176,13 +174,13 @@ export default function DeclineReplyModal({
                   <button
                     type="button"
                     onClick={() => {
-                      setResponseDraft(ticket.proposedReply);
-                      setIsParaphrased(false);
+                      setInstructionText(ticket.proposedReply);
+                      setCraftedReply("");
                       setParaphraseSummary("");
                     }}
                     className="inline-flex items-center gap-1 text-[10px] font-semibold text-primary hover:underline cursor-pointer"
                   >
-                    <Copy size={10} /> Copy to edit
+                    <Copy size={10} /> Copy as instruction
                   </button>
                 </div>
                 <p className="text-xs text-muted-foreground whitespace-pre-line leading-relaxed max-h-24 overflow-y-auto">
@@ -207,63 +205,66 @@ export default function DeclineReplyModal({
             />
           </label>
 
-          {/* 2. Dialogue Box to Write Response Instead */}
-          <div className="space-y-1.5">
+          {/* 2. Tell AI What to Answer Instead -> Verify AI Crafted Reply */}
+          <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <label
                 htmlFor="decline-replacement-response"
                 className="text-[11px] font-bold uppercase tracking-wider text-foreground"
               >
-                Write Response to Send Instead *
+                Tell Satmi AI What to Answer Instead *
               </label>
-              {isParaphrased && (
-                <div className="flex items-center gap-2">
-                  <span className="inline-flex items-center gap-1 rounded-full border border-success/35 bg-success/10 px-2 py-0.5 text-[10px] font-semibold text-success">
-                    <CheckCircle2 size={10} /> Polished by AI · Ready to Send
-                  </span>
-                  {originalBeforeParaphrase !== null && (
-                    <button
-                      type="button"
-                      disabled={!canInteract}
-                      onClick={() => {
-                        setResponseDraft(originalBeforeParaphrase);
-                        setOriginalBeforeParaphrase(null);
-                        setIsParaphrased(false);
-                        setParaphraseSummary("");
-                      }}
-                      className="inline-flex items-center gap-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
-                    >
-                      <RotateCcw size={10} /> Undo
-                    </button>
-                  )}
-                </div>
+              {isCrafted && (
+                <button
+                  type="button"
+                  disabled={!canInteract}
+                  onClick={() => {
+                    setCraftedReply("");
+                    setParaphraseSummary("");
+                  }}
+                  className="inline-flex items-center gap-1 text-[10px] font-semibold text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  <RotateCcw size={10} /> Clear AI preview
+                </button>
               )}
             </div>
 
             <textarea
               id="decline-replacement-response"
               required
-              rows={5}
-              value={responseDraft}
+              rows={3}
+              value={instructionText}
               onChange={(e) => {
-                const next = e.target.value;
-                setResponseDraft(next);
-                if (!next.trim()) {
-                  setIsParaphrased(false);
+                setInstructionText(e.target.value);
+                if (craftedReply) {
+                  setCraftedReply("");
                   setParaphraseSummary("");
                 }
               }}
-              placeholder="Write your replacement response in plain words (e.g. 'we give free gift wrap on all festive boxes, no 50 rs charge') — then click 'Paraphrase with AI' to polish grammar & tone..."
-              className={`w-full rounded-xl border bg-background p-3 text-xs text-foreground outline-none focus:border-ring focus:ring-2 focus:ring-ring/20 resize-y ${
-                isParaphrased ? "border-success/50" : "border-input"
-              }`}
+              placeholder="Tell Satmi AI what to say (e.g. 'we give free gift wrap on all festive boxes, no 50 rs charge') — AI will craft the customer reply for your approval..."
+              className="w-full rounded-xl border border-input bg-background p-3 text-xs text-foreground outline-none focus:border-ring focus:ring-2 focus:ring-ring/20 resize-y"
             />
 
-            {paraphraseSummary && isParaphrased && (
-              <p className="text-[11px] text-success flex items-center gap-1.5">
-                <Sparkles size={11} className="shrink-0" />
-                <span>{paraphraseSummary}</span>
-              </p>
+            {isCrafted && (
+              <div
+                data-testid="decline-ai-verify-preview"
+                className="rounded-xl border border-success/40 bg-success/5 p-3 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider text-success">
+                    <CheckCircle2 size={11} /> AI Crafted Reply — Verify Before Approving
+                  </span>
+                </div>
+                <div className="rounded-lg border border-border bg-card p-2.5 text-xs text-foreground whitespace-pre-wrap leading-relaxed max-h-36 overflow-y-auto">
+                  {craftedReply}
+                </div>
+                {paraphraseSummary && (
+                  <p className="text-[11px] text-success flex items-center gap-1.5">
+                    <Sparkles size={11} className="shrink-0" />
+                    <span>{paraphraseSummary}</span>
+                  </p>
+                )}
+              </div>
             )}
 
             {paraphraseError && (
@@ -321,27 +322,22 @@ export default function DeclineReplyModal({
             </div>
           )}
 
-          {/* 4. Footer: Paraphrase Button Morphs into Send Button on One Click */}
+          {/* 4. Footer: Craft with AI Morphs into Approve & AI Send Button on One Click (No Direct Human Send) */}
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border">
             <div className="flex items-center gap-2">
-              {isParaphrased ? (
+              {isCrafted ? (
                 <button
                   type="button"
-                  disabled={!canInteract || !responseDraft.trim()}
+                  disabled={!canInteract || !instructionText.trim()}
                   onClick={() => void handleParaphrase()}
                   className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline cursor-pointer disabled:opacity-40"
                 >
-                  <Sparkles size={11} /> Re-paraphrase
+                  <Sparkles size={11} /> Re-craft with AI
                 </button>
               ) : (
-                <button
-                  type="button"
-                  disabled={!canInteract || !hasRequiredFields}
-                  onClick={() => void handleSend()}
-                  className="text-[11px] font-medium text-muted-foreground hover:text-foreground underline cursor-pointer disabled:opacity-40 disabled:no-underline"
-                >
-                  Send as written
-                </button>
+                <span className="text-[11px] text-muted-foreground">
+                  AI crafts &amp; sends only after your verification
+                </span>
               )}
             </div>
 
@@ -350,17 +346,17 @@ export default function DeclineReplyModal({
                 Cancel
               </Button>
 
-              {!isParaphrased ? (
+              {!isCrafted ? (
                 <Button
                   type="button"
                   variant="primary"
                   size="sm"
                   data-testid="decline-paraphrase-btn"
-                  disabled={!canInteract || !responseDraft.trim()}
+                  disabled={!canInteract || !instructionText.trim()}
                   onClick={() => void handleParaphrase()}
                 >
                   <Sparkles size={13} className={paraphraseBusy ? "spin" : ""} />
-                  {paraphraseBusy ? "Paraphrasing…" : "Paraphrase with AI"}
+                  {paraphraseBusy ? "Crafting with AI…" : "Craft with AI"}
                 </Button>
               ) : (
                 <Button
@@ -375,8 +371,8 @@ export default function DeclineReplyModal({
                   {busy
                     ? "Sending…"
                     : isAdmin && saveToMemory
-                      ? "Send & Update AI Memory"
-                      : "Send to Customer"}
+                      ? "Approve, AI Send & Update Memory"
+                      : "Approve & AI Send"}
                 </Button>
               )}
             </div>

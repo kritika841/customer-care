@@ -59,6 +59,7 @@ function attachStrictPageGuards(page: Page, options: { allow401?: boolean } = {}
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const server5xxResponses: string[] = [];
+  const client4xxResponses: string[] = [];
 
   page.on("console", (msg) => {
     if (msg.type() === "error") {
@@ -73,12 +74,17 @@ function attachStrictPageGuards(page: Page, options: { allow401?: boolean } = {}
   page.on("response", (res) => {
     if (res.status() >= 500) {
       server5xxResponses.push(`${res.status()} ${res.request().method()} ${res.url()}`);
+    } else if (res.status() >= 400) {
+      client4xxResponses.push(`${res.status()} ${res.request().method()} ${res.url()}`);
     }
   });
 
   return {
     assertZeroErrors() {
-      expect(consoleErrors, `Unexpected console.error: ${consoleErrors.join(" | ")}`).toEqual([]);
+      expect(
+        consoleErrors,
+        `Unexpected console.error: ${consoleErrors.join(" | ")} (4xx seen: ${client4xxResponses.join(", ")})`,
+      ).toEqual([]);
       expect(pageErrors, `Unexpected pageerror: ${pageErrors.join(" | ")}`).toEqual([]);
       expect(
         server5xxResponses,
@@ -375,15 +381,32 @@ test.describe("Full-Dashboard QA E2E Verification Suite", () => {
     await tplDialog.getByRole("button", { name: "Save template" }).click();
     await expect(tplDialog.getByText(tplName)).toBeVisible({ timeout: 10_000 });
 
-    // Close template modal, insert via /shortcut, send & resolve
+    // Close template modal, insert via /shortcut, verify AI-only crafting flow (no direct human send!), then approve & resolve
     await tplDialog.getByRole("button", { name: "Close dialog" }).click();
-    const replyBox = page.getByLabel("Customer reply");
+    const replyBox = page.getByLabel("Tell AI what to answer");
     await replyBox.fill(`/qa${SUFFIX.slice(0, 4)}`);
     await expect(page.getByRole("listbox", { name: "Quick reply commands" })).toBeVisible();
     await replyBox.press("Enter");
     await expect(replyBox).toHaveValue(/your order is on track/i);
 
-    await page.getByRole("button", { name: /Resolve/i }).click();
+    // Direct human Send / Resolve must NOT be available before AI crafts the reply
+    await expect(page.getByTestId("workspace-approve-send-btn")).toHaveCount(0);
+    await expect(page.getByTestId("workspace-approve-resolve-btn")).toHaveCount(0);
+
+    // Tell AI to craft the response -> verify read-only AI preview appears
+    await page.getByTestId("workspace-craft-ai-btn").click();
+    const aiVerifyCard = page.getByTestId("workspace-ai-verify-card");
+    await expect(aiVerifyCard).toBeVisible({ timeout: 25_000 });
+    await expect(aiVerifyCard).toContainText(/AI Crafted Reply/i);
+
+    // Editing the instruction must invalidate prior AI approval until re-crafted
+    await replyBox.fill("Tell the customer their order is on track and arriving shortly.");
+    await expect(aiVerifyCard).toHaveCount(0);
+    await page.getByTestId("workspace-craft-ai-btn").click();
+    await expect(aiVerifyCard).toBeVisible({ timeout: 25_000 });
+
+    // Human verifies and clicks Approve, AI Send & Resolve
+    await page.getByTestId("workspace-approve-resolve-btn").click();
     await expect(statusSelect).toHaveValue("resolved", { timeout: 15_000 });
 
     // Clean up template

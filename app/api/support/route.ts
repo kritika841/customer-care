@@ -400,7 +400,7 @@ async function POSTHandler(r: Request) {
     if (b.action === "ai_paraphrase_reply") {
       const draftResponse = String(b.draftResponse || b.correctedReply || "").trim();
       if (!draftResponse) {
-        throw new HttpError(400, "Write your response first before paraphrasing");
+        throw new HttpError(400, "Tell Satmi AI what to answer first before crafting a reply");
       }
       const ticketId = String(b.ticketId || "").trim();
       let ticketMeta: {
@@ -408,13 +408,22 @@ async function POSTHandler(r: Request) {
         customer_name?: string;
         external_username?: string;
         subject?: string;
+        order_id?: number | null;
+      } | null = null;
+      let recentMessages: Array<{ direction: string; body: string }> = [];
+      let linkedOrder: {
+        orderCode: string;
+        status: string;
+        awb?: string;
+        courier?: string;
+        total?: number;
       } | null = null;
       if (ticketId) {
         const db = await operationsDb();
         await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
         ticketMeta = await db
           .prepare(
-            "SELECT channel, customer_name, external_username, subject FROM support_tickets WHERE id = ?",
+            "SELECT channel, customer_name, external_username, subject, order_id FROM support_tickets WHERE id = ?",
           )
           .bind(ticketId)
           .first<{
@@ -422,18 +431,62 @@ async function POSTHandler(r: Request) {
             customer_name?: string;
             external_username?: string;
             subject?: string;
+            order_id?: number | null;
           }>();
+        const msgRows = await db
+          .prepare(
+            `SELECT direction, body
+             FROM support_messages
+             WHERE ticket_id = ?
+               AND direction IN ('inbound', 'outbound')
+               AND delivery_status <> 'ai_draft'
+             ORDER BY created_at DESC
+             LIMIT 6`,
+          )
+          .bind(ticketId)
+          .all<{ direction: string; body: string }>()
+          .catch(() => ({ results: [] as Array<{ direction: string; body: string }> }));
+        recentMessages = [...(msgRows.results || [])].reverse();
+        if (ticketMeta?.order_id) {
+          const ordRow = await db
+            .prepare(
+              "SELECT channel_order_id, status, awb, courier, total FROM orders WHERE id = ?",
+            )
+            .bind(ticketMeta.order_id)
+            .first<{
+              channel_order_id?: string;
+              status?: string;
+              awb?: string;
+              courier?: string;
+              total?: number | string | null;
+            }>()
+            .catch(() => null);
+          if (ordRow) {
+            linkedOrder = {
+              orderCode: String(ordRow.channel_order_id || `#${ticketMeta.order_id}`),
+              status: String(ordRow.status || ""),
+              awb: ordRow.awb ? String(ordRow.awb) : undefined,
+              courier: ordRow.courier ? String(ordRow.courier) : undefined,
+              total: ordRow.total != null ? Number(ordRow.total) : undefined,
+            };
+          }
+        }
       }
+      const latestInboundMsg = [...recentMessages]
+        .reverse()
+        .find((m) => m.direction === "inbound")?.body;
       const result = await paraphraseDeclineResponse({
         ticketId: ticketId || undefined,
         customerName: String(
           b.customerName || ticketMeta?.customer_name || ticketMeta?.external_username || "Customer",
         ),
         channel: String(b.channel || ticketMeta?.channel || "email"),
-        customerQuery: String(b.customerQuery || ticketMeta?.subject || ""),
+        customerQuery: String(b.customerQuery || latestInboundMsg || ticketMeta?.subject || ""),
         proposedReply: b.proposedReply ? String(b.proposedReply) : undefined,
         declineReason: b.declineReason ? String(b.declineReason) : undefined,
         draftResponse,
+        recentMessages,
+        linkedOrder,
         actorId: u.id,
       });
       return Response.json({

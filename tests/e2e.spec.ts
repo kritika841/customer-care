@@ -513,8 +513,11 @@ test("2. Ticket sorting (8 modes), search, channel filters, Approval Mode toggle
     .fill(
       "your order #S10729974 with AWB DL7766554433 is out for delivery today",
     );
-  // Click 1-click Paraphrase -> button morphs into Send button
+  // Verify no direct "Send as written" bypass exists in Decline Modal
+  await expect(declineDialog.getByText(/Send as written/i)).toHaveCount(0);
+  // Click 1-click Craft with AI -> read-only AI preview appears and button morphs into Approve & AI Send
   await declineDialog.getByTestId("decline-paraphrase-btn").click();
+  await expect(declineDialog.getByTestId("decline-ai-verify-preview")).toBeVisible({ timeout: 25000 });
   await expect(declineDialog.getByTestId("decline-send-btn")).toBeVisible({ timeout: 25000 });
   await declineDialog.getByTestId("decline-send-btn").click();
 
@@ -619,6 +622,10 @@ test("3. Agent Queue (?view=queue) Prev/Skip navigation keeps header, escalation
   // Click Prev -> returns to Queue 1
   await page.getByRole("button", { name: /Prev/i }).click();
   await expect(page.getByText(/Queue 1 \//)).toBeVisible();
+
+  // Verify Agent Queue enforces AI-only workflow (no "Send as written" bypass, Craft with AI required)
+  await expect(page.getByText(/Send as written/i)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Craft with AI/i })).toBeVisible();
 
   guards.assertZeroErrors();
 });
@@ -751,8 +758,10 @@ test("5. Token Spend observability, 1-click Order Tracking modal, and Customer 3
   await page.getByRole("button", { name: /Full Context & Thinking Breakdown/i }).click();
   const breakdownModal = page.getByTestId("token-breakdown-modal");
   await expect(breakdownModal).toBeVisible();
-  await expect(breakdownModal).toContainText(/What Information Was Fed/i);
-  await expect(breakdownModal).toContainText(/How the AI Thought/i);
+  await expect(breakdownModal).toContainText(/Step 1.*What Information Was Fed to AI/i);
+  await expect(breakdownModal).toContainText(/Step 2.*How the AI Thought/i);
+  await expect(breakdownModal).toContainText(/Step 3.*Answer \/ Action AI Produced/i);
+  await expect(breakdownModal).toContainText(/Step 4.*Tokens Consumed/i);
   await breakdownModal.getByRole("button", { name: "Close token breakdown modal" }).first().click();
   await expect(breakdownModal).toHaveCount(0);
 

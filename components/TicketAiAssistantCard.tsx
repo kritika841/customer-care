@@ -499,7 +499,12 @@ export default function TicketAiAssistantCard({
               {chatTokenLogs.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setInspectLogId(chatTokenLogs[0].id)}
+                  onClick={() =>
+                    setInspectLogId(
+                      chatTokenLogs.find((l) => l.operationType !== "embedding")?.id ||
+                        chatTokenLogs[0].id,
+                    )
+                  }
                   className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
                 >
                   <Eye size={10} /> Full Context &amp; Thinking Breakdown

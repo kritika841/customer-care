@@ -2528,6 +2528,14 @@ export async function paraphraseDeclineResponse(params: {
   proposedReply?: string;
   declineReason?: string;
   draftResponse: string;
+  recentMessages?: Array<{ direction: string; body: string }>;
+  linkedOrder?: {
+    orderCode: string;
+    status: string;
+    awb?: string;
+    courier?: string;
+    total?: number;
+  } | null;
   actorId?: string;
 }): Promise<{
   paraphrasedReply: string;
@@ -2539,7 +2547,7 @@ export async function paraphraseDeclineResponse(params: {
 }> {
   const draftResponse = String(params.draftResponse || "").trim();
   if (!draftResponse) {
-    throw new HttpError(400, "Write your response first before paraphrasing with AI");
+    throw new HttpError(400, "Tell Satmi AI what to answer first before crafting a reply");
   }
 
   const settings = await getAiSettings();
@@ -2550,22 +2558,48 @@ export async function paraphraseDeclineResponse(params: {
   const cleanCustomerQuery = String(params.customerQuery || "").trim();
   const cleanDeclineReason = String(params.declineReason || "").trim();
 
+  const recentHistoryBlock =
+    params.recentMessages && params.recentMessages.length > 0
+      ? params.recentMessages
+          .slice(-6)
+          .map(
+            (m) =>
+              `[${m.direction === "outbound" ? "Satmi" : "Customer"}]: ${String(m.body || "")
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 350)}`,
+          )
+          .join("\n")
+      : "";
+
+  const orderBlock = params.linkedOrder
+    ? `Order ${params.linkedOrder.orderCode} | Status: ${params.linkedOrder.status}${
+        params.linkedOrder.courier ? ` | Courier: ${params.linkedOrder.courier}` : ""
+      }${params.linkedOrder.awb ? ` | AWB: ${params.linkedOrder.awb}` : ""}${
+        params.linkedOrder.total != null ? ` | Total: Rs.${params.linkedOrder.total}` : ""
+      }`
+    : "";
+
   const systemInstruction = `${settings.brandPersonaPrompt}
 
-TASK: PARAPHRASE & POLISH HUMAN AGENT RESPONSE
-Rewrite the support agent's replacement response so that it is:
-1. Polished, warm, professional, and strictly on point to the customer's question.
+TASK: CRAFT CUSTOMER REPLY FROM SUPPORT AGENT INSTRUCTION
+The support agent never messages the customer directly — they tell YOU what to say (either as brief instructions like "apologize for delay, share AWB, confirm 2 days" or as a rough draft).
+Craft the final customer-facing response so that it is:
+1. Warm, polished, empathetic, and strictly on point to the customer's question.
 2. Grammatically correct with clear, natural phrasing and clean punctuation.
 3. Appropriately formatted for ${channel.toUpperCase()} (${isSocial ? "concise and conversational DM style, signed '— Team Satmi'" : "clean, courteous email format, signed 'Warm regards,\\nSatmi Support'"}).
-4. STRICT FACTUAL FIDELITY: Preserve every fact, number, order ID, AWB, timeline, and commitment from the agent's written response. Do NOT invent new policies, prices, discounts, URLs, or promises.`;
+4. STRICT FACTUAL FIDELITY: Follow the agent's instruction accurately and use only verified facts/order details provided below. Do NOT invent new policies, prices, discounts, URLs, or unverified promises.
+5. In "reasoning", briefly explain in plain English how you turned the agent's instruction and ticket context into the final message.`;
 
   const userPrompt = `Customer Name: ${firstName}
 Channel: ${channel.toUpperCase()}
-
-Customer Request Received:
+${orderBlock ? `\nVerified Linked Order:\n${orderBlock}\n` : ""}${
+    recentHistoryBlock ? `\nRecent Conversation History:\n${recentHistoryBlock}\n` : ""
+  }
+Latest Customer Request:
 ${cleanCustomerQuery || "(Not specified)"}
 ${cleanDeclineReason ? `\nWhy the previous AI draft was declined:\n${cleanDeclineReason}\n` : ""}
-Agent's Draft Response to Paraphrase & Polish:
+Support Agent's Instruction / Draft for AI to Craft:
 ${draftResponse}
 
 Return JSON:
@@ -2607,19 +2641,24 @@ Return JSON:
       ].join("");
       return {
         paraphrasedReply: polished.trim(),
-        grammarFixesSummary: "Cleaned spacing, capitalization, punctuation, and Satmi greeting/sign-off.",
-        reasoning: "Polished the agent's written response while keeping all factual details intact.",
+        grammarFixesSummary: "Crafted polished Satmi response with clean grammar, greeting, and sign-off.",
+        reasoning: "Turned the support agent's instruction into a courteous, clear customer message while keeping all factual details intact.",
       };
     },
   });
 
   const paraphrasedReply = String(data.paraphrasedReply || "").trim() || draftResponse;
   const grammarFixesSummary = String(
-    data.grammarFixesSummary || "Polished grammar, clarity, and Satmi brand tone.",
+    data.grammarFixesSummary || "Crafted polished customer reply with clean grammar and Satmi tone.",
   ).trim();
   const reasoning = String(
-    data.reasoning || "Refined the response to be concise, grammatically accurate, and on point.",
+    data.reasoning || "Turned the support agent's instruction into a concise, accurate customer reply.",
   ).trim();
+
+  const sysTok = estimateTokenCount(systemInstruction);
+  const ordTok = orderBlock ? estimateTokenCount(orderBlock) : 0;
+  const histTok = recentHistoryBlock ? estimateTokenCount(recentHistoryBlock) : 0;
+  const latestTok = estimateTokenCount(`${cleanCustomerQuery}\n${cleanDeclineReason}\n${draftResponse}`);
 
   await recordAiTokenUsage({
     ticketId: params.ticketId || null,
@@ -2630,21 +2669,36 @@ Return JSON:
     actorId: params.actorId || "agent",
     details: {
       contextBreakdown: {
-        systemPromptTokens: estimateTokenCount(systemInstruction),
+        systemPromptTokens: sysTok,
         adminMemoryTokens: 0,
         storeKnowledgeTokens: 0,
-        ordersContextTokens: 0,
-        threadHistoryTokens: 0,
-        latestMessageTokens: estimateTokenCount(userPrompt),
-        totalEstimatedInputTokens: estimateTokenCount(`${systemInstruction}\n${userPrompt}`),
+        ordersContextTokens: ordTok,
+        threadHistoryTokens: histTok,
+        latestMessageTokens: latestTok,
+        totalEstimatedInputTokens: sysTok + ordTok + histTok + latestTok,
+        recentMessagesCount: params.recentMessages?.length || 0,
+        ordersCount: params.linkedOrder ? 1 : 0,
       },
       fedContext: {
         customerQueryExcerpt: cleanCustomerQuery.slice(0, 400),
         declineReason: cleanDeclineReason.slice(0, 300),
         draftInputExcerpt: draftResponse.slice(0, 500),
+        ...(params.linkedOrder
+          ? {
+              orders: [
+                {
+                  orderCode: params.linkedOrder.orderCode,
+                  status: params.linkedOrder.status,
+                  awb: params.linkedOrder.awb,
+                  total: params.linkedOrder.total,
+                  verified: true,
+                },
+              ],
+            }
+          : {}),
       },
       thinking: {
-        decision: "paraphrase",
+        decision: "craft_reply",
         reasoning,
         grammarFixesSummary,
         customerReplyPreview: paraphrasedReply.slice(0, 600),
