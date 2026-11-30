@@ -765,6 +765,10 @@ test("5. Token Spend observability, 1-click Order Tracking modal, and Customer 3
   await breakdownModal.getByRole("button", { name: "Close token breakdown modal" }).first().click();
   await expect(breakdownModal).toHaveCount(0);
 
+  // Collapse the inline Per-Chat Token Breakdown panel cleanly via its in-panel Collapse button
+  await page.getByTestId("collapse-token-breakdown-panel").click();
+  await expect(page.getByText("Per-Chat & Per-Request AI Token Breakdown")).toHaveCount(0);
+
   // Navigate to global AI & Memory -> Token Spend view
   const mainNav = page.getByRole("navigation", { name: "Main navigation" });
   await mainNav.getByRole("button", { name: /AI & Memory/i }).click();

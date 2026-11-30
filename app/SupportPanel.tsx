@@ -2051,6 +2051,7 @@ export default function SupportPanel({
 
           {/* AI Assistant, 10,000-Token Rolling Compactor & Admin Clarification -> Rephrase -> Memory Card */}
           <TicketAiAssistantCard
+            key={String(ticket.id)}
             ticket={{
               id: String(ticket.id),
               channel: String(ticket.channel || "email"),

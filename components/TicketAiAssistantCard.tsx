@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Sparkles,
   BrainCircuit,
@@ -15,6 +15,7 @@ import {
   Coins,
   Eye,
   Lock,
+  X,
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { readJson, requestErrorMessage } from "../lib/http";
@@ -100,6 +101,8 @@ export default function TicketAiAssistantCard({
   const [adminPanelOpen, setAdminPanelOpen] = useState<boolean>(false);
   const [summaryOpen, setSummaryOpen] = useState<boolean>(false);
   const [tokenLogOpen, setTokenLogOpen] = useState<boolean>(false);
+  const [stripHidden, setStripHidden] = useState<boolean>(false);
+  const [showEmbeddingRows, setShowEmbeddingRows] = useState<boolean>(false);
   const [inspectLogId, setInspectLogId] = useState<string | null>(null);
   const [adminRawAnswer, setAdminRawAnswer] = useState<string>("");
   const [saveToMemory, setSaveToMemory] = useState<boolean>(isAdmin);
@@ -112,6 +115,41 @@ export default function TicketAiAssistantCard({
   const [busy, setBusy] = useState<boolean>(false);
   const [localNotice, setLocalNotice] = useState<string>("");
   const [localError, setLocalError] = useState<string>("");
+
+  const anyDrawerOpen = summaryOpen || tokenLogOpen || adminPanelOpen;
+
+  useEffect(() => {
+    if (!anyDrawerOpen || inspectLogId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSummaryOpen(false);
+        setTokenLogOpen(false);
+        setAdminPanelOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [anyDrawerOpen, inspectLogId]);
+
+  const decisionTokenLogs = chatTokenLogs.filter((l) => l.operationType !== "embedding");
+  const embeddingTokenLogs = chatTokenLogs.filter((l) => l.operationType === "embedding");
+  const visibleTokenLogs =
+    showEmbeddingRows || decisionTokenLogs.length === 0 ? chatTokenLogs : decisionTokenLogs;
+
+  const friendlyOp = (op: string) => {
+    const map: Record<string, string> = {
+      triage: "Auto-Draft Reply",
+      paraphrase: "Crafted Reply",
+      decline_learning: "Memory Update",
+      memory_command: "Admin Memory Edit",
+      admin_rephrase: "Escalation Reply",
+      compaction: "Thread Summary",
+      domain_scan: "Domain Scan",
+      simulate: "Simulator Test",
+      embedding: "Search Embedding",
+    };
+    return map[op] || op.replaceAll("_", " ");
+  };
 
   const pinnedFacts: {
     orderCodes?: string[];
@@ -262,9 +300,41 @@ export default function TicketAiAssistantCard({
       );
       setAdminRawAnswer("");
       setMemoryPreview(null);
+      setAdminPanelOpen(false);
       await onRefreshTicket();
     } catch (e) {
       setLocalError(requestErrorMessage(e, "Failed to resolve AI escalation"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDismissEscalation() {
+    if (!pendingEscalation) {
+      setAdminPanelOpen(false);
+      return;
+    }
+    setBusy(true);
+    setLocalError("");
+    setLocalNotice("");
+    try {
+      await readJson(
+        await fetch("/api/support", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "ai_dismiss_escalation",
+            ticketId: ticket.id,
+            escalationId: pendingEscalation.id,
+          }),
+        })
+      );
+      setAdminPanelOpen(false);
+      setStripHidden(false);
+      setLocalNotice("AI escalation dismissed.");
+      await onRefreshTicket();
+    } catch (e) {
+      setLocalError(requestErrorMessage(e, "Could not dismiss escalation"));
     } finally {
       setBusy(false);
     }
@@ -352,16 +422,36 @@ export default function TicketAiAssistantCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {anyDrawerOpen && (
+            <button
+              type="button"
+              onClick={() => {
+                setSummaryOpen(false);
+                setTokenLogOpen(false);
+                setAdminPanelOpen(false);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-border bg-muted/60 px-2.5 h-7 text-[11px] font-semibold text-foreground hover:bg-muted transition cursor-pointer"
+              title="Collapse all expanded AI panels (Esc)"
+            >
+              <ChevronUp size={12} /> Collapse Panels
+            </button>
+          )}
+
           <Button
             variant="secondary"
             size="sm"
             disabled={busy}
-            onClick={() => setAdminPanelOpen((v) => !v)}
+            onClick={() => {
+              setStripHidden(false);
+              setAdminPanelOpen((v) => !v);
+            }}
             className="h-7 px-2.5 text-[11px]"
           >
             <BrainCircuit size={12} className="text-primary" />
             {pendingEscalation
-              ? "Answer AI Question"
+              ? adminPanelOpen
+                ? "Hide AI Escalation"
+                : "Answer AI Question"
               : adminPanelOpen
                 ? "Hide AI Rephraser"
                 : "Teach AI & Rephrase"}
@@ -413,306 +503,373 @@ export default function TicketAiAssistantCard({
         </div>
       )}
 
-      {/* Collapsible 10,000-Token Rolling Compaction Summary & Pinned Entity Ledger */}
-      {summaryOpen && (
-        <div className="rounded-xl border border-purple-500/30 bg-purple-500/5 p-3 space-y-2 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <strong className="text-[11px] font-bold uppercase tracking-wider text-purple-800 dark:text-purple-300">
-              10,000-Token Rolling Compaction Summary &amp; Pinned Facts Ledger
-            </strong>
-            <span className="text-[11px] text-muted-foreground">
-              {exceedsCompactionThreshold
-                ? "Thread exceeded 10,000 tokens — older turns automatically compacted"
-                : "Rolling checkpoint passed to AI instead of full raw history when > 10,000 tokens"}
-            </span>
-          </div>
-
-          {hasPinnedFacts && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Pinned Entities:
-              </span>
-              {pinnedFacts.orderCodes?.map((code) => (
-                <span
-                  key={code}
-                  className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-primary"
-                >
-                  Order #{code}
-                </span>
-              ))}
-              {pinnedFacts.phones?.map((ph) => (
-                <span
-                  key={ph}
-                  className="rounded-full border border-border bg-card px-2 py-0.5 font-mono text-[10px] text-foreground"
-                >
-                  Phone: {ph}
-                </span>
-              ))}
-              {pinnedFacts.awbNumbers?.map((awb) => (
-                <span
-                  key={awb}
-                  className="rounded-full border border-border bg-card px-2 py-0.5 font-mono text-[10px] text-foreground"
-                >
-                  AWB: {awb}
-                </span>
-              ))}
-              {pinnedFacts.mentionedSizes?.map((sz) => (
-                <span
-                  key={sz}
-                  className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-300"
-                >
-                  Size: {sz}
-                </span>
-              ))}
-            </div>
-          )}
-
-          {ticket.ai_summary ? (
-            <div className="rounded-lg border border-border bg-card p-2.5 text-xs text-foreground whitespace-pre-wrap leading-relaxed">
-              {ticket.ai_summary}
-            </div>
-          ) : (
-            <p className="text-[11px] text-muted-foreground">
-              No compaction checkpoint generated yet (current thread is{" "}
-              {threadTokenEstimate.toLocaleString()} tokens). Click{" "}
-              <strong>Compact Summary</strong> above to generate a checkpoint now.
-            </p>
-          )}
-        </div>
-      )}
-
-      {/* Expandable Per-Chat & Per-Request Token Breakdown */}
-      {tokenLogOpen && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 space-y-2 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <strong className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
-              Per-Chat &amp; Per-Request AI Token Breakdown
-            </strong>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="font-mono text-[11px] text-foreground">
-                In: {(chatTokenTotals?.inputTokens || 0).toLocaleString()} · Out:{" "}
-                {(chatTokenTotals?.outputTokens || 0).toLocaleString()} · Total:{" "}
-                {(chatTokenTotals?.totalTokens || 0).toLocaleString()} tok ·{" "}
-                <strong>{formatCostUsd(chatTokenTotals?.estimatedCostUsd || 0)}</strong> (
-                {formatCostInr(chatTokenTotals?.estimatedCostUsd || 0)})
-              </span>
-              {chatTokenLogs.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setInspectLogId(
-                      chatTokenLogs.find((l) => l.operationType !== "embedding")?.id ||
-                        chatTokenLogs[0].id,
-                    )
-                  }
-                  className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
-                >
-                  <Eye size={10} /> Full Context &amp; Thinking Breakdown
-                </button>
-              )}
-            </div>
-          </div>
-
-          {chatTokenLogs.length === 0 ? (
-            <p className="text-[11px] text-muted-foreground">
-              No AI requests logged for this conversation yet. Run AI Agent or Teach AI to record per-request usage.
-            </p>
-          ) : (
-            <div className="max-h-56 overflow-y-auto rounded-lg border border-border bg-card">
-              <table className="w-full text-left text-[11px] border-collapse">
-                <thead className="bg-muted/50 text-[10px] uppercase text-muted-foreground border-b border-border">
-                  <tr>
-                    <th className="px-2.5 py-1.5">Request</th>
-                    <th className="px-2.5 py-1.5">Context Fed / Reasoning</th>
-                    <th className="px-2.5 py-1.5">Model</th>
-                    <th className="px-2.5 py-1.5 text-right">In / Out</th>
-                    <th className="px-2.5 py-1.5 text-right">Total</th>
-                    <th className="px-2.5 py-1.5 text-right">Cost</th>
-                    <th className="px-2.5 py-1.5 text-right">Inspect</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border font-mono">
-                  {chatTokenLogs.map((log) => {
-                    const cb = log.details?.contextBreakdown;
-                    const thought = log.details?.thinking?.reasoning;
-                    return (
-                      <tr
-                        key={log.id}
-                        onClick={() => setInspectLogId(log.id)}
-                        className="hover:bg-muted/25 cursor-pointer"
-                      >
-                        <td className="px-2.5 py-1.5 font-sans font-medium text-foreground capitalize whitespace-nowrap">
-                          {log.operationType.replaceAll("_", " ")}
-                          {log.messageId ? (
-                            <span className="ml-1 text-[10px] text-muted-foreground">
-                              (linked msg)
-                            </span>
-                          ) : null}
-                        </td>
-                        <td className="px-2.5 py-1.5 font-sans text-[10px] text-muted-foreground max-w-[260px]">
-                          {cb ? (
-                            <span className="block truncate">
-                              Mem: {cb.adminMemoryTokens} · KB: {cb.storeKnowledgeTokens} · Orders:{" "}
-                              {cb.ordersContextTokens} · Chat: {cb.threadHistoryTokens}
-                            </span>
-                          ) : null}
-                          {thought ? (
-                            <span className="block truncate text-foreground/80">{thought}</span>
-                          ) : (
-                            !cb && <span>Click to view full trace</span>
-                          )}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">
-                          {log.model}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-right text-muted-foreground whitespace-nowrap">
-                          {log.inputTokens.toLocaleString()} / {log.outputTokens.toLocaleString()}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-right font-semibold text-foreground whitespace-nowrap">
-                          {log.totalTokens.toLocaleString()}
-                        </td>
-                        <td className="px-2.5 py-1.5 text-right text-amber-700 dark:text-amber-300 whitespace-nowrap">
-                          {formatCostUsd(log.estimatedCostUsd)} ({formatCostInr(log.estimatedCostUsd)})
-                        </td>
-                        <td className="px-2.5 py-1.5 text-right font-sans">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setInspectLogId(log.id);
-                            }}
-                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[10px] font-semibold text-primary hover:border-primary cursor-pointer"
-                          >
-                            <Eye size={10} /> View
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
       {/* Compact Pending Escalation Strip when collapsed */}
-      {!adminPanelOpen && pendingEscalation && (
+      {!adminPanelOpen && pendingEscalation && !stripHidden && (
         <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-xs flex items-center justify-between gap-2">
           <span className="text-amber-900 dark:text-amber-200 truncate">
             <strong className="font-semibold">AI Escalation:</strong> {pendingEscalation.ai_question_for_admin}
           </span>
-          <button
-            type="button"
-            onClick={() => setAdminPanelOpen(true)}
-            className="shrink-0 rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-white hover:opacity-90 cursor-pointer"
-          >
-            Answer AI
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setAdminPanelOpen(true)}
+              className="rounded-lg bg-amber-500 px-2.5 py-1 text-[11px] font-bold text-white hover:opacity-90 cursor-pointer"
+            >
+              Answer AI
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleDismissEscalation()}
+              className="rounded-lg border border-amber-500/40 bg-background/80 px-2 py-1 text-[11px] font-semibold text-foreground hover:bg-muted cursor-pointer"
+              title="Dismiss this escalation alert"
+            >
+              Dismiss
+            </button>
+            <button
+              type="button"
+              onClick={() => setStripHidden(true)}
+              aria-label="Hide escalation banner"
+              title="Collapse banner"
+              className="rounded-md p-1 text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+            >
+              <X size={13} />
+            </button>
+          </div>
         </div>
       )}
 
-      {/* Collapsible Admin Clarification -> AI Rephrase -> Optional Save to AI Memory Card */}
-      {adminPanelOpen && (
-        <div className="rounded-2xl border-2 border-amber-500/35 bg-gradient-to-r from-amber-500/10 via-card to-purple-500/10 p-3.5 space-y-3 text-xs">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-200">
-                  <Sparkles size={11} />
-                  {pendingEscalation?.escalation_type === "human_action_required"
-                    ? `Human Action Required: ${pendingEscalation.action_category.replaceAll("_", " ")}`
-                    : "AI Asking Admin for Context & Rephrase-to-Resolve"}
-                </span>
-              </div>
-              <p className="text-xs font-semibold text-foreground leading-snug">
-                {pendingEscalation?.ai_question_for_admin ||
-                  "Tell the AI the answer or facts in shorthand below — the AI will rephrase it into a polite customer response and optionally save it to AI Memory."}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setAdminPanelOpen(false)}
-              className="text-[11px] text-muted-foreground hover:text-foreground underline cursor-pointer"
-            >
-              Collapse
-            </button>
-          </div>
-
-          <div className="space-y-2">
-            <textarea
-              rows={2}
-              value={adminRawAnswer}
-              onChange={(e) => setAdminRawAnswer(e.target.value)}
-              placeholder="Type your raw answer for the AI (e.g. 'Tell them custom sleeve length isn't available on ready-to-ship kurtas, only XS–XXL, and they can exchange within 7 days of delivery')..."
-              className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-ring resize-y"
-            />
-
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              {isAdmin ? (
-                <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={saveToMemory}
-                    onChange={(e) => setSaveToMemory(e.target.checked)}
-                    className="size-4 rounded border-input accent-primary cursor-pointer"
-                  />
-                  <span className="inline-flex items-center gap-1">
-                    <Database size={12} className="text-purple-600 dark:text-purple-400" />
-                    Save this response to <strong>AI Memory (Store RAG)</strong> as a reference for future questions
+      {/* Bounded Scrollable Container for Expanded Panels (never pushes chat thread off-screen) */}
+      {anyDrawerOpen && (
+        <div className="max-h-[42vh] overflow-y-auto space-y-2.5 pr-0.5">
+          {/* Collapsible 10,000-Token Rolling Compaction Summary & Pinned Entity Ledger */}
+          {summaryOpen && (
+            <div className="rounded-xl border border-purple-500/30 bg-purple-500/5 p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <strong className="text-[11px] font-bold uppercase tracking-wider text-purple-800 dark:text-purple-300">
+                    10,000-Token Rolling Compaction Summary &amp; Pinned Facts Ledger
+                  </strong>
+                  <span className="text-[11px] text-muted-foreground">
+                    {exceedsCompactionThreshold
+                      ? "Thread exceeded 10,000 tokens — older turns automatically compacted"
+                      : "Rolling checkpoint passed to AI instead of full raw history when > 10,000 tokens"}
                   </span>
-                </label>
-              ) : (
-                <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                  <Lock size={12} /> Only Administrators can update AI Memory
-                </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setSummaryOpen(false)}
+                  aria-label="Collapse compaction summary"
+                  className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2 py-1 text-[11px] font-semibold text-muted-foreground hover:text-foreground hover:bg-muted transition cursor-pointer shrink-0"
+                >
+                  <ChevronUp size={12} /> Collapse
+                </button>
+              </div>
+
+              {hasPinnedFacts && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Pinned Entities:
+                  </span>
+                  {pinnedFacts.orderCodes?.map((code) => (
+                    <span
+                      key={code}
+                      className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-primary"
+                    >
+                      Order #{code}
+                    </span>
+                  ))}
+                  {pinnedFacts.phones?.map((ph) => (
+                    <span
+                      key={ph}
+                      className="rounded-full border border-border bg-card px-2 py-0.5 font-mono text-[10px] text-foreground"
+                    >
+                      Phone: {ph}
+                    </span>
+                  ))}
+                  {pinnedFacts.awbNumbers?.map((awb) => (
+                    <span
+                      key={awb}
+                      className="rounded-full border border-border bg-card px-2 py-0.5 font-mono text-[10px] text-foreground"
+                    >
+                      AWB: {awb}
+                    </span>
+                  ))}
+                  {pinnedFacts.mentionedSizes?.map((sz) => (
+                    <span
+                      key={sz}
+                      className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+                    >
+                      Size: {sz}
+                    </span>
+                  ))}
+                </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  disabled={busy || !adminRawAnswer.trim()}
-                  onClick={() => void handlePreviewRephrase()}
-                  className="h-8 px-3 text-xs"
-                >
-                  <Sparkles size={12} /> AI Rephrase into Reply Box
-                </Button>
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="sm"
-                  disabled={busy || !adminRawAnswer.trim()}
-                  onClick={() => void handleCommitEscalationAnswer()}
-                  className="h-8 px-3 text-xs"
-                >
-                  <Send size={12} />{" "}
-                  {isAdmin && saveToMemory
-                    ? "Rephrase & Save to AI Memory"
-                    : "Rephrase Only (Don't Save to Memory)"}
-                </Button>
-              </div>
+              {ticket.ai_summary ? (
+                <div className="rounded-lg border border-border bg-card p-2.5 text-xs text-foreground whitespace-pre-wrap leading-relaxed">
+                  {ticket.ai_summary}
+                </div>
+              ) : (
+                <p className="text-[11px] text-muted-foreground">
+                  No compaction checkpoint generated yet (current thread is{" "}
+                  {threadTokenEstimate.toLocaleString()} tokens). Click{" "}
+                  <strong>Compact Summary</strong> above to generate a checkpoint now.
+                </p>
+              )}
             </div>
-          </div>
+          )}
 
-          {/* Preview of Generalized PII-Scrubbed Memory Entry */}
-          {memoryPreview && isAdmin && saveToMemory && (
-            <div className="rounded-xl border border-purple-500/30 bg-purple-500/10 p-3 space-y-1.5">
-              <div className="flex items-center justify-between">
-                <strong className="text-[10px] uppercase tracking-wider text-purple-800 dark:text-purple-300">
-                  PII-Scrubbed Canonical Q&amp;A Rule to be Indexed in AI Memory:
-                </strong>
-                <span className="text-[10px] font-mono text-muted-foreground">
-                  Category: admin_memory (768-dim vector + FTS)
-                </span>
+          {/* Expandable Per-Chat & Per-Request Token Breakdown */}
+          {tokenLogOpen && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <strong className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                    Per-Chat &amp; Per-Request AI Token Breakdown
+                  </strong>
+                  <span className="font-mono text-[11px] text-foreground">
+                    In: {(chatTokenTotals?.inputTokens || 0).toLocaleString()} · Out:{" "}
+                    {(chatTokenTotals?.outputTokens || 0).toLocaleString()} · Total:{" "}
+                    {(chatTokenTotals?.totalTokens || 0).toLocaleString()} tok ·{" "}
+                    <strong>{formatCostUsd(chatTokenTotals?.estimatedCostUsd || 0)}</strong> (
+                    {formatCostInr(chatTokenTotals?.estimatedCostUsd || 0)})
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                  {embeddingTokenLogs.length > 0 && decisionTokenLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowEmbeddingRows((v) => !v)}
+                      className="rounded-full border border-border bg-card px-2 py-0.5 text-[10px] font-medium text-muted-foreground hover:text-foreground transition cursor-pointer"
+                    >
+                      {showEmbeddingRows
+                        ? "Hide internal search calls"
+                        : `+ ${embeddingTokenLogs.length} internal search`}
+                    </button>
+                  )}
+                  {chatTokenLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setInspectLogId(
+                          decisionTokenLogs[0]?.id || chatTokenLogs[0].id,
+                        )
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
+                    >
+                      <Eye size={10} /> Full Context &amp; Thinking Breakdown
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="collapse-token-breakdown-panel"
+                    onClick={() => setTokenLogOpen(false)}
+                    aria-label="Collapse token breakdown panel"
+                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2 py-1 text-[11px] font-semibold text-muted-foreground hover:text-foreground hover:bg-muted transition cursor-pointer"
+                  >
+                    <ChevronUp size={12} /> Collapse
+                  </button>
+                </div>
               </div>
-              <p className="text-xs font-semibold text-foreground">
-                Q: {memoryPreview.canonicalQuestion}
-              </p>
-              <p className="text-xs text-muted-foreground">
-                A: {memoryPreview.canonicalAnswer}
-              </p>
+
+              {chatTokenLogs.length === 0 ? (
+                <p className="text-[11px] text-muted-foreground">
+                  No AI requests logged for this conversation yet. Run AI Agent or Teach AI to record per-request usage.
+                </p>
+              ) : (
+                <div className="max-h-48 overflow-auto rounded-lg border border-border bg-card">
+                  <table className="w-full min-w-[640px] text-left text-[11px] border-collapse">
+                    <thead className="bg-muted/50 text-[10px] uppercase text-muted-foreground border-b border-border sticky top-0">
+                      <tr>
+                        <th className="px-2.5 py-1.5">AI Decision</th>
+                        <th className="px-2.5 py-1.5">Context Fed / Reasoning</th>
+                        <th className="px-2.5 py-1.5">Model</th>
+                        <th className="px-2.5 py-1.5 text-right">In / Out</th>
+                        <th className="px-2.5 py-1.5 text-right">Total</th>
+                        <th className="px-2.5 py-1.5 text-right">Cost</th>
+                        <th className="px-2.5 py-1.5 text-right">Inspect</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-border font-mono">
+                      {visibleTokenLogs.map((log) => {
+                        const cb = log.details?.contextBreakdown;
+                        const thought = log.details?.thinking?.reasoning;
+                        return (
+                          <tr
+                            key={log.id}
+                            onClick={() => setInspectLogId(log.id)}
+                            className="hover:bg-muted/25 cursor-pointer"
+                          >
+                            <td className="px-2.5 py-1.5 font-sans font-medium text-foreground whitespace-nowrap">
+                              {friendlyOp(log.operationType)}
+                            </td>
+                            <td className="px-2.5 py-1.5 font-sans text-[10px] text-muted-foreground max-w-[260px]">
+                              {cb ? (
+                                <span className="block truncate">
+                                  Mem: {cb.adminMemoryTokens} · KB: {cb.storeKnowledgeTokens} · Orders:{" "}
+                                  {cb.ordersContextTokens} · Chat: {cb.threadHistoryTokens}
+                                </span>
+                              ) : null}
+                              {thought ? (
+                                <span className="block truncate text-foreground/80">{thought}</span>
+                              ) : (
+                                !cb && <span>Click to view decision process</span>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">
+                              {log.model}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right text-muted-foreground whitespace-nowrap">
+                              {log.inputTokens.toLocaleString()} / {log.outputTokens.toLocaleString()}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-semibold text-foreground whitespace-nowrap">
+                              {log.totalTokens.toLocaleString()}
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right text-amber-700 dark:text-amber-300 whitespace-nowrap">
+                              {formatCostUsd(log.estimatedCostUsd)} ({formatCostInr(log.estimatedCostUsd)})
+                            </td>
+                            <td className="px-2.5 py-1.5 text-right font-sans">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setInspectLogId(log.id);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[10px] font-semibold text-primary hover:border-primary cursor-pointer"
+                              >
+                                <Eye size={10} /> View
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Collapsible Admin Clarification -> AI Rephrase -> Optional Save to AI Memory Card */}
+          {adminPanelOpen && (
+            <div className="rounded-2xl border-2 border-amber-500/35 bg-gradient-to-r from-amber-500/10 via-card to-purple-500/10 p-3.5 space-y-3 text-xs">
+              <div className="flex items-start justify-between gap-3">
+                <div className="space-y-1 min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-200">
+                      <Sparkles size={11} />
+                      {pendingEscalation?.escalation_type === "human_action_required"
+                        ? `Human Action Required: ${pendingEscalation.action_category.replaceAll("_", " ")}`
+                        : "AI Asking Admin for Context & Rephrase-to-Resolve"}
+                    </span>
+                  </div>
+                  <p className="text-xs font-semibold text-foreground leading-snug">
+                    {pendingEscalation?.ai_question_for_admin ||
+                      "Tell the AI the answer or facts in shorthand below — the AI will rephrase it into a polite customer response and optionally save it to AI Memory."}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {pendingEscalation && (
+                    <button
+                      type="button"
+                      data-testid="dismiss-escalation-btn"
+                      disabled={busy}
+                      onClick={() => void handleDismissEscalation()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-destructive/35 bg-destructive/10 px-2.5 py-1 text-[11px] font-semibold text-destructive hover:bg-destructive/20 transition cursor-pointer"
+                      title="Mark this escalation alert as dismissed"
+                    >
+                      <X size={12} /> Dismiss
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="collapse-escalation-panel"
+                    onClick={() => setAdminPanelOpen(false)}
+                    aria-label="Collapse escalation panel"
+                    className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-semibold text-foreground hover:bg-muted transition cursor-pointer"
+                  >
+                    <ChevronUp size={12} /> Collapse
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <textarea
+                  rows={2}
+                  value={adminRawAnswer}
+                  onChange={(e) => setAdminRawAnswer(e.target.value)}
+                  placeholder="Type your raw answer for the AI (e.g. 'Tell them custom sleeve length isn't available on ready-to-ship kurtas, only XS–XXL, and they can exchange within 7 days of delivery')..."
+                  className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-ring resize-y"
+                />
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  {isAdmin ? (
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={saveToMemory}
+                        onChange={(e) => setSaveToMemory(e.target.checked)}
+                        className="size-4 rounded border-input accent-primary cursor-pointer"
+                      />
+                      <span className="inline-flex items-center gap-1">
+                        <Database size={12} className="text-purple-600 dark:text-purple-400" />
+                        Save this response to <strong>AI Memory (Store RAG)</strong> as a reference for future questions
+                      </span>
+                    </label>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <Lock size={12} /> Only Administrators can update AI Memory
+                    </span>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy || !adminRawAnswer.trim()}
+                      onClick={() => void handlePreviewRephrase()}
+                      className="h-8 px-3 text-xs"
+                    >
+                      <Sparkles size={12} /> AI Rephrase into Reply Box
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      disabled={busy || !adminRawAnswer.trim()}
+                      onClick={() => void handleCommitEscalationAnswer()}
+                      className="h-8 px-3 text-xs"
+                    >
+                      <Send size={12} />{" "}
+                      {isAdmin && saveToMemory
+                        ? "Rephrase & Save to AI Memory"
+                        : "Rephrase Only (Don't Save to Memory)"}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Preview of Generalized PII-Scrubbed Memory Entry */}
+              {memoryPreview && isAdmin && saveToMemory && (
+                <div className="rounded-xl border border-purple-500/30 bg-purple-500/10 p-3 space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <strong className="text-[10px] uppercase tracking-wider text-purple-800 dark:text-purple-300">
+                      PII-Scrubbed Canonical Q&amp;A Rule to be Indexed in AI Memory:
+                    </strong>
+                    <span className="text-[10px] font-mono text-muted-foreground">
+                      Category: admin_memory (768-dim vector + FTS)
+                    </span>
+                  </div>
+                  <p className="text-xs font-semibold text-foreground">
+                    Q: {memoryPreview.canonicalQuestion}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    A: {memoryPreview.canonicalAnswer}
+                  </p>
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -652,6 +652,62 @@ async function POSTHandler(r: Request) {
       });
     }
 
+    if (b.action === "ai_dismiss_escalation") {
+      const ticketId = String(b.ticketId || "").trim();
+      const escalationId = b.escalationId ? String(b.escalationId).trim() : "";
+      if (!ticketId) {
+        throw new HttpError(400, "Ticket ID is required");
+      }
+      const db = await operationsDb();
+      await db.transaction(async (sql) => {
+        const ticket = await ticketAccess(sql, ticketId, u, true);
+        if (escalationId) {
+          await sql`
+            UPDATE support_ai_escalations
+            SET status = 'dismissed', answered_by = ${u.id}, answered_at = NOW()
+            WHERE id = ${escalationId} AND ticket_id = ${ticketId} AND status = 'pending'
+          `;
+        } else {
+          await sql`
+            UPDATE support_ai_escalations
+            SET status = 'dismissed', answered_by = ${u.id}, answered_at = NOW()
+            WHERE ticket_id = ${ticketId} AND status = 'pending'
+          `;
+        }
+        const [remaining] = await sql`
+          SELECT id FROM support_ai_escalations
+          WHERE ticket_id = ${ticketId} AND status = 'pending'
+          LIMIT 1
+        `;
+        if (
+          !remaining &&
+          (ticket.ai_status === "needs_human_action" ||
+            ticket.ai_status === "needs_admin_input")
+        ) {
+          const [draftMsg] = await sql`
+            SELECT id FROM support_messages
+            WHERE ticket_id = ${ticketId} AND delivery_status = 'ai_draft'
+            LIMIT 1
+          `;
+          const nextAiStatus = draftMsg ? "draft_ready" : "idle";
+          await sql`
+            UPDATE support_tickets
+            SET ai_status = ${nextAiStatus},
+                version = version + 1,
+                updated_at = NOW()
+            WHERE id = ${ticketId}
+          `;
+        }
+        await supportEvent(sql, u.id, ticketId, "ai_escalation_dismissed", {
+          escalationId: escalationId || null,
+        });
+      });
+      return Response.json({
+        ok: true,
+        notice: "AI escalation alert dismissed.",
+      });
+    }
+
     if (b.action === "ai_knowledge_sync") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
       const syncRes = await syncStoreKnowledgeToRag(u.id);
