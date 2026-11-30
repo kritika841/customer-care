@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
+  BrainCircuit,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   Truck,
 } from "lucide-react";
 import { Button } from "./ui/button";
+import { readJson, requestErrorMessage } from "../lib/http";
 import { cleanTicketPreviewText, formatShortDate, getChannelBadge, type CustomerInfo, type Message } from "../lib/support-ui";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -35,6 +37,7 @@ export default function AgentQueueView({
   messages,
   orders,
   customer,
+  isAdmin = false,
   busy,
   onSelectTicket,
   onSendAiResponse,
@@ -47,6 +50,7 @@ export default function AgentQueueView({
   messages: Message[];
   orders: QueueOrder[];
   customer: CustomerInfo;
+  isAdmin?: boolean;
   busy: boolean;
   onSelectTicket: (ticketId: string) => void;
   onSendAiResponse: (ticketId: string, proposedBody: string, version?: number) => Promise<boolean>;
@@ -57,6 +61,7 @@ export default function AgentQueueView({
     proposedReply: string;
     declineReason: string;
     correctedReply: string;
+    saveToMemory: boolean;
   }) => Promise<boolean>;
   onTrackOrder: (target: {
     awb?: string;
@@ -92,13 +97,17 @@ export default function AgentQueueView({
   const latestInbound = [...visibleChat].reverse().find((m) => m.direction === "inbound");
 
   const [draftEdits, setDraftEdits] = useState<
-    Record<string, { body?: string; reason?: string }>
+    Record<string, { body?: string; reason?: string; saveToMemory?: boolean; paraphrased?: boolean }>
   >({});
+  const [paraphraseBusy, setParaphraseBusy] = useState(false);
+  const [paraphraseErr, setParaphraseErr] = useState("");
   const threadEndRef = useRef<HTMLDivElement | null>(null);
 
   const defaultDraft = aiDraftMsg?.body || currentSummary?.ai_reply_body || "";
   const composerBody = draftEdits[activeId]?.body ?? defaultDraft;
   const correctionReason = draftEdits[activeId]?.reason ?? "";
+  const saveToMemory = draftEdits[activeId]?.saveToMemory ?? isAdmin;
+  const isParaphrased = draftEdits[activeId]?.paraphrased ?? false;
 
   const setComposerBody = (val: string) =>
     setDraftEdits((prev) => ({
@@ -110,6 +119,18 @@ export default function AgentQueueView({
     setDraftEdits((prev) => ({
       ...prev,
       [activeId]: { ...prev[activeId], reason: val },
+    }));
+
+  const setSaveToMemory = (val: boolean) =>
+    setDraftEdits((prev) => ({
+      ...prev,
+      [activeId]: { ...prev[activeId], saveToMemory: val },
+    }));
+
+  const setParaphrased = (val: boolean) =>
+    setDraftEdits((prev) => ({
+      ...prev,
+      [activeId]: { ...prev[activeId], paraphrased: val },
     }));
 
   useEffect(() => {
@@ -319,43 +340,154 @@ export default function AgentQueueView({
                 type="text"
                 value={correctionReason}
                 onChange={(e) => setCorrectionReason(e.target.value)}
-                placeholder="Optional: reason if correcting AI (general corrections teach AI; order-specific queries are skipped)…"
+                placeholder="Reason for declining/correcting AI response…"
                 className="h-8 w-full rounded-lg border border-input bg-background px-3 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-ring"
               />
             )}
             <textarea
               rows={3}
               value={composerBody}
-              onChange={(e) => setComposerBody(e.target.value)}
-              placeholder="Write or correct the response for this customer…"
-              className="w-full rounded-xl border border-input bg-background p-2.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-ring resize-y"
+              onChange={(e) => {
+                setComposerBody(e.target.value);
+                if (!e.target.value.trim()) setParaphrased(false);
+              }}
+              placeholder="Write your response for this customer — click Paraphrase with AI to polish grammar & tone…"
+              className={`w-full rounded-xl border bg-background p-2.5 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-ring resize-y ${
+                isParaphrased ? "border-success/50" : "border-input"
+              }`}
             />
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              {isAdmin ? (
+                <label className="inline-flex items-center gap-1.5 text-foreground cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={saveToMemory}
+                    onChange={(e) => setSaveToMemory(e.target.checked)}
+                    className="size-3.5 rounded border-input accent-primary cursor-pointer"
+                  />
+                  <BrainCircuit size={12} className="text-purple-600 dark:text-purple-400" />
+                  <span>Update AI Memory with this teaching</span>
+                </label>
+              ) : (
+                <span className="text-muted-foreground">
+                  AI Memory updates are admin-only
+                </span>
+              )}
+              {paraphraseErr && <span className="text-destructive">{paraphraseErr}</span>}
+              {isParaphrased && !paraphraseErr && (
+                <span className="text-success font-medium">Polished by AI · Ready to send</span>
+              )}
+            </div>
           </div>
 
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={busy || !composerBody.trim()}
-            className="h-10 px-4 text-xs shrink-0"
-            onClick={async () => {
-              const replyText = composerBody.trim();
-              if (!replyText) return;
-              const isEdited = Boolean(aiProposed && replyText !== aiProposed.trim()) || Boolean(correctionReason.trim());
-              const ok = await onSendCorrectedResponse({
-                ticketId: ticket.id,
-                version: ticket.version,
-                customerQuery: latestInbound?.body || ticket.subject || "",
-                proposedReply: aiProposed,
-                declineReason:
-                  correctionReason.trim() ||
-                  (isEdited ? "Agent corrected response in Human Intervention Queue" : "Agent handled in Human Intervention Queue"),
-                correctedReply: replyText,
-              });
-              if (ok) advanceToNext(ticket.id);
-            }}
-          >
-            <Send size={13} /> Send &amp; Next Query
-          </Button>
+          <div className="flex flex-col gap-1.5 shrink-0">
+            {!isParaphrased ? (
+              <>
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={busy || paraphraseBusy || !composerBody.trim()}
+                  className="h-10 px-4 text-xs shrink-0"
+                  onClick={async () => {
+                    const draftText = composerBody.trim();
+                    if (!draftText) return;
+                    setParaphraseBusy(true);
+                    setParaphraseErr("");
+                    try {
+                      const res = await readJson<{ ok: boolean; paraphrasedReply: string }>(
+                        await fetch("/api/support", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            action: "ai_paraphrase_reply",
+                            ticketId: ticket.id,
+                            customerName:
+                              customer.name || ticket.external_username || ticket.customer_name || "Customer",
+                            channel: ticket.channel || "email",
+                            customerQuery: latestInbound?.body || ticket.subject || "",
+                            proposedReply: aiProposed,
+                            declineReason: correctionReason.trim(),
+                            draftResponse: draftText,
+                          }),
+                        }),
+                      );
+                      setComposerBody(res.paraphrasedReply || draftText);
+                      setParaphrased(true);
+                    } catch (err) {
+                      setParaphraseErr(requestErrorMessage(err, "Paraphrase failed"));
+                    } finally {
+                      setParaphraseBusy(false);
+                    }
+                  }}
+                >
+                  <Sparkles size={13} className={paraphraseBusy ? "spin" : ""} />
+                  {paraphraseBusy ? "Paraphrasing…" : "Paraphrase with AI"}
+                </Button>
+                <button
+                  type="button"
+                  disabled={busy || paraphraseBusy || !composerBody.trim()}
+                  onClick={async () => {
+                    const replyText = composerBody.trim();
+                    if (!replyText) return;
+                    const isEdited =
+                      Boolean(aiProposed && replyText !== aiProposed.trim()) ||
+                      Boolean(correctionReason.trim());
+                    const ok = await onSendCorrectedResponse({
+                      ticketId: ticket.id,
+                      version: ticket.version,
+                      customerQuery: latestInbound?.body || ticket.subject || "",
+                      proposedReply: aiProposed,
+                      declineReason:
+                        correctionReason.trim() ||
+                        (isEdited
+                          ? "Agent corrected response in Human Intervention Queue"
+                          : "Agent handled in Human Intervention Queue"),
+                      correctedReply: replyText,
+                      saveToMemory: isAdmin ? saveToMemory : false,
+                    });
+                    if (ok) advanceToNext(ticket.id);
+                  }}
+                  className="text-[10px] text-muted-foreground hover:text-foreground underline cursor-pointer disabled:opacity-40"
+                >
+                  Send as written
+                </button>
+              </>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy || !composerBody.trim()}
+                className="h-10 px-4 text-xs shrink-0 bg-success hover:bg-success/90 border-success text-white"
+                onClick={async () => {
+                  const replyText = composerBody.trim();
+                  if (!replyText) return;
+                  const isEdited =
+                    Boolean(aiProposed && replyText !== aiProposed.trim()) ||
+                    Boolean(correctionReason.trim());
+                  const ok = await onSendCorrectedResponse({
+                    ticketId: ticket.id,
+                    version: ticket.version,
+                    customerQuery: latestInbound?.body || ticket.subject || "",
+                    proposedReply: aiProposed,
+                    declineReason:
+                      correctionReason.trim() ||
+                      (isEdited
+                        ? "Agent corrected response in Human Intervention Queue"
+                        : "Agent handled in Human Intervention Queue"),
+                    correctedReply: replyText,
+                    saveToMemory: isAdmin ? saveToMemory : false,
+                  });
+                  if (ok) {
+                    setParaphrased(false);
+                    advanceToNext(ticket.id);
+                  }
+                }}
+              >
+                <Send size={13} /> Send &amp; Next Query
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     </div>

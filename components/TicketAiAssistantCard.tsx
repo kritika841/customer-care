@@ -13,10 +13,18 @@ import {
   ChevronUp,
   ShieldCheck,
   Coins,
+  Eye,
+  Lock,
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { readJson, requestErrorMessage } from "../lib/http";
-import { formatCostInr, formatCostUsd, formatTokensCompact } from "../lib/support-ui";
+import {
+  formatCostInr,
+  formatCostUsd,
+  formatTokensCompact,
+  type AiTokenTraceDetails,
+} from "../lib/support-ui";
+import TokenBreakdownModal, { type InspectableTokenLog } from "./TokenBreakdownModal";
 
 export type AiEscalationItem = {
   id: string;
@@ -40,6 +48,7 @@ export default function TicketAiAssistantCard({
   chatTokenLogs = [],
   compactionThreshold = 10000,
   approvalModeEnabled = true,
+  isAdmin = false,
   latestInboundText,
   onLoadIntoComposer,
   onRefreshTicket,
@@ -76,10 +85,12 @@ export default function TicketAiAssistantCard({
     outputTokens: number;
     totalTokens: number;
     estimatedCostUsd: number;
+    details?: AiTokenTraceDetails;
     createdAt: string;
   }>;
   compactionThreshold?: number;
   approvalModeEnabled?: boolean;
+  isAdmin?: boolean;
   latestInboundText: string;
   onLoadIntoComposer: (rephrasedBody: string) => void;
   onRefreshTicket: () => Promise<void>;
@@ -89,8 +100,9 @@ export default function TicketAiAssistantCard({
   const [adminPanelOpen, setAdminPanelOpen] = useState<boolean>(false);
   const [summaryOpen, setSummaryOpen] = useState<boolean>(false);
   const [tokenLogOpen, setTokenLogOpen] = useState<boolean>(false);
+  const [inspectLogId, setInspectLogId] = useState<string | null>(null);
   const [adminRawAnswer, setAdminRawAnswer] = useState<string>("");
-  const [saveToMemory, setSaveToMemory] = useState<boolean>(true);
+  const [saveToMemory, setSaveToMemory] = useState<boolean>(isAdmin);
   const [memoryPreview, setMemoryPreview] = useState<{
     canonicalMemoryTitle: string;
     canonicalQuestion: string;
@@ -233,7 +245,7 @@ export default function TicketAiAssistantCard({
             escalationId: pendingEscalation?.id,
             adminRawAnswer: adminRawAnswer.trim(),
             rephrasedCustomerReply: memoryPreview?.customerReply,
-            saveToMemory,
+            saveToMemory: isAdmin ? saveToMemory : false,
             canonicalMemoryTitle: memoryPreview?.canonicalMemoryTitle,
             canonicalQuestion: memoryPreview?.canonicalQuestion,
             canonicalAnswer: memoryPreview?.canonicalAnswer,
@@ -476,13 +488,24 @@ export default function TicketAiAssistantCard({
             <strong className="text-[11px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
               Per-Chat &amp; Per-Request AI Token Breakdown
             </strong>
-            <span className="font-mono text-[11px] text-foreground">
-              In: {(chatTokenTotals?.inputTokens || 0).toLocaleString()} · Out:{" "}
-              {(chatTokenTotals?.outputTokens || 0).toLocaleString()} · Total:{" "}
-              {(chatTokenTotals?.totalTokens || 0).toLocaleString()} tok ·{" "}
-              <strong>{formatCostUsd(chatTokenTotals?.estimatedCostUsd || 0)}</strong> (
-              {formatCostInr(chatTokenTotals?.estimatedCostUsd || 0)})
-            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-mono text-[11px] text-foreground">
+                In: {(chatTokenTotals?.inputTokens || 0).toLocaleString()} · Out:{" "}
+                {(chatTokenTotals?.outputTokens || 0).toLocaleString()} · Total:{" "}
+                {(chatTokenTotals?.totalTokens || 0).toLocaleString()} tok ·{" "}
+                <strong>{formatCostUsd(chatTokenTotals?.estimatedCostUsd || 0)}</strong> (
+                {formatCostInr(chatTokenTotals?.estimatedCostUsd || 0)})
+              </span>
+              {chatTokenLogs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setInspectLogId(chatTokenLogs[0].id)}
+                  className="inline-flex items-center gap-1 rounded-full border border-primary/40 bg-primary/10 px-2.5 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
+                >
+                  <Eye size={10} /> Full Context &amp; Thinking Breakdown
+                </button>
+              )}
+            </div>
           </div>
 
           {chatTokenLogs.length === 0 ? (
@@ -490,49 +513,77 @@ export default function TicketAiAssistantCard({
               No AI requests logged for this conversation yet. Run AI Agent or Teach AI to record per-request usage.
             </p>
           ) : (
-            <div className="max-h-44 overflow-y-auto rounded-lg border border-border bg-card">
+            <div className="max-h-56 overflow-y-auto rounded-lg border border-border bg-card">
               <table className="w-full text-left text-[11px] border-collapse">
                 <thead className="bg-muted/50 text-[10px] uppercase text-muted-foreground border-b border-border">
                   <tr>
                     <th className="px-2.5 py-1.5">Request</th>
+                    <th className="px-2.5 py-1.5">Context Fed / Reasoning</th>
                     <th className="px-2.5 py-1.5">Model</th>
                     <th className="px-2.5 py-1.5 text-right">In / Out</th>
                     <th className="px-2.5 py-1.5 text-right">Total</th>
                     <th className="px-2.5 py-1.5 text-right">Cost</th>
-                    <th className="px-2.5 py-1.5 text-right">When</th>
+                    <th className="px-2.5 py-1.5 text-right">Inspect</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border font-mono">
-                  {chatTokenLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-muted/20">
-                      <td className="px-2.5 py-1 font-sans font-medium text-foreground capitalize">
-                        {log.operationType.replaceAll("_", " ")}
-                        {log.messageId ? (
-                          <span className="ml-1 text-[10px] text-muted-foreground">
-                            (linked msg)
-                          </span>
-                        ) : null}
-                      </td>
-                      <td className="px-2.5 py-1 text-muted-foreground">{log.model}</td>
-                      <td className="px-2.5 py-1 text-right text-muted-foreground">
-                        {log.inputTokens.toLocaleString()} / {log.outputTokens.toLocaleString()}
-                      </td>
-                      <td className="px-2.5 py-1 text-right font-semibold text-foreground">
-                        {log.totalTokens.toLocaleString()}
-                      </td>
-                      <td className="px-2.5 py-1 text-right text-amber-700 dark:text-amber-300">
-                        {formatCostUsd(log.estimatedCostUsd)} ({formatCostInr(log.estimatedCostUsd)})
-                      </td>
-                      <td className="px-2.5 py-1 text-right text-muted-foreground font-sans">
-                        {new Date(log.createdAt).toLocaleString("en-IN", {
-                          day: "numeric",
-                          month: "short",
-                          hour: "numeric",
-                          minute: "2-digit",
-                        })}
-                      </td>
-                    </tr>
-                  ))}
+                  {chatTokenLogs.map((log) => {
+                    const cb = log.details?.contextBreakdown;
+                    const thought = log.details?.thinking?.reasoning;
+                    return (
+                      <tr
+                        key={log.id}
+                        onClick={() => setInspectLogId(log.id)}
+                        className="hover:bg-muted/25 cursor-pointer"
+                      >
+                        <td className="px-2.5 py-1.5 font-sans font-medium text-foreground capitalize whitespace-nowrap">
+                          {log.operationType.replaceAll("_", " ")}
+                          {log.messageId ? (
+                            <span className="ml-1 text-[10px] text-muted-foreground">
+                              (linked msg)
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="px-2.5 py-1.5 font-sans text-[10px] text-muted-foreground max-w-[260px]">
+                          {cb ? (
+                            <span className="block truncate">
+                              Mem: {cb.adminMemoryTokens} · KB: {cb.storeKnowledgeTokens} · Orders:{" "}
+                              {cb.ordersContextTokens} · Chat: {cb.threadHistoryTokens}
+                            </span>
+                          ) : null}
+                          {thought ? (
+                            <span className="block truncate text-foreground/80">{thought}</span>
+                          ) : (
+                            !cb && <span>Click to view full trace</span>
+                          )}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">
+                          {log.model}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right text-muted-foreground whitespace-nowrap">
+                          {log.inputTokens.toLocaleString()} / {log.outputTokens.toLocaleString()}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right font-semibold text-foreground whitespace-nowrap">
+                          {log.totalTokens.toLocaleString()}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right text-amber-700 dark:text-amber-300 whitespace-nowrap">
+                          {formatCostUsd(log.estimatedCostUsd)} ({formatCostInr(log.estimatedCostUsd)})
+                        </td>
+                        <td className="px-2.5 py-1.5 text-right font-sans">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setInspectLogId(log.id);
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[10px] font-semibold text-primary hover:border-primary cursor-pointer"
+                          >
+                            <Eye size={10} /> View
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -593,18 +644,24 @@ export default function TicketAiAssistantCard({
             />
 
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={saveToMemory}
-                  onChange={(e) => setSaveToMemory(e.target.checked)}
-                  className="size-4 rounded border-input accent-primary cursor-pointer"
-                />
-                <span className="inline-flex items-center gap-1">
-                  <Database size={12} className="text-purple-600 dark:text-purple-400" />
-                  Save this response to <strong>AI Memory (Store RAG)</strong> as a reference for future questions
+              {isAdmin ? (
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={saveToMemory}
+                    onChange={(e) => setSaveToMemory(e.target.checked)}
+                    className="size-4 rounded border-input accent-primary cursor-pointer"
+                  />
+                  <span className="inline-flex items-center gap-1">
+                    <Database size={12} className="text-purple-600 dark:text-purple-400" />
+                    Save this response to <strong>AI Memory (Store RAG)</strong> as a reference for future questions
+                  </span>
+                </label>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <Lock size={12} /> Only Administrators can update AI Memory
                 </span>
-              </label>
+              )}
 
               <div className="flex flex-wrap items-center gap-2">
                 <Button
@@ -626,7 +683,7 @@ export default function TicketAiAssistantCard({
                   className="h-8 px-3 text-xs"
                 >
                   <Send size={12} />{" "}
-                  {saveToMemory
+                  {isAdmin && saveToMemory
                     ? "Rephrase & Save to AI Memory"
                     : "Rephrase Only (Don't Save to Memory)"}
                 </Button>
@@ -635,7 +692,7 @@ export default function TicketAiAssistantCard({
           </div>
 
           {/* Preview of Generalized PII-Scrubbed Memory Entry */}
-          {memoryPreview && saveToMemory && (
+          {memoryPreview && isAdmin && saveToMemory && (
             <div className="rounded-xl border border-purple-500/30 bg-purple-500/10 p-3 space-y-1.5">
               <div className="flex items-center justify-between">
                 <strong className="text-[10px] uppercase tracking-wider text-purple-800 dark:text-purple-300">
@@ -654,6 +711,15 @@ export default function TicketAiAssistantCard({
             </div>
           )}
         </div>
+      )}
+
+      {inspectLogId && (
+        <TokenBreakdownModal
+          title={`AI Breakdown · ${ticket.customer_name || ticket.external_username || ticket.subject || "Conversation"}`}
+          logs={chatTokenLogs as InspectableTokenLog[]}
+          initialLogId={inspectLogId}
+          onClose={() => setInspectLogId(null)}
+        />
       )}
     </div>
   );

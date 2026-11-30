@@ -34,6 +34,8 @@ import {
   Phone,
   Package,
   Coins,
+  Eye,
+  Ban,
 } from "lucide-react";
 import SupportSidebar from "../components/SupportSidebar";
 import SupportTopBar from "../components/SupportTopBar";
@@ -45,7 +47,7 @@ import ExcelReviewTable, { type ExcelColumnDef } from "../components/ExcelReview
 import AgentQueueView from "../components/AgentQueueView";
 import OrderTrackingModal from "../components/OrderTrackingModal";
 import DeclineReplyModal from "../components/DeclineReplyModal";
-import FloatingMemoryDock from "../components/FloatingMemoryDock";
+import TokenBreakdownModal, { type InspectableTokenLog } from "../components/TokenBreakdownModal";
 import SupportErrorBoundary from "../components/SupportErrorBoundary";
 import SupportLogsView from "../components/SupportLogsView";
 import SupportSettingsView from "../components/SupportSettingsView";
@@ -60,8 +62,6 @@ import {
   extractLegacyAttachmentUrls,
   fileToBase64Attachment,
   formatBytes,
-  formatChatModelLabel,
-  formatCostInr,
   formatCostUsd,
   formatShortDate,
   formatTokensCompact,
@@ -132,10 +132,17 @@ export default function SupportPanel({
   const [declineTarget, setDeclineTarget] = useState<{
     id: string;
     ticketNumber: number;
+    channel?: string;
     customerLabel: string;
     customerQuery: string;
     proposedReply: string;
     version?: number;
+  } | null>(null);
+  const [tokenInspectModal, setTokenInspectModal] = useState<{
+    title: string;
+    logs: InspectableTokenLog[];
+    initialLogId?: string | null;
+    loading?: boolean;
   } | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string; downloadUrl: string } | null>(null);
   const [activeMacro, setActiveMacro] = useState<ActiveMacro | null>(null);
@@ -170,6 +177,7 @@ export default function SupportPanel({
   const threadEndRef = useRef<HTMLDivElement | null>(null);
   const streamSignatureRef = useRef("");
   const selectedVersionRef = useRef<{ id: string; version: number | null }>({ id: "", version: null });
+  const deletedTicketIdRef = useRef("");
   const masonryCols = useSyncExternalStore(subscribeResize, getColumnSnapshot, () => 3);
 
   useEffect(() => {
@@ -219,7 +227,7 @@ export default function SupportPanel({
         setLiveViewers(next.activeViewers || []);
         setStaleVersion(false);
         setLoaded(true);
-        setError("");
+        if (!quiet) setError("");
       } catch (e) {
         if (!controller.signal.aborted) setError(requestErrorMessage(e, "Could not load support"));
       } finally {
@@ -302,7 +310,9 @@ export default function SupportPanel({
     return () => {
       clearTimeout(initial);
       clearInterval(interval);
-      ping(true);
+      if (deletedTicketIdRef.current !== selected) {
+        ping(true);
+      }
     };
   }, [active, selected]);
 
@@ -367,14 +377,50 @@ export default function SupportPanel({
   const chatMessages = activeMessages.filter((m) => m.direction !== "note");
   const internalNotes = activeMessages.filter((m) => m.direction === "note");
   const activeCustomer = data.customer as CustomerInfo;
-  const canManage =
+  const hasAdminRole =
     isAdmin ||
+    String(userRole || "")
+      .toLowerCase()
+      .split(",")
+      .map((r) => r.trim())
+      .includes("admin");
+  const canManage =
+    hasAdminRole ||
     Boolean(data.canManage) ||
     String(userRole || "")
       .toLowerCase()
       .split(",")
       .map((r) => r.trim())
       .some((r) => r === "admin" || r === "support_manager");
+
+  async function openTicketTokenBreakdown(
+    ticketId: string,
+    title: string,
+    preferredMessageId?: string | null,
+  ) {
+    setTokenInspectModal({ title, logs: [], loading: true });
+    try {
+      const res = await readJson<{ ok: boolean; logs: InspectableTokenLog[] }>(
+        await fetch(
+          `/api/support?mode=ticket_token_logs&ticketId=${encodeURIComponent(ticketId)}`,
+          { cache: "no-store" },
+        ),
+      );
+      const logs = res.logs || [];
+      const matched = preferredMessageId
+        ? logs.find((l) => l.messageId === preferredMessageId)
+        : logs[0];
+      setTokenInspectModal({
+        title,
+        logs,
+        initialLogId: matched?.id || logs[0]?.id || null,
+        loading: false,
+      });
+    } catch (err) {
+      setTokenInspectModal(null);
+      setError(requestErrorMessage(err, "Could not load token consumption breakdown"));
+    }
+  }
 
   const selectView = useCallback(
     (next: "tickets" | "queue" | "ai" | "insights" | "settings" | "logs") => {
@@ -584,6 +630,7 @@ export default function SupportPanel({
         })
       );
       if (result.deleted) {
+        deletedTicketIdRef.current = targetTicketId ?? selected;
         setSelected("");
         setBody("");
         setPendingAttachments([]);
@@ -720,7 +767,37 @@ export default function SupportPanel({
 
   type TicketListRow = Data["tickets"][number];
 
+  const toggleTicketSelection = (ticketId: string) => {
+    setSelectedTickets((prev) =>
+      prev.includes(ticketId) ? prev.filter((id) => id !== ticketId) : [...prev, ticketId],
+    );
+  };
+
   const excelColumns: ExcelColumnDef<TicketListRow>[] = [
+    ...(canManage
+      ? [
+          {
+            id: "select",
+            label: "✓",
+            defaultWidth: 38,
+            minWidth: 34,
+            maxWidth: 44,
+            sortable: false,
+            renderCell: (t: TicketListRow) => (
+              <div className="flex items-center justify-center">
+                <input
+                  type="checkbox"
+                  aria-label={`Select ticket #${String(t.ticket_number).padStart(4, "0")}`}
+                  checked={selectedTickets.includes(t.id)}
+                  onClick={(e) => e.stopPropagation()}
+                  onChange={() => toggleTicketSelection(t.id)}
+                  className="size-3.5 rounded border-input accent-primary cursor-pointer"
+                />
+              </div>
+            ),
+          },
+        ]
+      : []),
     {
       id: "customer",
       label: "Customer",
@@ -750,10 +827,52 @@ export default function SupportPanel({
               </div>
             )}
             {Number(t.ai_total_tokens || 0) > 0 && (
-              <div className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-1.5 py-0.2 text-[10px] font-mono text-amber-700 dark:text-amber-300">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void openTicketTokenBreakdown(
+                    t.id,
+                    `#${String(t.ticket_number).padStart(4, "0")} · ${t.external_username || t.customer_name || t.customer_email}`,
+                  );
+                }}
+                title="Click to view full AI context fed, memory used, thinking & token breakdown"
+                className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.2 text-[10px] font-mono text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition cursor-pointer"
+              >
                 <Coins size={9} />
                 {formatTokensCompact(Number(t.ai_total_tokens))} tok ·{" "}
                 {formatCostUsd(Number(t.ai_total_cost_usd || 0))}
+                <Eye size={9} className="opacity-75" />
+              </button>
+            )}
+            {t.channel === "email" && t.domain_flag_status === "flagged" && (
+              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                <span
+                  title={String(t.domain_flag_reason || "AI flagged this email domain as no-response")}
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.2 text-[9px] font-bold text-amber-800 dark:text-amber-300"
+                >
+                  <Ban size={9} /> No-Response Domain?
+                </span>
+                {canManage && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const emailAddr = String(t.reply_to_email || t.customer_email || "");
+                      const dom = emailAddr.split("@")[1] || "";
+                      if (dom) {
+                        void act("email_domains_restrict", {
+                          domains: [dom],
+                          resolveExistingOpen: true,
+                        });
+                      }
+                    }}
+                    className="rounded-full bg-destructive/15 px-1.5 py-0.2 text-[9px] font-bold text-destructive hover:bg-destructive hover:text-white transition cursor-pointer"
+                  >
+                    Restrict
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -805,11 +924,24 @@ export default function SupportPanel({
                   </span>
                 )}
                 {Number(t.ai_reply_tokens || 0) > 0 && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-mono text-amber-700 dark:text-amber-300">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void openTicketTokenBreakdown(
+                        t.id,
+                        `#${String(t.ticket_number).padStart(4, "0")} · AI Draft Breakdown`,
+                        String(t.ai_reply_id || "") || null,
+                      );
+                    }}
+                    title="Inspect what went into this AI response, how it thought & tokens consumed"
+                    className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-mono text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition cursor-pointer"
+                  >
                     <Coins size={9} />
                     Msg: {formatTokensCompact(Number(t.ai_reply_tokens))} tok ·{" "}
                     {formatCostUsd(Number(t.ai_reply_cost_usd || 0))}
-                  </span>
+                    <Eye size={9} />
+                  </button>
                 )}
               </div>
             </div>
@@ -998,6 +1130,7 @@ export default function SupportPanel({
                 setDeclineTarget({
                   id: t.id,
                   ticketNumber: Number(t.ticket_number),
+                  channel: String(t.channel || "email"),
                   customerLabel: String(t.external_username || t.customer_name || t.customer_email || ""),
                   customerQuery: queryText,
                   proposedReply: String(t.ai_reply_body || ""),
@@ -1026,10 +1159,10 @@ export default function SupportPanel({
       <SupportSidebar
         activeNav={viewMode}
         canManage={canManage}
-        isAdmin={isAdmin || userRole === "admin"}
+        isAdmin={hasAdminRole}
         nomenclature={{ singular: ticketSingular, plural: ticketPlural }}
         openCount={Number(data.summary.open || 0)}
-        humanQueueCount={Number(data.summary.ai_needs_admin || 0)}
+        humanQueueCount={Number(data.summary.human_queue ?? data.summary.ai_needs_admin ?? 0)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectView={(next) => {
@@ -1044,7 +1177,7 @@ export default function SupportPanel({
       <SupportTopBar
         activeNav={viewMode}
         canManage={canManage}
-        isAdmin={isAdmin || userRole === "admin"}
+        isAdmin={hasAdminRole}
         userLabel={userLabel}
         userEmail={userEmail}
         nomenclature={{ singular: ticketSingular, plural: ticketPlural }}
@@ -1076,7 +1209,7 @@ export default function SupportPanel({
       {/* MAIN FULL-WIDTH CONTENT */}
       {!inTicketWorkspace && (
       <main className="flex-1 min-w-0">
-        <div className="mx-auto w-full max-w-[1640px] px-4 sm:px-6 py-4 pb-20 space-y-4">
+        <div className="mx-auto w-full max-w-[1640px] px-4 sm:px-6 py-4 pb-8 space-y-4">
           {/* Error / Notice Banners */}
           {error && (
             <div
@@ -1174,6 +1307,7 @@ export default function SupportPanel({
                 messages={activeMessages}
                 orders={data.orders || []}
                 customer={activeCustomer}
+                isAdmin={hasAdminRole}
                 busy={busy}
                 onSelectTicket={(ticketId) => setSelected(ticketId)}
                 onSendAiResponse={async (ticketId, proposedBody, version) =>
@@ -1192,6 +1326,7 @@ export default function SupportPanel({
                       proposedReply: payload.proposedReply,
                       declineReason: payload.declineReason,
                       correctedReply: payload.correctedReply,
+                      saveToMemory: payload.saveToMemory,
                       requestKey: crypto.randomUUID(),
                     },
                     payload.ticketId,
@@ -1204,6 +1339,7 @@ export default function SupportPanel({
           ) : viewMode === "ai" && canManage ? (
             <SupportErrorBoundary fallbackTitle="AI & RAG view failed to render">
               <SupportAiKnowledgeView
+                isAdmin={hasAdminRole}
                 knowledgeSummary={data.aiKnowledgeSummary}
                 onOpenTicket={(ticketId) => {
                   selectView("tickets");
@@ -1230,7 +1366,7 @@ export default function SupportPanel({
             <SupportErrorBoundary fallbackTitle="Settings view failed to render">
               <SupportSettingsView
                 data={data}
-                isAdmin={isAdmin}
+                isAdmin={hasAdminRole}
                 userRole={userRole}
                 busy={busy}
                 ticketPlural={ticketPlural}
@@ -1450,6 +1586,16 @@ export default function SupportPanel({
                         <div className="space-y-2">
                           <div className="flex items-center justify-between gap-2">
                             <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-muted-foreground">
+                              {canManage && (
+                                <input
+                                  type="checkbox"
+                                  aria-label={`Select ticket #${String(t.ticket_number).padStart(4, "0")}`}
+                                  checked={isChecked}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onChange={() => toggleTicketSelection(t.id)}
+                                  className="size-3.5 rounded border-input accent-primary cursor-pointer mr-0.5"
+                                />
+                              )}
                               <span className={`size-2 rounded-full ${channelBadge.dotClass}`} />
                               {channelBadge.shortLabel} · #{String(t.ticket_number).padStart(4, "0")}
                             </span>
@@ -1848,6 +1994,7 @@ export default function SupportPanel({
             chatTokenLogs={data.aiChatTokenLogs || []}
             compactionThreshold={Number(data.aiSettings?.compactionTokenThreshold || 10000)}
             approvalModeEnabled={approvalModeEnabled}
+            isAdmin={hasAdminRole}
             latestInboundText={
               [...chatMessages]
                 .reverse()
@@ -1901,13 +2048,45 @@ export default function SupportPanel({
                             </strong>
                             <div className="flex items-center gap-2 shrink-0">
                               {m.token_usage && m.token_usage.totalTokens > 0 && (
-                                <span
-                                  className="rounded-full bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300"
-                                  title={`Model: ${m.token_usage.model} | In: ${m.token_usage.inputTokens} | Out: ${m.token_usage.outputTokens} | ${formatCostUsd(m.token_usage.estimatedCostUsd)} (${formatCostInr(m.token_usage.estimatedCostUsd)})`}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const chatLogs = (data.aiChatTokenLogs || []) as InspectableTokenLog[];
+                                    const matchedId =
+                                      m.token_usage?.id ||
+                                      chatLogs.find((l) => l.messageId === m.id)?.id ||
+                                      chatLogs[0]?.id ||
+                                      null;
+                                    setTokenInspectModal({
+                                      title: `AI Response Breakdown · #${String(ticket.ticket_number).padStart(4, "0")}`,
+                                      logs: chatLogs.length
+                                        ? chatLogs
+                                        : [
+                                            {
+                                              id: m.token_usage?.id || `msg_${m.id}`,
+                                              messageId: m.id,
+                                              operationType: m.token_usage?.operationType || "triage",
+                                              provider: m.token_usage?.provider || "ai",
+                                              model: m.token_usage?.model || "ai",
+                                              inputTokens: m.token_usage?.inputTokens || 0,
+                                              outputTokens: m.token_usage?.outputTokens || 0,
+                                              totalTokens: m.token_usage?.totalTokens || 0,
+                                              estimatedCostUsd: m.token_usage?.estimatedCostUsd || 0,
+                                              details: m.token_usage?.details || {},
+                                              createdAt: m.token_usage?.createdAt || m.created_at,
+                                            },
+                                          ],
+                                      initialLogId: matchedId,
+                                    });
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-full border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 transition cursor-pointer"
+                                  title="Click to inspect full AI context fed, AI memory, reasoning & token cost"
                                 >
+                                  <Coins size={9} />
                                   {formatTokensCompact(m.token_usage.totalTokens)} tok ·{" "}
                                   {formatCostUsd(m.token_usage.estimatedCostUsd)}
-                                </span>
+                                  <Eye size={9} />
+                                </button>
                               )}
                               <time className="text-[10px]">{formatShortDate(m.created_at)}</time>
                               {isOutbound && (
@@ -1955,6 +2134,37 @@ export default function SupportPanel({
                                       onClick={() => setBody(visibleEmailBody(m.body))}
                                     >
                                       <Sparkles size={12} /> Load Draft into Reply Box
+                                    </Button>
+                                    <Button
+                                      variant="secondary"
+                                      size="sm"
+                                      className="h-7 px-2.5 text-xs text-destructive border-destructive/35 hover:bg-destructive/10"
+                                      disabled={busy}
+                                      onClick={() => {
+                                        const lastIn = [...chatMessages]
+                                          .reverse()
+                                          .find((msg) => msg.direction === "inbound");
+                                        setDeclineTarget({
+                                          id: String(ticket.id),
+                                          ticketNumber: Number(ticket.ticket_number),
+                                          channel: String(ticket.channel || "email"),
+                                          customerLabel: String(
+                                            activeCustomer.name ||
+                                              ticket.external_username ||
+                                              ticket.customer_name ||
+                                              ticket.customer_email ||
+                                              "",
+                                          ),
+                                          customerQuery: cleanTicketPreviewText(
+                                            String(lastIn?.body || ticket.subject || ""),
+                                            String(ticket.subject || ""),
+                                          ),
+                                          proposedReply: visibleEmailBody(m.body || ""),
+                                          version: Number(ticket.version),
+                                        });
+                                      }}
+                                    >
+                                      <XCircle size={12} /> Decline &amp; Paraphrase Reply
                                     </Button>
                                     <Button
                                       variant="secondary"
@@ -2527,6 +2737,7 @@ export default function SupportPanel({
       <DeclineReplyModal
         key={declineTarget?.id || "closed"}
         ticket={declineTarget}
+        isAdmin={hasAdminRole}
         busy={busy}
         onClose={() => setDeclineTarget(null)}
         onSubmit={async (payload) => {
@@ -2537,6 +2748,7 @@ export default function SupportPanel({
               proposedReply: payload.proposedReply,
               declineReason: payload.declineReason,
               correctedReply: payload.correctedReply,
+              saveToMemory: payload.saveToMemory,
               requestKey: crypto.randomUUID(),
             },
             payload.ticketId,
@@ -2545,6 +2757,16 @@ export default function SupportPanel({
           if (ok) setDeclineTarget(null);
         }}
       />
+
+      {tokenInspectModal && (
+        <TokenBreakdownModal
+          title={tokenInspectModal.title}
+          logs={tokenInspectModal.logs}
+          initialLogId={tokenInspectModal.initialLogId}
+          loading={tokenInspectModal.loading}
+          onClose={() => setTokenInspectModal(null)}
+        />
+      )}
 
       <SupportModals
         lightboxImage={lightboxImage}
@@ -2570,18 +2792,6 @@ export default function SupportPanel({
         onAct={(action, b) => act(action, b)}
         busy={busy}
       />
-
-      {canManage && !inTicketWorkspace && (
-        <FloatingMemoryDock
-          modelLabel={formatChatModelLabel(
-            (data.aiSettings as { providerInfo?: { chatModel?: string } } | undefined)?.providerInfo
-              ?.chatModel,
-          )}
-          memoryCount={Number(data.aiKnowledgeSummary?.adminMemoryCount || 0)}
-          onMemoryUpdated={() => void load()}
-          onOpenAiBrain={() => selectView("ai")}
-        />
-      )}
     </div>
   );
 }

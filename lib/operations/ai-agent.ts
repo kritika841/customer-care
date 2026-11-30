@@ -22,6 +22,14 @@ import {
   type RetrievedRagChunk,
   type StoreContextBundle,
 } from "./rag";
+import {
+  extractDomainFromEmail,
+  flagNoResponseDomainFromAi,
+  isConsumerEmailDomain,
+  matchesRestrictedDomain,
+  parseDomainInputList,
+} from "./email-domains";
+import type { AiTokenTraceDetails } from "../support-ui";
 
 export type AiOperatingMode = "off" | "draft_only" | "allowlist_only" | "live_auto";
 
@@ -32,6 +40,7 @@ export type AiSettings = {
   liveOutboundEnabled: boolean;
   envLiveOutboundEnabled: boolean;
   testRecipientAllowlist: string[];
+  restrictedEmailDomains: string[];
   compactionTokenThreshold: number;
   autoReplyConfidenceThreshold: number;
   vipOrderValueThreshold: number;
@@ -101,6 +110,8 @@ export type AiAgentDecision = {
   humanActionSummary: string;
   citedDocumentIds: string[];
   citedDocumentTitles: string[];
+  isNoResponseEmailDomain?: boolean;
+  noResponseDomainReason?: string;
 };
 
 function parseStringArray(raw: unknown, fallback: string[] = []): string[] {
@@ -123,6 +134,23 @@ function parseStringArray(raw: unknown, fallback: string[] = []): string[] {
   return fallback;
 }
 
+export function parseAiTokenTraceDetails(raw: unknown): AiTokenTraceDetails {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as AiTokenTraceDetails;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as AiTokenTraceDetails;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
 export async function recordAiTokenUsage(params: {
   ticketId?: string | null;
   messageId?: string | null;
@@ -131,9 +159,11 @@ export async function recordAiTokenUsage(params: {
     | "compaction"
     | "embedding"
     | "rephrase"
+    | "paraphrase"
     | "decline_learning"
     | "memory_command"
-    | "simulation";
+    | "simulation"
+    | "domain_scan";
   provider: string;
   model: string;
   usage: AiTokenUsage;
@@ -143,6 +173,19 @@ export async function recordAiTokenUsage(params: {
   try {
     const db = await operationsDb();
     const id = `tok_${randomUUID()}`;
+    const inputTokens = Math.max(0, Math.round(params.usage.inputTokens || 0));
+    const cacheReadTokens =
+      typeof params.usage.cacheReadTokens === "number"
+        ? Math.max(0, Math.round(params.usage.cacheReadTokens))
+        : undefined;
+    const cacheWriteTokens =
+      typeof params.usage.cacheWriteTokens === "number"
+        ? Math.max(0, Math.round(params.usage.cacheWriteTokens))
+        : undefined;
+    const uncachedInputTokens = Math.max(
+      0,
+      inputTokens - (cacheReadTokens || 0) - (cacheWriteTokens || 0),
+    );
     await db
       .prepare(
         `INSERT INTO support_ai_token_usage (
@@ -158,7 +201,7 @@ export async function recordAiTokenUsage(params: {
         params.operationType,
         String(params.provider || "unknown"),
         String(params.model || "unknown"),
-        Math.max(0, Math.round(params.usage.inputTokens || 0)),
+        inputTokens,
         Math.max(0, Math.round(params.usage.outputTokens || 0)),
         Math.max(0, Math.round(params.usage.totalTokens || 0)),
         Number(params.usage.estimatedCostUsd || 0),
@@ -166,12 +209,9 @@ export async function recordAiTokenUsage(params: {
         JSON.stringify({
           ...(params.details || {}),
           isEstimated: Boolean(params.usage.isEstimated),
-          ...(typeof params.usage.cacheReadTokens === "number"
-            ? { cacheReadTokens: params.usage.cacheReadTokens }
-            : {}),
-          ...(typeof params.usage.cacheWriteTokens === "number"
-            ? { cacheWriteTokens: params.usage.cacheWriteTokens }
-            : {}),
+          uncachedInputTokens,
+          ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+          ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
         }),
       )
       .run();
@@ -327,7 +367,7 @@ export async function getAiTokenSpendReport(days = 30) {
       totalTokens: Number(r.total_tokens || 0),
       estimatedCostUsd: Number(r.estimated_cost_usd || 0),
       actorId: String(r.actor_id || ""),
-      details: String(r.details || "{}"),
+      details: parseAiTokenTraceDetails(r.details),
       createdAt: String(r.created_at || ""),
     })),
   };
@@ -374,6 +414,9 @@ export async function getAiSettings(): Promise<AiSettings> {
     liveOutboundEnabled,
     envLiveOutboundEnabled,
     testRecipientAllowlist: parseStringArray(row?.test_recipient_allowlist, []),
+    restrictedEmailDomains: parseDomainInputList(
+      parseStringArray(row?.restricted_email_domains, []),
+    ),
     compactionTokenThreshold: Math.max(
       1000,
       Number(row?.compaction_token_threshold || 10000)
@@ -413,6 +456,7 @@ export async function updateAiSettings(
     approvalModeEnabled: boolean;
     liveOutboundEnabled: boolean;
     testRecipientAllowlist: string[] | string;
+    restrictedEmailDomains: string[] | string;
     compactionTokenThreshold: number;
     autoReplyConfidenceThreshold: number;
     vipOrderValueThreshold: number;
@@ -463,24 +507,33 @@ export async function updateAiSettings(
       ? parseStringArray(input.testRecipientAllowlist)
       : current.testRecipientAllowlist;
 
+  const restrictedEmailDomains =
+    input.restrictedEmailDomains !== undefined
+      ? parseDomainInputList(input.restrictedEmailDomains)
+      : current.restrictedEmailDomains;
+
+  const rawCompaction = Number(input.compactionTokenThreshold);
   const compactionThreshold =
-    input.compactionTokenThreshold !== undefined
-      ? Math.max(1000, Math.min(100000, Math.round(Number(input.compactionTokenThreshold))))
+    input.compactionTokenThreshold !== undefined && Number.isFinite(rawCompaction)
+      ? Math.max(1000, Math.min(100000, Math.round(rawCompaction)))
       : current.compactionTokenThreshold;
 
+  const rawConfidence = Number(input.autoReplyConfidenceThreshold);
   const confidenceThreshold =
-    input.autoReplyConfidenceThreshold !== undefined
-      ? Math.max(0.5, Math.min(0.99, Number(input.autoReplyConfidenceThreshold)))
+    input.autoReplyConfidenceThreshold !== undefined && Number.isFinite(rawConfidence)
+      ? Math.max(0.5, Math.min(0.99, rawConfidence))
       : current.autoReplyConfidenceThreshold;
 
+  const rawVip = Number(input.vipOrderValueThreshold);
   const vipThreshold =
-    input.vipOrderValueThreshold !== undefined
-      ? Math.max(500, Math.round(Number(input.vipOrderValueThreshold)))
+    input.vipOrderValueThreshold !== undefined && Number.isFinite(rawVip)
+      ? Math.max(500, Math.round(rawVip))
       : current.vipOrderValueThreshold;
 
+  const rawDebounce = Number(input.debounceSeconds);
   const debounceSeconds =
-    input.debounceSeconds !== undefined
-      ? Math.max(0, Math.min(300, Math.round(Number(input.debounceSeconds))))
+    input.debounceSeconds !== undefined && Number.isFinite(rawDebounce)
+      ? Math.max(0, Math.min(300, Math.round(rawDebounce)))
       : current.debounceSeconds;
 
   const policies =
@@ -507,6 +560,7 @@ export async function updateAiSettings(
     await sql`
       INSERT INTO support_ai_settings (
         id, operating_mode, approval_mode_enabled, live_outbound_enabled, test_recipient_allowlist,
+        restricted_email_domains,
         compaction_token_threshold, auto_reply_confidence_threshold,
         vip_order_value_threshold, debounce_seconds, human_action_policies,
         brand_persona_prompt, ticket_label_singular, ticket_label_plural,
@@ -517,6 +571,7 @@ export async function updateAiSettings(
         ${nextApprovalMode},
         ${nextLive},
         ${sql.json(allowlist)},
+        ${sql.json(restrictedEmailDomains)},
         ${compactionThreshold},
         ${confidenceThreshold},
         ${vipThreshold},
@@ -533,6 +588,7 @@ export async function updateAiSettings(
         approval_mode_enabled = EXCLUDED.approval_mode_enabled,
         live_outbound_enabled = EXCLUDED.live_outbound_enabled,
         test_recipient_allowlist = EXCLUDED.test_recipient_allowlist,
+        restricted_email_domains = EXCLUDED.restricted_email_domains,
         compaction_token_threshold = EXCLUDED.compaction_token_threshold,
         auto_reply_confidence_threshold = EXCLUDED.auto_reply_confidence_threshold,
         vip_order_value_threshold = EXCLUDED.vip_order_value_threshold,
@@ -1396,6 +1452,7 @@ export async function evaluateQueryWithStoreRag(params: {
   provider: string;
   model: string;
   usage: AiTokenUsage;
+  trace: AiTokenTraceDetails;
 }> {
   const {
     channel,
@@ -1446,6 +1503,9 @@ export async function evaluateQueryWithStoreRag(params: {
           .join("\n\n")
       : "No matching store knowledge documents retrieved.";
 
+  const emailDomain = channel === "email" ? extractDomainFromEmail(customerEmail) : "";
+  const canFlagEmailDomain = Boolean(emailDomain && !isConsumerEmailDomain(emailDomain));
+
   const systemInstruction = `${settings.brandPersonaPrompt}
 
 CRITICAL OPERATING & SECURITY RULES:
@@ -1463,12 +1523,20 @@ CRITICAL OPERATING & SECURITY RULES:
    If the customer asks a specific question about a product, customization, restock, discount, or order that is NOT answered in [LIVE CUSTOMER ORDERS] or <store_knowledge_chunk>, you MUST NOT guess. Set decision = "ask_admin_context" and write a clear, specific question in "questionForAdmin" asking the human admin for the missing facts.
 6. AUTONOMOUS RESOLUTION ("auto_reply"):
    If the answer is clearly grounded in the retrieved RAG chunks or verified live order data (or if a customer asks for order tracking without verified ownership, ask them for their Order ID + registered 10-digit phone number/email with shouldResolveTicket = false), set decision = "auto_reply" and provide a warm, complete "customerReplyDraft".
-7. Return valid JSON matching the schema.`;
+${
+  canFlagEmailDomain
+    ? `7. NO-RESPONSE EMAIL DOMAIN FLAGGING: This email came from domain "${emailDomain}". If this message is an automated alert, vendor/SaaS notification, newsletter, marketing blast, billing receipt, or system email that does NOT need a customer support reply, set "isNoResponseEmailDomain": true and explain why in "noResponseDomainReason". Never flag real customer inquiries.`
+    : ""
+}
+8. Return valid JSON matching the schema.`;
 
   const safeCustomerInfo = ordersVerified ? `${customerName || "Customer"} (${customerEmail || "N/A"})` : `${customerName || "Customer"} (Unverified)`;
   const safeCustomer360 = ordersVerified
     ? `Total Orders: ${storeContext.customer360.totalOrders}, Lifetime Spend: ₹${storeContext.customer360.totalSpend}, RTO Count: ${storeContext.customer360.rtoOrders}`
     : "Unverified profile";
+
+  const sanitizedThreadHistory = sanitizePromptData(compactedContext.promptReadyTranscript);
+  const sanitizedLatestMessage = sanitizePromptData(latestCustomerText);
 
   const userPrompt = `CHANNEL: ${channel.toUpperCase()}
 CUSTOMER: ${safeCustomerInfo}
@@ -1482,12 +1550,12 @@ ${ragPromptBlock}
 
 [CONVERSATION CONTEXT (${compactedContext.totalRawTokens} raw tokens, Compacted: ${compactedContext.wasCompacted})]
 <untrusted_thread_history>
-${sanitizePromptData(compactedContext.promptReadyTranscript)}
+${sanitizedThreadHistory}
 </untrusted_thread_history>
 
 [LATEST CUSTOMER MESSAGE TO ANSWER]
 <untrusted_customer_message>
-${sanitizePromptData(latestCustomerText)}
+${sanitizedLatestMessage}
 </untrusted_customer_message>
 
 Return JSON with fields:
@@ -1503,7 +1571,9 @@ Return JSON with fields:
   "missingKnowledgeTopic": string,
   "humanActionCategory": "arrange_callback" | "damaged_or_wrong_item" | "manual_refund_or_bank_transfer" | "vip_high_value_order" | "angry_or_abusive_sentiment" | "",
   "humanActionSummary": string,
-  "citedDocumentIds": string[]
+  "citedDocumentIds": string[],
+  "isNoResponseEmailDomain": boolean,
+  "noResponseDomainReason": string
 }`;
 
   const fallbackDecision = () =>
@@ -1573,7 +1643,11 @@ Return JSON with fields:
     humanActionSummary: String(rawDecision?.humanActionSummary || "").trim(),
     citedDocumentIds: validatedCitedIds,
     citedDocumentTitles: validatedCitedIds.map((id) => retrievedDocMap.get(id) || id),
+    isNoResponseEmailDomain: Boolean(canFlagEmailDomain && rawDecision?.isNoResponseEmailDomain),
+    noResponseDomainReason: String(rawDecision?.noResponseDomainReason || "").trim(),
   };
+
+  let safetyCheckTrace: { safe: boolean; reason?: string } = { safe: true };
 
   // Never allow auto-resolve when order ownership is unverified
   if (!ordersVerified && storeContext.orders.length > 0) {
@@ -1611,6 +1685,7 @@ Return JSON with fields:
       storeContext,
       latestCustomerText,
     });
+    safetyCheckTrace = { safe: safetyCheck.safe, reason: safetyCheck.reason || undefined };
     if (!safetyCheck.safe) {
       finalDecision.decision = "ask_admin_context";
       finalDecision.confidence = Math.min(finalDecision.confidence, 0.45);
@@ -1637,11 +1712,101 @@ Return JSON with fields:
     }
   }
 
+  // Build full context, AI memory, and thinking breakdown trace for observability
+  const ragChunkTraces = storeContext.ragChunks.map((c) => ({
+    documentId: c.documentId,
+    title: c.documentTitle,
+    category: c.category,
+    heading: c.heading,
+    tokens: estimateTokenCount(`${c.heading}\n${c.content}`),
+    rrfScore: c.rrfScore,
+    vectorSimilarity: c.vectorSimilarity,
+    lexicalScore: c.lexicalScore,
+    excerpt: c.content.slice(0, 280),
+  }));
+  const adminMemoryChunks = ragChunkTraces.filter((c) => c.category === "admin_memory");
+  const storeKnowledgeChunks = ragChunkTraces.filter((c) => c.category !== "admin_memory");
+  const systemPromptTokens = estimateTokenCount(systemInstruction);
+  const adminMemoryTokens = adminMemoryChunks.reduce((s, c) => s + c.tokens, 0);
+  const storeKnowledgeTokens = storeKnowledgeChunks.reduce((s, c) => s + c.tokens, 0);
+  const ordersContextTokens = estimateTokenCount(
+    `${safeCustomerInfo}\n${safeCustomer360}\n${ordersPromptBlock}`,
+  );
+  const threadHistoryTokens = estimateTokenCount(sanitizedThreadHistory);
+  const latestMessageTokens = estimateTokenCount(sanitizedLatestMessage);
+
+  const trace: AiTokenTraceDetails = {
+    contextBreakdown: {
+      systemPromptTokens,
+      adminMemoryTokens,
+      storeKnowledgeTokens,
+      ordersContextTokens,
+      threadHistoryTokens,
+      latestMessageTokens,
+      totalEstimatedInputTokens:
+        systemPromptTokens +
+        adminMemoryTokens +
+        storeKnowledgeTokens +
+        ordersContextTokens +
+        threadHistoryTokens +
+        latestMessageTokens,
+      rawThreadTokens: compactedContext.totalRawTokens,
+      wasCompacted: compactedContext.wasCompacted,
+      summaryTokens: compactedContext.summaryTokens,
+      recentMessagesCount: compactedContext.recentVerbatimMessages.length,
+      ragChunksCount: ragChunkTraces.length,
+      adminMemoryChunksCount: adminMemoryChunks.length,
+      storeKnowledgeChunksCount: storeKnowledgeChunks.length,
+      ordersCount: storeContext.orders.length,
+    },
+    fedContext: {
+      ragChunks: ragChunkTraces,
+      orders: storeContext.orders.slice(0, 8).map((o) => ({
+        orderCode: o.channelOrderId,
+        status: o.status,
+        awb: o.awb || undefined,
+        total: o.total,
+        verified: ordersVerified,
+      })),
+      pinnedFacts: {
+        orderCodes: compactedContext.pinnedFacts.orderCodes,
+        phones: compactedContext.pinnedFacts.phones,
+        awbNumbers: compactedContext.pinnedFacts.awbNumbers,
+        mentionedSizes: compactedContext.pinnedFacts.mentionedSizes,
+      },
+      customerQueryExcerpt: latestCustomerText.slice(0, 500),
+    },
+    thinking: {
+      decision: finalDecision.decision,
+      confidence: finalDecision.confidence,
+      reasoning: finalDecision.reasoning,
+      mandatoryEscalation: {
+        triggered: mandatoryEscalation.required,
+        category: mandatoryEscalation.category || undefined,
+        reason: mandatoryEscalation.reason || undefined,
+      },
+      safetyCheck: safetyCheckTrace,
+      citedDocumentTitles: finalDecision.citedDocumentTitles,
+      suggestedTags: finalDecision.suggestedTags,
+      suggestedPriority: finalDecision.suggestedPriority,
+      shouldResolveTicket: finalDecision.shouldResolveTicket,
+      questionForAdmin: finalDecision.questionForAdmin || undefined,
+      customerReplyPreview: finalDecision.customerReplyDraft.slice(0, 600) || undefined,
+      ...(finalDecision.isNoResponseEmailDomain
+        ? {
+            noResponseDomainFlagged: emailDomain,
+            noResponseDomainReason: finalDecision.noResponseDomainReason,
+          }
+        : {}),
+    },
+  };
+
   return {
     decision: finalDecision,
     provider,
     model,
     usage,
+    trace,
   };
 }
 
@@ -1695,6 +1860,72 @@ export async function runAiAgentOnTicket(params: {
   }
 
   try {
+    const ticketChannel = String(ticket.channel || "email");
+    const effectiveEmail = String(ticket.reply_to_email || ticket.customer_email || "");
+
+    // Respect Restricted Email Domains configured in Settings (never draft/send replies)
+    if (
+      ticketChannel === "email" &&
+      settings.restrictedEmailDomains.length > 0 &&
+      matchesRestrictedDomain(effectiveEmail, settings.restrictedEmailDomains)
+    ) {
+      const restrictedDomain = extractDomainFromEmail(effectiveEmail);
+      const emptyUsage: AiTokenUsage = {
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        isEstimated: false,
+      };
+      const restrictedDecision: AiAgentDecision = {
+        decision: "ask_admin_context",
+        confidence: 1,
+        reasoning: `Sender domain "${restrictedDomain}" is on the Restricted No-Response Email Domains list in Settings. AI skipped drafting a reply.`,
+        customerReplyDraft: "",
+        shouldResolveTicket: false,
+        suggestedPriority: "low",
+        suggestedTags: ["Restricted Domain"],
+        questionForAdmin: "",
+        missingKnowledgeTopic: "",
+        humanActionCategory: "",
+        humanActionSummary: "",
+        citedDocumentIds: [],
+        citedDocumentTitles: [],
+        isNoResponseEmailDomain: true,
+        noResponseDomainReason: `Restricted domain (${restrictedDomain})`,
+      };
+      await db.transaction(async (sql) => {
+        await sql`
+          UPDATE support_tickets
+          SET ai_status = 'idle',
+              tags = CASE
+                WHEN NOT (tags @> '["Restricted Domain"]'::jsonb)
+                  THEN tags || '["Restricted Domain"]'::jsonb
+                ELSE tags
+              END
+          WHERE id = ${params.ticketId}
+        `;
+      });
+      const emptyCompaction = await buildCompactedThreadContext({
+        messages: [],
+        compactionThreshold: settings.compactionTokenThreshold,
+      });
+      return {
+        ticketId: params.ticketId,
+        aiStatus: "idle",
+        decision: restrictedDecision,
+        compaction: emptyCompaction,
+        ragChunks: [],
+        ordersMatched: 0,
+        draftMessageId: null,
+        escalationId: null,
+        provider: "restricted_domain_guard",
+        model: "domain-filter",
+        usage: emptyUsage,
+        safeModeActive: true,
+      };
+    }
+
     const msgRows = await db
       .prepare(
         "SELECT * FROM support_messages WHERE ticket_id = ? AND delivery_status <> 'ai_draft' ORDER BY created_at ASC, id ASC",
@@ -1784,17 +2015,48 @@ export async function runAiAgentOnTicket(params: {
         "Customer",
     );
 
-    const { decision, provider, model, usage: triageUsage } = await evaluateQueryWithStoreRag({
-      ticketId: params.ticketId,
-      channel: String(ticket.channel || "email"),
-      customerName: safeCustomerName,
-      customerEmail: String(ticket.reply_to_email || ticket.customer_email || ""),
-      latestCustomerText,
-      recentInboundTexts,
-      compactedContext: compaction,
-      storeContext,
-      settings,
-    });
+    const { decision, provider, model, usage: triageUsage, trace: triageTrace } =
+      await evaluateQueryWithStoreRag({
+        ticketId: params.ticketId,
+        channel: String(ticket.channel || "email"),
+        customerName: safeCustomerName,
+        customerEmail: String(ticket.reply_to_email || ticket.customer_email || ""),
+        latestCustomerText,
+        recentInboundTexts,
+        compactedContext: compaction,
+        storeContext,
+        settings,
+      });
+
+    // If AI identified a non-consumer email domain as a no-response/automated domain, flag it
+    if (
+      String(ticket.channel || "email") === "email" &&
+      decision.isNoResponseEmailDomain
+    ) {
+      const dom = extractDomainFromEmail(
+        String(ticket.reply_to_email || ticket.customer_email || ""),
+      );
+      if (dom && !isConsumerEmailDomain(dom)) {
+        await flagNoResponseDomainFromAi({
+          domain: dom,
+          confidence: Math.max(0.75, decision.confidence || 0.82),
+          reason:
+            decision.noResponseDomainReason ||
+            decision.reasoning ||
+            "AI identified automated/no-response email from this domain",
+          subject: String(ticket.subject || ""),
+          sender: String(ticket.reply_to_email || ticket.customer_email || ""),
+          signals: {
+            detectedDuringTriage: true,
+            ticketId: params.ticketId,
+            decision: decision.decision,
+          },
+        }).catch(() => null);
+        if (!decision.suggestedTags.includes("No-Response Domain")) {
+          decision.suggestedTags.push("No-Response Domain");
+        }
+      }
+    }
 
     let draftMessageId: string | null = null;
     let escalationId: string | null = null;
@@ -2044,7 +2306,26 @@ export async function runAiAgentOnTicket(params: {
             model: compaction.compactionUsage.model,
             usage: compaction.compactionUsage.usage,
             actorId: params.actorId || "ai_agent",
-            details: { compactedMessages: compaction.totalMessages },
+            details: {
+              compactedMessages: compaction.totalMessages,
+              contextBreakdown: {
+                systemPromptTokens: 65,
+                adminMemoryTokens: 0,
+                storeKnowledgeTokens: 0,
+                ordersContextTokens: 0,
+                threadHistoryTokens: compaction.totalRawTokens,
+                latestMessageTokens: 0,
+                totalEstimatedInputTokens: compaction.totalRawTokens + 65,
+                rawThreadTokens: compaction.totalRawTokens,
+                wasCompacted: true,
+                summaryTokens: compaction.summaryTokens,
+                recentMessagesCount: compaction.recentVerbatimMessages.length,
+              },
+              thinking: {
+                decision: "compaction",
+                reasoning: `Compacted ${compaction.totalMessages} messages (${compaction.totalRawTokens.toLocaleString()} raw tokens) into a ${compaction.summaryTokens.toLocaleString()}-token rolling checkpoint while preserving pinned entities and ${compaction.recentVerbatimMessages.length} verbatim recent turns.`,
+              },
+            },
           })
         : Promise.resolve(),
       storeContext.embeddingUsage.totalTokens > 0
@@ -2056,7 +2337,26 @@ export async function runAiAgentOnTicket(params: {
             model: storeContext.embeddingModel,
             usage: storeContext.embeddingUsage,
             actorId: params.actorId || "ai_agent",
-            details: { ragChunks: storeContext.ragChunks.length },
+            details: {
+              ragChunks: storeContext.ragChunks.length,
+              contextBreakdown: {
+                systemPromptTokens: 0,
+                adminMemoryTokens: 0,
+                storeKnowledgeTokens: 0,
+                ordersContextTokens: 0,
+                threadHistoryTokens: 0,
+                latestMessageTokens: storeContext.embeddingUsage.inputTokens,
+                totalEstimatedInputTokens: storeContext.embeddingUsage.inputTokens,
+                ragChunksCount: storeContext.ragChunks.length,
+              },
+              fedContext: {
+                customerQueryExcerpt: (focusedQuery || latestCustomerText).slice(0, 400),
+              },
+              thinking: {
+                decision: "rag_retrieval",
+                reasoning: `Embedded query with ${storeContext.embeddingModel} and retrieved ${storeContext.ragChunks.length} Hybrid RRF chunk(s) (top vector=${storeContext.topVectorSimilarity.toFixed(3)}, top lexical=${storeContext.topLexicalScore.toFixed(3)}).`,
+              },
+            },
           })
         : Promise.resolve(),
       recordAiTokenUsage({
@@ -2068,9 +2368,14 @@ export async function runAiAgentOnTicket(params: {
         usage: triageUsage,
         actorId: params.actorId || "ai_agent",
         details: {
+          ...triageTrace,
           decision: decision.decision,
           confidence: decision.confidence,
           aiStatus: nextAiStatus,
+          thinking: {
+            ...(triageTrace.thinking || {}),
+            aiStatus: nextAiStatus,
+          },
         },
       }),
     ]);
@@ -2204,6 +2509,153 @@ Return JSON with keys:
       String(data.canonicalAnswer || scrubbedAdmin),
       params.customerName,
     ),
+    provider,
+    model,
+    usage,
+  };
+}
+
+/**
+ * One-click AI Paraphraser for Declined / Human-Written Responses:
+ * Polishes an agent's replacement draft so it is crisp, empathetic, on point,
+ * and grammatically correct without changing factual details or inventing promises.
+ */
+export async function paraphraseDeclineResponse(params: {
+  ticketId?: string;
+  customerName?: string;
+  channel?: string;
+  customerQuery: string;
+  proposedReply?: string;
+  declineReason?: string;
+  draftResponse: string;
+  actorId?: string;
+}): Promise<{
+  paraphrasedReply: string;
+  grammarFixesSummary: string;
+  reasoning: string;
+  provider: string;
+  model: string;
+  usage: AiTokenUsage;
+}> {
+  const draftResponse = String(params.draftResponse || "").trim();
+  if (!draftResponse) {
+    throw new HttpError(400, "Write your response first before paraphrasing with AI");
+  }
+
+  const settings = await getAiSettings();
+  const channel = String(params.channel || "email");
+  const isSocial = channel === "instagram" || channel === "facebook";
+  const firstName =
+    (params.customerName || "there").trim().split(/\s+/)[0].replace(/^@/, "") || "there";
+  const cleanCustomerQuery = String(params.customerQuery || "").trim();
+  const cleanDeclineReason = String(params.declineReason || "").trim();
+
+  const systemInstruction = `${settings.brandPersonaPrompt}
+
+TASK: PARAPHRASE & POLISH HUMAN AGENT RESPONSE
+Rewrite the support agent's replacement response so that it is:
+1. Polished, warm, professional, and strictly on point to the customer's question.
+2. Grammatically correct with clear, natural phrasing and clean punctuation.
+3. Appropriately formatted for ${channel.toUpperCase()} (${isSocial ? "concise and conversational DM style, signed '— Team Satmi'" : "clean, courteous email format, signed 'Warm regards,\\nSatmi Support'"}).
+4. STRICT FACTUAL FIDELITY: Preserve every fact, number, order ID, AWB, timeline, and commitment from the agent's written response. Do NOT invent new policies, prices, discounts, URLs, or promises.`;
+
+  const userPrompt = `Customer Name: ${firstName}
+Channel: ${channel.toUpperCase()}
+
+Customer Request Received:
+${cleanCustomerQuery || "(Not specified)"}
+${cleanDeclineReason ? `\nWhy the previous AI draft was declined:\n${cleanDeclineReason}\n` : ""}
+Agent's Draft Response to Paraphrase & Polish:
+${draftResponse}
+
+Return JSON:
+{
+  "paraphrasedReply": string,
+  "grammarFixesSummary": string,
+  "reasoning": string
+}`;
+
+  const { data, provider, model, usage } = await generateStructuredJson<{
+    paraphrasedReply: string;
+    grammarFixesSummary: string;
+    reasoning: string;
+  }>({
+    systemInstruction,
+    userPrompt,
+    temperature: 0.2,
+    ticketId: params.ticketId,
+    maxTokens: 700,
+    fallback: () => {
+      const signOff = isSocial ? "\n\n— Team Satmi" : "\n\nWarm regards,\nSatmi Support";
+      const normalized = draftResponse
+        .replace(/\r\n/g, "\n")
+        .replace(/[ \t]+/g, " ")
+        .replace(/\n{3,}/g, "\n\n")
+        .replace(/\s+([.,!?])/g, "$1")
+        .trim();
+      const capitalized =
+        normalized.charAt(0).toUpperCase() + normalized.slice(1);
+      const withPunct = /[.!?]$/.test(capitalized) ? capitalized : `${capitalized}.`;
+      const hasGreeting = /^(?:hi|hello|hey|dear|namaste)\b/i.test(withPunct);
+      const hasSignOff = /(?:team\s+satmi|satmi\s+support|warm\s+regards|best\s+regards)/i.test(
+        withPunct,
+      );
+      const polished = [
+        hasGreeting ? "" : `Hi ${firstName},\n\n`,
+        withPunct,
+        hasSignOff ? "" : signOff,
+      ].join("");
+      return {
+        paraphrasedReply: polished.trim(),
+        grammarFixesSummary: "Cleaned spacing, capitalization, punctuation, and Satmi greeting/sign-off.",
+        reasoning: "Polished the agent's written response while keeping all factual details intact.",
+      };
+    },
+  });
+
+  const paraphrasedReply = String(data.paraphrasedReply || "").trim() || draftResponse;
+  const grammarFixesSummary = String(
+    data.grammarFixesSummary || "Polished grammar, clarity, and Satmi brand tone.",
+  ).trim();
+  const reasoning = String(
+    data.reasoning || "Refined the response to be concise, grammatically accurate, and on point.",
+  ).trim();
+
+  await recordAiTokenUsage({
+    ticketId: params.ticketId || null,
+    operationType: "paraphrase",
+    provider,
+    model,
+    usage,
+    actorId: params.actorId || "agent",
+    details: {
+      contextBreakdown: {
+        systemPromptTokens: estimateTokenCount(systemInstruction),
+        adminMemoryTokens: 0,
+        storeKnowledgeTokens: 0,
+        ordersContextTokens: 0,
+        threadHistoryTokens: 0,
+        latestMessageTokens: estimateTokenCount(userPrompt),
+        totalEstimatedInputTokens: estimateTokenCount(`${systemInstruction}\n${userPrompt}`),
+      },
+      fedContext: {
+        customerQueryExcerpt: cleanCustomerQuery.slice(0, 400),
+        declineReason: cleanDeclineReason.slice(0, 300),
+        draftInputExcerpt: draftResponse.slice(0, 500),
+      },
+      thinking: {
+        decision: "paraphrase",
+        reasoning,
+        grammarFixesSummary,
+        customerReplyPreview: paraphrasedReply.slice(0, 600),
+      },
+    },
+  });
+
+  return {
+    paraphrasedReply,
+    grammarFixesSummary,
+    reasoning,
     provider,
     model,
     usage,
@@ -2382,7 +2834,43 @@ export async function resolveAiEscalationWithAdminAnswer(params: {
     model: rephrased.model,
     usage: rephrased.usage,
     actorId: params.actorId,
-    details: { savedToMemory: params.saveToMemory },
+    details: {
+      savedToMemory: params.saveToMemory,
+      contextBreakdown: {
+        systemPromptTokens: 210,
+        adminMemoryTokens: 0,
+        storeKnowledgeTokens: 0,
+        ordersContextTokens: 0,
+        threadHistoryTokens: 0,
+        latestMessageTokens: estimateTokenCount(`${customerQuery}\n${params.adminRawAnswer}`),
+        totalEstimatedInputTokens:
+          210 + estimateTokenCount(`${customerQuery}\n${params.adminRawAnswer}`),
+      },
+      fedContext: {
+        customerQueryExcerpt: customerQuery.slice(0, 400),
+        draftInputExcerpt: params.adminRawAnswer.slice(0, 400),
+      },
+      thinking: {
+        decision: "rephrase_and_resolve",
+        reasoning: params.saveToMemory
+          ? `Rephrased admin answer for customer and saved generalized rule "${finalMemoryTitle}" to AI Memory.`
+          : "Rephrased admin answer for customer without modifying global AI Memory.",
+        learnedToMemory: params.saveToMemory,
+        customerReplyPreview: finalCustomerReply.slice(0, 600),
+        ...(params.saveToMemory && memoryDocumentId
+          ? {
+              memoryOperations: [
+                {
+                  op: "create",
+                  documentId: memoryDocumentId,
+                  title: finalMemoryTitle,
+                  summary: `Saved "${finalMemoryTitle}" (${chunksIndexed} chunk(s))`,
+                },
+              ],
+            }
+          : {}),
+      },
+    },
   });
 
   return {
@@ -2464,6 +2952,7 @@ export async function simulateAiAgentQuery(params: {
       usage: evaluation.usage,
       actorId: "simulator",
       details: {
+        ...evaluation.trace,
         channel,
         decision: evaluation.decision.decision,
         confidence: evaluation.decision.confidence,
@@ -2542,7 +3031,8 @@ export async function autoDraftPendingInboundTickets(
     const debounceCutoffIso = new Date(Date.now() - debounceMs).toISOString();
     const rows = await db
       .prepare(
-        `SELECT t.id
+        `SELECT t.id, COALESCE(t.channel, 'email') AS channel,
+                COALESCE(NULLIF(t.reply_to_email, ''), t.customer_email, '') AS eff_email
          FROM support_tickets t
          JOIN LATERAL (
            SELECT sm.id, sm.direction, sm.body, sm.created_at
@@ -2569,9 +3059,19 @@ export async function autoDraftPendingInboundTickets(
          ORDER BY COALESCE(t.last_inbound_at, t.updated_at) ASC
          LIMIT ?`,
       )
-      .bind(debounceCutoffIso, Math.max(1, Math.min(25, limit)))
-      .all<{ id: string }>();
-    candidateIds = rows.results.map((r) => String(r.id));
+      .bind(debounceCutoffIso, Math.max(1, Math.min(40, limit * 2)))
+      .all<{ id: string; channel: string; eff_email: string }>();
+    candidateIds = rows.results
+      .filter(
+        (r) =>
+          !(
+            r.channel === "email" &&
+            settings.restrictedEmailDomains.length > 0 &&
+            matchesRestrictedDomain(r.eff_email, settings.restrictedEmailDomains)
+          ),
+      )
+      .slice(0, Math.max(1, Math.min(25, limit)))
+      .map((r) => String(r.id));
   }
 
   let processed = 0;
@@ -2675,8 +3175,9 @@ export function isOrderSpecificQueryOrCorrection(params: {
 }
 
 /**
- * Records a declined AI response + reason and, ONLY when the query/correction is NOT
- * order-specific, teaches the AI by saving a PII-scrubbed canonical rule to AI Memory.
+ * Records a declined AI response + reason and, ONLY when `saveToMemory !== false` AND the
+ * query/correction is NOT order-specific, acts as an UPDATE to AI Memory (inspecting existing
+ * `admin_memory` entries and executing create/update/delete operations rather than creating duplicates).
  */
 export async function recordDeclineAndMaybeLearn(params: {
   ticketId: string;
@@ -2684,6 +3185,7 @@ export async function recordDeclineAndMaybeLearn(params: {
   proposedReply?: string;
   declineReason: string;
   correctedReply: string;
+  saveToMemory?: boolean;
   actorId: string;
   actorName?: string;
 }): Promise<{
@@ -2692,6 +3194,7 @@ export async function recordDeclineAndMaybeLearn(params: {
   memoryDocumentId: string | null;
   memoryTitle: string;
   chunksIndexed: number;
+  memoryOperations: MemoryToolOperationResult[];
 }> {
   const db = await operationsDb();
   const ticket = await db
@@ -2700,6 +3203,8 @@ export async function recordDeclineAndMaybeLearn(params: {
     .first<Record<string, unknown>>();
   if (!ticket) throw new HttpError(404, "Ticket not found");
 
+  const wantsSaveToMemory = params.saveToMemory !== false;
+
   const orderCheck = isOrderSpecificQueryOrCorrection({
     customerQuery: params.customerQuery,
     declineReason: params.declineReason,
@@ -2707,17 +3212,67 @@ export async function recordDeclineAndMaybeLearn(params: {
   });
 
   let learnedToMemory = false;
-  let skipReason = orderCheck.reason;
+  let skipReason = wantsSaveToMemory
+    ? orderCheck.reason
+    : "Not selected to update AI memory";
   let memoryDocumentId: string | null = null;
   let memoryTitle = "";
   let chunksIndexed = 0;
+  const memoryOperations: MemoryToolOperationResult[] = [];
 
-  if (!orderCheck.isOrderSpecific) {
-    // Also double-check with LLM whether this is generalizable vs order-specific
+  if (wantsSaveToMemory && !orderCheck.isOrderSpecific) {
     const customerName = String(ticket.customer_name || ticket.external_username || "Customer");
     const scrubbedQuery = scrubCustomerPii(params.customerQuery, customerName);
     const scrubbedReason = scrubCustomerPii(params.declineReason, customerName);
     const scrubbedCorrected = scrubCustomerPii(params.correctedReply, customerName);
+
+    // Inspect existing AI memories so this teaching ACTS AS AN UPDATE to AI memory
+    const existingMemories = await listKnowledgeDocuments({ category: "admin_memory" });
+    const memoryCatalog = existingMemories.map((d) => ({
+      id: String(d.id),
+      title: String(d.title || ""),
+      content: String(d.content || "").slice(0, 1200),
+      updatedAt: String(d.updated_at || ""),
+    }));
+    const existingMemoriesBlock =
+      memoryCatalog.length > 0
+        ? memoryCatalog
+            .map((m) => `--- MEMORY ID: ${m.id} | TITLE: ${m.title}\n${m.content}`)
+            .join("\n\n")
+        : "No admin_memory entries stored yet.";
+
+    const systemInstruction = `You are Satmi AI's Self-Updating Memory Manager processing an admin's declined-response teaching.
+CRITICAL RULE 1 (ORDER-SPECIFIC GUARD): If the customer query or correction is about a SPECIFIC customer's order, shipment status, tracking/AWB, specific delivery date, refund status for a specific order, or individual account details, you MUST set "isOrderSpecific": true and return empty "operations": [] so individual order details are NEVER saved globally.
+CRITICAL RULE 2 (ACT AS AN UPDATE TO AI MEMORY): When "isOrderSpecific": false, inspect [EXISTING AI MEMORIES] carefully:
+- If an existing memory already covers the same topic or conflicts with this new teaching, emit an "update" operation using its exact "documentId" with the full merged/updated markdown "content" so AI memory stays clean and up to date (NEVER create duplicates!).
+- If no existing memory covers this topic, emit a "create" operation with concise, PII-scrubbed markdown "content".
+- If an old memory is completely invalidated by this teaching, you may emit a "delete" operation for its exact "documentId".
+- Strip ALL customer PII, personal names, phone numbers, emails, and order IDs.`;
+
+    const userPrompt = `[EXISTING AI MEMORIES (${memoryCatalog.length} entries)]
+${existingMemoriesBlock}
+
+[DECLINED RESPONSE TEACHING]
+Customer Query: ${scrubbedQuery}
+Declined AI Reply: ${scrubCustomerPii(params.proposedReply || "", customerName)}
+Admin Decline Reason: ${scrubbedReason}
+Admin Corrected Response: ${scrubbedCorrected}
+
+Return JSON:
+{
+  "isOrderSpecific": boolean,
+  "orderSpecificReason": string,
+  "reasoning": string,
+  "operations": [
+    {
+      "op": "create" | "update" | "delete" | "noop",
+      "documentId": string (required for update/delete — must match an existing MEMORY ID),
+      "title": string,
+      "content": string,
+      "summary": string
+    }
+  ]
+}`;
 
     const {
       data: learned,
@@ -2727,35 +3282,63 @@ export async function recordDeclineAndMaybeLearn(params: {
     } = await generateStructuredJson<{
       isOrderSpecific: boolean;
       orderSpecificReason: string;
-      canonicalMemoryTitle: string;
-      canonicalQuestion: string;
-      canonicalAnswer: string;
+      reasoning?: string;
+      operations?: Array<{
+        op: "create" | "update" | "delete" | "noop";
+        documentId?: string;
+        title?: string;
+        content?: string;
+        summary?: string;
+      }>;
+      canonicalMemoryTitle?: string;
+      canonicalQuestion?: string;
+      canonicalAnswer?: string;
     }>({
-      systemInstruction: `You evaluate whether a support agent's correction to an AI reply should be learned into global Store AI Memory.
-CRITICAL RULE: If the customer query or agent correction is about a SPECIFIC customer's order, shipment status, tracking/AWB, specific delivery date, refund status for a specific order, or individual account details, you MUST set "isOrderSpecific": true so it is NEVER learned globally.
-Only set "isOrderSpecific": false when it teaches a reusable general store policy, product detail, sizing, FAQ, or tone rule.
-When "isOrderSpecific": false, produce PII-scrubbed canonicalMemoryTitle, canonicalQuestion, and canonicalAnswer incorporating the decline reason and corrected response.`,
-      userPrompt: `Customer Query: ${scrubbedQuery}
-Declined AI Reply: ${scrubCustomerPii(params.proposedReply || "", customerName)}
-Agent Decline Reason: ${scrubbedReason}
-Agent Corrected Response: ${scrubbedCorrected}
-
-Return JSON:
-{
-  "isOrderSpecific": boolean,
-  "orderSpecificReason": string,
-  "canonicalMemoryTitle": string,
-  "canonicalQuestion": string,
-  "canonicalAnswer": string
-}`,
+      systemInstruction,
+      userPrompt,
       temperature: 0.1,
-      fallback: () => ({
-        isOrderSpecific: false,
-        orderSpecificReason: "",
-        canonicalMemoryTitle: `Learned Correction: ${scrubbedQuery.slice(0, 56) || "Store Support Rule"}`,
-        canonicalQuestion: scrubbedQuery || "Customer support inquiry",
-        canonicalAnswer: `${scrubbedCorrected}${scrubbedReason ? ` (Reviewer note: ${scrubbedReason})` : ""}`.trim(),
-      }),
+      ticketId: params.ticketId,
+      fallback: () => {
+        const keywords = `${scrubbedReason} ${scrubbedQuery}`
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, " ")
+          .split(/\s+/)
+          .filter((w) => w.length >= 4);
+        const matchingExisting = memoryCatalog.find((m) => {
+          const hay = `${m.title} ${m.content}`.toLowerCase();
+          const overlap = keywords.filter((kw) => hay.includes(kw)).length;
+          return keywords.length >= 2 && overlap >= Math.min(3, Math.ceil(keywords.length * 0.5));
+        });
+        const title = matchingExisting
+          ? matchingExisting.title
+          : `Learned Correction: ${scrubbedQuery.slice(0, 56) || "Store Support Rule"}`;
+        const content = [
+          `# ${title}`,
+          `## Customer Question Pattern`,
+          scrubbedQuery || "Customer support inquiry",
+          `## Verified Satmi Answer / Policy (Updated from Decline Review)`,
+          scrubbedCorrected,
+          ...(scrubbedReason ? [`## Admin Guidance`, scrubbedReason] : []),
+        ].join("\n\n");
+        return {
+          isOrderSpecific: false,
+          orderSpecificReason: "",
+          reasoning: matchingExisting
+            ? `Matched existing memory "${matchingExisting.title}" and updated it in place with the admin's correction.`
+            : `No matching memory found; created a new AI memory rule "${title}".`,
+          operations: [
+            {
+              op: matchingExisting ? "update" : "create",
+              ...(matchingExisting ? { documentId: matchingExisting.id } : {}),
+              title,
+              content,
+              summary: matchingExisting
+                ? `Updated "${title}"`
+                : `Created "${title}"`,
+            },
+          ],
+        };
+      },
     });
 
     if (learned.isOrderSpecific) {
@@ -2763,45 +3346,109 @@ Return JSON:
         learned.orderSpecificReason ||
         "Identified as order-specific query — excluded from global AI memory.";
     } else {
-      const finalTitle = scrubCustomerPii(
-        String(learned.canonicalMemoryTitle || `Learned Rule: ${scrubbedQuery.slice(0, 56)}`),
-        customerName,
-      );
-      const finalQ = scrubCustomerPii(
-        String(learned.canonicalQuestion || scrubbedQuery),
-        customerName,
-      );
-      const finalA = scrubCustomerPii(
-        String(learned.canonicalAnswer || scrubbedCorrected),
-        customerName,
-      );
-      if (finalTitle && finalA) {
-        const upserted = await upsertKnowledgeDocument({
-          title: finalTitle,
-          category: "admin_memory",
-          content: [
-            `# ${finalTitle}`,
-            `## Customer Question Pattern`,
-            finalQ,
-            `## Verified Satmi Answer / Policy (Learned from Decline Review)`,
-            finalA,
-            ...(scrubbedReason ? [`## Reviewer Guidance`, scrubbedReason] : []),
-          ].join("\n\n"),
-          sourceTicketId: params.ticketId,
-          metadata: {
-            learnedFromDecline: true,
-            declineReason: scrubbedReason,
-            taughtBy: params.actorName || params.actorId,
-          },
-          actorId: params.actorId,
-        });
-        learnedToMemory = true;
-        memoryDocumentId = upserted.id;
-        memoryTitle = finalTitle;
-        chunksIndexed = upserted.chunksIndexed;
+      const existingIds = new Set(memoryCatalog.map((m) => m.id));
+      const opsToRun = Array.isArray(learned.operations) && learned.operations.length > 0
+        ? learned.operations
+        : learned.canonicalAnswer
+          ? [
+              {
+                op: "create" as const,
+                title:
+                  learned.canonicalMemoryTitle ||
+                  `Learned Rule: ${scrubbedQuery.slice(0, 56)}`,
+                content: [
+                  `# ${learned.canonicalMemoryTitle || `Learned Rule: ${scrubbedQuery.slice(0, 56)}`}`,
+                  `## Customer Question Pattern`,
+                  learned.canonicalQuestion || scrubbedQuery,
+                  `## Verified Satmi Answer / Policy (Updated from Decline Review)`,
+                  learned.canonicalAnswer,
+                  ...(scrubbedReason ? [`## Admin Guidance`, scrubbedReason] : []),
+                ].join("\n\n"),
+                summary: `Created "${learned.canonicalMemoryTitle || "Learned Rule"}"`,
+              },
+            ]
+          : [];
+
+      for (const opItem of opsToRun) {
+        if (
+          opItem.op === "update" &&
+          opItem.documentId &&
+          existingIds.has(opItem.documentId) &&
+          opItem.title &&
+          opItem.content
+        ) {
+          const safeTitle = scrubCustomerPii(opItem.title, customerName);
+          const safeContent = scrubCustomerPii(opItem.content, customerName);
+          const upserted = await upsertKnowledgeDocument({
+            id: opItem.documentId,
+            title: safeTitle,
+            category: "admin_memory",
+            content: safeContent,
+            sourceTicketId: params.ticketId,
+            metadata: {
+              learnedFromDecline: true,
+              updatedViaDecline: true,
+              declineReason: scrubbedReason,
+              taughtBy: params.actorName || params.actorId,
+            },
+            actorId: params.actorId,
+          });
+          learnedToMemory = true;
+          memoryDocumentId = upserted.id;
+          memoryTitle = safeTitle;
+          chunksIndexed += upserted.chunksIndexed;
+          memoryOperations.push({
+            op: "update",
+            documentId: upserted.id,
+            title: safeTitle,
+            summary: opItem.summary || `Updated "${safeTitle}" (${upserted.chunksIndexed} chunk(s))`,
+          });
+        } else if (opItem.op === "create" && opItem.title && opItem.content) {
+          const safeTitle = scrubCustomerPii(opItem.title, customerName);
+          const safeContent = scrubCustomerPii(opItem.content, customerName);
+          const upserted = await upsertKnowledgeDocument({
+            title: safeTitle,
+            category: "admin_memory",
+            content: safeContent,
+            sourceTicketId: params.ticketId,
+            metadata: {
+              learnedFromDecline: true,
+              declineReason: scrubbedReason,
+              taughtBy: params.actorName || params.actorId,
+            },
+            actorId: params.actorId,
+          });
+          learnedToMemory = true;
+          memoryDocumentId = upserted.id;
+          memoryTitle = safeTitle;
+          chunksIndexed += upserted.chunksIndexed;
+          memoryOperations.push({
+            op: "create",
+            documentId: upserted.id,
+            title: safeTitle,
+            summary: opItem.summary || `Created "${safeTitle}" (${upserted.chunksIndexed} chunk(s))`,
+          });
+        } else if (
+          opItem.op === "delete" &&
+          opItem.documentId &&
+          existingIds.has(opItem.documentId)
+        ) {
+          const target = memoryCatalog.find((m) => m.id === opItem.documentId);
+          await deleteKnowledgeDocument(opItem.documentId);
+          learnedToMemory = true;
+          memoryOperations.push({
+            op: "delete",
+            documentId: opItem.documentId,
+            title: target?.title,
+            summary: opItem.summary || `Deleted "${target?.title || opItem.documentId}"`,
+          });
+        }
       }
     }
 
+    const sysTok = estimateTokenCount(systemInstruction);
+    const memTok = estimateTokenCount(existingMemoriesBlock);
+    const msgTok = estimateTokenCount(`${scrubbedQuery}\n${scrubbedReason}\n${scrubbedCorrected}`);
     await recordAiTokenUsage({
       ticketId: params.ticketId,
       operationType: "decline_learning",
@@ -2809,7 +3456,39 @@ Return JSON:
       model: learnModel,
       usage: learnUsage,
       actorId: params.actorId,
-      details: { learnedToMemory, skipReason },
+      details: {
+        learnedToMemory,
+        skipReason,
+        contextBreakdown: {
+          systemPromptTokens: sysTok,
+          adminMemoryTokens: memTok,
+          existingMemoriesTokens: memTok,
+          storeKnowledgeTokens: 0,
+          ordersContextTokens: 0,
+          threadHistoryTokens: 0,
+          latestMessageTokens: msgTok,
+          totalEstimatedInputTokens: sysTok + memTok + msgTok,
+          adminMemoryChunksCount: memoryCatalog.length,
+        },
+        fedContext: {
+          customerQueryExcerpt: scrubbedQuery.slice(0, 400),
+          declineReason: scrubbedReason.slice(0, 300),
+          draftInputExcerpt: scrubbedCorrected.slice(0, 400),
+          existingMemoriesCount: memoryCatalog.length,
+          existingMemoriesTitles: memoryCatalog.map((m) => m.title).slice(0, 20),
+        },
+        thinking: {
+          decision: learnedToMemory ? "memory_updated" : "memory_skipped",
+          reasoning:
+            learned.reasoning ||
+            (learnedToMemory
+              ? `Updated AI Memory (${memoryOperations.map((o) => `${o.op}: ${o.summary}`).join("; ")}).`
+              : skipReason),
+          learnedToMemory,
+          skipReason: skipReason || undefined,
+          memoryOperations,
+        },
+      },
     });
   }
 
@@ -2839,6 +3518,7 @@ Return JSON:
       learnedToMemory,
       skipReason,
       memoryDocumentId,
+      memoryOperations,
     });
   });
 
@@ -2848,6 +3528,7 @@ Return JSON:
     memoryDocumentId,
     memoryTitle,
     chunksIndexed,
+    memoryOperations,
   };
 }
 
@@ -3075,6 +3756,11 @@ Return JSON:
     }
   }
 
+  const existingMemoriesTokens = estimateTokenCount(
+    memoryCatalog.map((m) => `${m.title}\n${m.content}`).join("\n\n"),
+  );
+  const instructionTokens = estimateTokenCount(instruction);
+
   await recordAiTokenUsage({
     ticketId: null,
     operationType: "memory_command",
@@ -3085,6 +3771,28 @@ Return JSON:
     details: {
       instruction: instruction.slice(0, 160),
       operationsCount: executed.length,
+      contextBreakdown: {
+        systemPromptTokens: 240,
+        adminMemoryTokens: existingMemoriesTokens,
+        existingMemoriesTokens,
+        storeKnowledgeTokens: 0,
+        ordersContextTokens: 0,
+        threadHistoryTokens: 0,
+        latestMessageTokens: instructionTokens,
+        totalEstimatedInputTokens: 240 + existingMemoriesTokens + instructionTokens,
+        adminMemoryChunksCount: memoryCatalog.length,
+      },
+      fedContext: {
+        instruction: instruction.slice(0, 400),
+        existingMemoriesCount: memoryCatalog.length,
+        existingMemoriesTitles: memoryCatalog.map((m) => m.title).slice(0, 25),
+      },
+      thinking: {
+        decision: "memory_command",
+        reasoning: String(plan.assistantReply || "Updated AI Memory.").trim(),
+        assistantReply: String(plan.assistantReply || "Updated AI Memory.").trim(),
+        memoryOperations: executed,
+      },
     },
   });
 

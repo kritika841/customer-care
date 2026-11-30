@@ -338,6 +338,7 @@ export async function upsertKnowledgeDocument(params: {
         title = EXCLUDED.title,
         category = EXCLUDED.category,
         source_ref = CASE WHEN EXCLUDED.source_ref <> '' THEN EXCLUDED.source_ref ELSE support_knowledge_documents.source_ref END,
+        source_ticket_id = COALESCE(EXCLUDED.source_ticket_id, support_knowledge_documents.source_ticket_id),
         content = EXCLUDED.content,
         metadata = EXCLUDED.metadata,
         is_active = EXCLUDED.is_active,

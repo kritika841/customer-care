@@ -12,13 +12,116 @@ export type MessageAttachment = {
   url?: string;
 };
 
+export type AiTokenTraceChunk = {
+  documentId: string;
+  title: string;
+  category: string;
+  heading: string;
+  tokens: number;
+  rrfScore?: number;
+  vectorSimilarity?: number;
+  lexicalScore?: number;
+  excerpt: string;
+};
+
+export type AiTokenTraceDetails = {
+  isEstimated?: boolean;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  uncachedInputTokens?: number;
+  contextBreakdown?: {
+    systemPromptTokens: number;
+    adminMemoryTokens: number;
+    storeKnowledgeTokens: number;
+    ordersContextTokens: number;
+    threadHistoryTokens: number;
+    latestMessageTokens: number;
+    existingMemoriesTokens?: number;
+    totalEstimatedInputTokens: number;
+    rawThreadTokens?: number;
+    wasCompacted?: boolean;
+    summaryTokens?: number;
+    recentMessagesCount?: number;
+    ragChunksCount?: number;
+    adminMemoryChunksCount?: number;
+    storeKnowledgeChunksCount?: number;
+    ordersCount?: number;
+  };
+  fedContext?: {
+    ragChunks?: AiTokenTraceChunk[];
+    orders?: Array<{
+      orderCode: string;
+      status: string;
+      awb?: string;
+      total?: number;
+      verified?: boolean;
+    }>;
+    pinnedFacts?: Record<string, string[]>;
+    customerQueryExcerpt?: string;
+    existingMemoriesCount?: number;
+    existingMemoriesTitles?: string[];
+    declineReason?: string;
+    draftInputExcerpt?: string;
+    instruction?: string;
+  };
+  thinking?: {
+    decision?: string;
+    confidence?: number;
+    reasoning?: string;
+    aiStatus?: string;
+    mandatoryEscalation?: {
+      triggered: boolean;
+      category?: string;
+      reason?: string;
+    };
+    safetyCheck?: {
+      safe: boolean;
+      reason?: string;
+    };
+    citedDocumentTitles?: string[];
+    suggestedTags?: string[];
+    suggestedPriority?: string;
+    shouldResolveTicket?: boolean;
+    questionForAdmin?: string;
+    customerReplyPreview?: string;
+    memoryOperations?: Array<{
+      op: string;
+      documentId?: string;
+      title?: string;
+      summary: string;
+    }>;
+    assistantReply?: string;
+    learnedToMemory?: boolean;
+    skipReason?: string;
+    grammarFixesSummary?: string;
+    noResponseDomainFlagged?: string;
+    noResponseDomainReason?: string;
+  };
+  // Legacy top-level flat fields for older records
+  decision?: string;
+  confidence?: number;
+  aiStatus?: string;
+  instruction?: string;
+  operationsCount?: number;
+  learnedToMemory?: boolean;
+  skipReason?: string;
+  savedToMemory?: boolean;
+  compactedMessages?: number;
+  ragChunks?: number;
+  query?: string;
+};
+
 export type MessageTokenUsage = {
+  id?: string;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  provider?: string;
   model: string;
   operationType: string;
+  createdAt?: string;
+  details?: AiTokenTraceDetails | null;
 };
 
 export type Message = {
@@ -209,6 +312,7 @@ export const emptySupportSnapshot = {
     facebook_open: 0,
     needs_reply: 0,
     sla_breached: 0,
+    human_queue: 0,
   },
   agents: [],
   availableAgents: 0,

@@ -12,6 +12,7 @@ import { computeSlaDueAt } from "./sla";
 import { HttpError } from "../http";
 import { randomUUID } from "node:crypto";
 import { visibleEmailBody } from "../email-body";
+import { getRestrictedEmailDomains, matchesRestrictedDomain } from "./email-domains";
 function key() {
   const k = Buffer.from(process.env.SUPPORT_TOKEN_KEY || "", "base64");
   if (k.length !== 32)
@@ -169,6 +170,7 @@ export function isAutomatedSupportNoise(
   fromEmail: string,
   subject: string,
   labelIds?: string[],
+  restrictedDomains?: string[],
 ): boolean {
   if (
     labelIds?.some((l) =>
@@ -194,6 +196,10 @@ export function isAutomatedSupportNoise(
   const cleanFrom = String(fromEmail || "").trim().toLowerCase();
   const cleanSubject = String(subject || "").trim();
 
+  if (restrictedDomains?.length && matchesRestrictedDomain(cleanFrom, restrictedDomains)) {
+    return true;
+  }
+
   if (AUTOMATED_SENDER_RE.test(cleanFrom) || AUTOMATED_DOMAIN_RE.test(cleanFrom)) {
     return true;
   }
@@ -214,7 +220,8 @@ export function isAutomatedSupportNoise(
       rawReplyTo !== cleanFrom &&
       !rawReplyTo.endsWith("@shopify.com") &&
       !AUTOMATED_SENDER_RE.test(rawReplyTo) &&
-      !AUTOMATED_DOMAIN_RE.test(rawReplyTo);
+      !AUTOMATED_DOMAIN_RE.test(rawReplyTo) &&
+      !(restrictedDomains?.length && matchesRestrictedDomain(rawReplyTo, restrictedDomains));
     if (!hasExternalCustomerReplyTo) {
       return true;
     }
@@ -253,7 +260,11 @@ export function isInboundEmailAuthVerified(headers: Map<string, string>): boolea
   return false;
 }
 
-async function importThread(threadId: string, token: string) {
+async function importThread(
+  threadId: string,
+  token: string,
+  restrictedDomains: string[] = [],
+) {
   const thread = await gmail(
     "threads/" + encodeURIComponent(threadId) + "?format=full",
     token,
@@ -294,8 +305,9 @@ async function importThread(threadId: string, token: string) {
           headers.has("in-reply-to") || headers.has("references");
         if (
           !from ||
+          matchesRestrictedDomain(effectiveCustomerEmail, restrictedDomains) ||
           (!isInboxResponse &&
-            isAutomatedSupportNoise(headers, from, subj, m.labelIds))
+            isAutomatedSupportNoise(headers, from, subj, m.labelIds, restrictedDomains))
         )
           continue;
         const msgIso = new Date(Number(m.internalDate)).toISOString();
@@ -339,6 +351,7 @@ export async function syncMailbox() {
   if (!lock) return { busy: true };
   try {
     const token = await bearer();
+    const restrictedDomains = await getRestrictedEmailDomains();
     let imported = 0;
     if (!lock.import_complete) {
       let history = String(lock.history_id || "");
@@ -357,7 +370,7 @@ export async function syncMailbox() {
         params.set("pageToken", String(lock.import_cursor));
       const page = await gmail("threads?" + params, token);
       for (const t of page.threads || []) {
-        await importThread(t.id, token);
+        await importThread(t.id, token, restrictedDomains);
         imported++;
       }
       await db
@@ -395,7 +408,7 @@ export async function syncMailbox() {
         for (const h of page.history || [])
           for (const x of h.messagesAdded || []) ids.add(x.message.threadId);
         for (const id of ids) {
-          await importThread(id, token);
+          await importThread(id, token, restrictedDomains);
           imported++;
         }
         history = page.historyId;

@@ -237,6 +237,117 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
       );
       assert.equal(mgrNomenclature.status, 403);
 
+      // Support Manager trying to update AI memory (admin-only!) -> 403
+      const mgrMemoryCmd = await supportPOST(
+        makeAuthedRequest("/api/support", {
+          method: "POST",
+          cookie: managerCookie,
+          body: { action: "ai_memory_command", instruction: "Remember test rule" },
+        }),
+      );
+      assert.equal(mgrMemoryCmd.status, 403);
+
+      const mgrKnowledgeUpsert = await supportPOST(
+        makeAuthedRequest("/api/support", {
+          method: "POST",
+          cookie: managerCookie,
+          body: {
+            action: "ai_knowledge_upsert",
+            title: "Unauthorized Manager Memory",
+            category: "admin_memory",
+            content: "Should be blocked",
+          },
+        }),
+      );
+      assert.equal(mgrKnowledgeUpsert.status, 403);
+
+      const mgrDeclineSaveMem = await supportPOST(
+        makeAuthedRequest("/api/support", {
+          method: "POST",
+          cookie: managerCookie,
+          body: {
+            action: "ai_decline_reply",
+            ticketId: ticketIds[0],
+            declineReason: "Manager attempting memory write",
+            correctedReply: "Corrected reply",
+            saveToMemory: true,
+          },
+        }),
+      );
+      assert.equal(mgrDeclineSaveMem.status, 403);
+
+      // Paraphrase endpoint works for support users with ticket access
+      const paraphraseRes = await supportPOST(
+        makeAuthedRequest("/api/support", {
+          method: "POST",
+          cookie: agentCookie,
+          body: {
+            action: "ai_paraphrase_reply",
+            ticketId: ticketIds[0],
+            customerQuery: "What is the price?",
+            declineReason: "Price needed update",
+            draftResponse: "it is 699 rs and ships in 24 hrs",
+          },
+        }),
+      );
+      assert.equal(paraphraseRes.status, 200);
+      const paraphraseJson = (await paraphraseRes.json()) as {
+        ok: boolean;
+        paraphrasedReply: string;
+      };
+      assert.equal(paraphraseJson.ok, true);
+      assert.ok(paraphraseJson.paraphrasedReply.length > 10);
+
+      // Ticket token breakdown endpoint returns recorded paraphrase trace
+      const tokenLogsRes = await supportGET(
+        makeAuthedRequest(`/api/support?mode=ticket_token_logs&ticketId=${encodeURIComponent(ticketIds[0])}`, {
+          cookie: agentCookie,
+        }),
+      );
+      assert.equal(tokenLogsRes.status, 200);
+      const tokenLogsJson = (await tokenLogsRes.json()) as {
+        ok: boolean;
+        logs: Array<{ operationType: string; details: { contextBreakdown?: unknown; thinking?: { reasoning?: string } } }>;
+      };
+      assert.equal(tokenLogsJson.ok, true);
+      assert.ok(tokenLogsJson.logs.some((l) => l.operationType === "paraphrase"));
+
+      // Restricted email domains API flow (restrict -> list -> unrestrict)
+      const testDomain = `l3-noise-${suffix}.example.io`;
+      const restrictRes = await supportPOST(
+        makeAuthedRequest("/api/support", {
+          method: "POST",
+          cookie: managerCookie,
+          body: {
+            action: "email_domains_restrict",
+            domains: [testDomain],
+            reason: "Layer3 integration test domain",
+          },
+        }),
+      );
+      assert.equal(restrictRes.status, 200);
+
+      const listDomRes = await supportGET(
+        makeAuthedRequest("/api/support?mode=email_domains", { cookie: managerCookie }),
+      );
+      assert.equal(listDomRes.status, 200);
+      const listDomJson = (await listDomRes.json()) as {
+        restrictedDomains: Array<{ domain: string }>;
+      };
+      assert.ok(listDomJson.restrictedDomains.some((d) => d.domain === testDomain));
+
+      const unrestrictRes = await supportPOST(
+        makeAuthedRequest("/api/support", {
+          method: "POST",
+          cookie: managerCookie,
+          body: {
+            action: "email_domains_unrestrict",
+            domain: testDomain,
+          },
+        }),
+      );
+      assert.equal(unrestrictRes.status, 200);
+
       // Malformed JSON body -> 400 (never 500)
       const malformedRes = await supportPOST(
         makeAuthedRequest("/api/support", {

@@ -6,13 +6,32 @@ import { revokeSessionByToken, SESSION_COOKIE_NAME } from "../../../../lib/auth/
 
 export const dynamic = "force-dynamic";
 
+function readSessionCookieFromHeader(cookieHeader: string | null): string | undefined {
+  if (!cookieHeader) return undefined;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === SESSION_COOKIE_NAME) {
+      return decodeURIComponent(part.slice(eq + 1).trim());
+    }
+  }
+  return undefined;
+}
+
 export async function POST(request: Request) {
   if (!isSameOrigin(request)) {
     return NextResponse.json({ error: "Invalid request origin" }, { status: 403 });
   }
 
-  const cookieStore = await cookies();
-  const token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  let token = readSessionCookieFromHeader(request.headers.get("cookie"));
+  if (!token) {
+    try {
+      const cookieStore = await cookies();
+      token = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+    } catch {
+      /* cookies() unavailable outside Next request context */
+    }
+  }
   if (token) {
     await withRequestDatabase(() => revokeSessionByToken(token)).catch(() => null);
   }

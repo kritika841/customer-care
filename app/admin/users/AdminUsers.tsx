@@ -44,11 +44,14 @@ export default function AdminUsers({ currentUserId }: { currentUserId: string })
 
   const loadUsers = useCallback(async () => {
     setLoading(true);
-    const response = await fetch("/api/admin/users", { cache: "no-store" });
-    const data = (await response.json()) as UsersResponse;
-    if (!response.ok) throw new Error(data.error || "Could not load users");
-    setUsers(data.users);
-    setLoading(false);
+    try {
+      const response = await fetch("/api/admin/users", { cache: "no-store" });
+      const data = (await response.json()) as UsersResponse;
+      if (!response.ok) throw new Error(data.error || "Could not load users");
+      setUsers(data.users);
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   useEffect(() => {

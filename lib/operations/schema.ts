@@ -24,7 +24,7 @@ export async function operationsDb() {
     if (
       exists?.name &&
       (await db
-        .prepare("SELECT version FROM operations_schema_versions WHERE version='0026_token_usage_and_sorting'")
+        .prepare("SELECT version FROM operations_schema_versions WHERE version='0027_restricted_domains_and_trace'")
         .first())
     )
       return;
@@ -100,6 +100,12 @@ export async function operationsDb() {
       if (!tokenUsageVersion) {
         await sql.unsafe(SUPPORT_TOKEN_USAGE_MIGRATION);
         await sql`INSERT INTO operations_schema_versions(version) VALUES('0026_token_usage_and_sorting')`;
+      }
+      const [restrictedDomainsVersion] =
+        await sql`SELECT version FROM operations_schema_versions WHERE version='0027_restricted_domains_and_trace'`;
+      if (!restrictedDomainsVersion) {
+        await sql.unsafe(SUPPORT_RESTRICTED_DOMAINS_MIGRATION);
+        await sql`INSERT INTO operations_schema_versions(version) VALUES('0027_restricted_domains_and_trace')`;
       }
     });
     await ensureOptionalExtensionsAndIndexes(db);
@@ -430,6 +436,40 @@ DO $$ DECLARE r TEXT; BEGIN
   FOREACH r IN ARRAY ARRAY['anon','authenticated'] LOOP
     IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname = r) THEN
       EXECUTE format('REVOKE ALL ON TABLE public.support_ai_token_usage FROM %I', r);
+    END IF;
+  END LOOP;
+END $$;
+`;
+
+const SUPPORT_RESTRICTED_DOMAINS_MIGRATION = `
+ALTER TABLE support_ai_settings
+  ADD COLUMN IF NOT EXISTS restricted_email_domains JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS support_email_domain_flags (
+  domain TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'flagged' CHECK (status IN ('flagged', 'restricted', 'allowed')),
+  source TEXT NOT NULL DEFAULT 'ai' CHECK (source IN ('manual', 'ai', 'heuristic', 'history')),
+  confidence NUMERIC(4,3) NOT NULL DEFAULT 0,
+  reason TEXT NOT NULL DEFAULT '',
+  signals JSONB NOT NULL DEFAULT '{}'::jsonb,
+  sample_subjects JSONB NOT NULL DEFAULT '[]'::jsonb,
+  sample_senders JSONB NOT NULL DEFAULT '[]'::jsonb,
+  inbound_count INTEGER NOT NULL DEFAULT 0,
+  outbound_reply_count INTEGER NOT NULL DEFAULT 0,
+  last_seen_at TIMESTAMPTZ,
+  updated_by TEXT NOT NULL DEFAULT 'system',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_email_domain_flags_status
+  ON support_email_domain_flags (status, updated_at DESC);
+
+ALTER TABLE support_email_domain_flags ENABLE ROW LEVEL SECURITY;
+DO $$ DECLARE r TEXT; BEGIN
+  FOREACH r IN ARRAY ARRAY['anon','authenticated'] LOOP
+    IF EXISTS(SELECT 1 FROM pg_roles WHERE rolname = r) THEN
+      EXECUTE format('REVOKE ALL ON TABLE public.support_email_domain_flags FROM %I', r);
     END IF;
   END LOOP;
 END $$;

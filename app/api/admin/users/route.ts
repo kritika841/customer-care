@@ -68,8 +68,8 @@ async function audit(
   });
 }
 
-async function handleGET() {
-  const access = await requireApiAdmin();
+async function handleGET(request: Request) {
+  const access = await requireApiAdmin(request);
   if (access.response) return access.response;
 
   const runtime = getRuntimeEnv();
@@ -159,7 +159,7 @@ async function handleGET() {
 }
 
 async function handlePOST(request: Request) {
-  const access = await requireApiAdmin();
+  const access = await requireApiAdmin(request);
   if (access.response) return access.response;
   if (!isSameOrigin(request))
     return Response.json({ error: "Invalid request origin" }, { status: 403 });
@@ -281,6 +281,21 @@ async function handlePOST(request: Request) {
   }
 
   if (!userId) return Response.json({ error: "User is required" }, { status: 400 });
+
+  if (["update_info", "set_role", "force_logout", "disable", "enable", "set_password"].includes(action)) {
+    const existsLocal = await runtime.DB.prepare("SELECT id FROM auth_users WHERE id = ?")
+      .bind(userId)
+      .first<{ id: string }>();
+    const existsSup =
+      !existsLocal && hasSup
+        ? await runtime.DB.prepare("SELECT id::text AS id FROM auth.users WHERE id::text = ?")
+            .bind(userId)
+            .first<{ id: string }>()
+        : null;
+    if (!existsLocal && !existsSup) {
+      return Response.json({ error: "User not found" }, { status: 404 });
+    }
+  }
 
   if (action === "update_info") {
     const email = String(body.email || "").trim().toLowerCase();

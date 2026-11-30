@@ -13,7 +13,8 @@ import {
   type Customer360Summary,
 } from "./sla";
 import { estimateTokenCount } from "./ai-provider";
-import { getAiSettings, type AiSettings } from "./ai-agent";
+import { getAiSettings, parseAiTokenTraceDetails, type AiSettings } from "./ai-agent";
+import type { AiTokenTraceDetails } from "../support-ui";
 import {
   buildCourierTrackingUrl,
   extractRawTrackingUrl,
@@ -83,6 +84,7 @@ export type SupportSnapshot = {
     outputTokens: number;
     totalTokens: number;
     estimatedCostUsd: number;
+    details: AiTokenTraceDetails;
     createdAt: string;
   }>;
   aiKnowledgeSummary?: {
@@ -523,6 +525,8 @@ export async function supportData(
            COALESCE(tok.ai_output_tokens, 0) AS ai_output_tokens,
            COALESCE(tok.ai_total_tokens, 0) AS ai_total_tokens,
            COALESCE(tok.ai_total_cost_usd, 0) AS ai_total_cost_usd,
+           COALESCE(dom_flag.status, '') AS domain_flag_status,
+           COALESCE(dom_flag.reason, '') AS domain_flag_reason,
            COALESCE(latest_esc.esc_id, '') AS ai_escalation_id,
            COALESCE(latest_esc.esc_type, '') AS ai_escalation_type,
            COALESCE(latest_esc.esc_category, '') AS ai_action_category,
@@ -594,6 +598,9 @@ export async function supportData(
            FROM support_ai_token_usage atu
            WHERE atu.ticket_id = support_tickets.id
          ) tok ON TRUE
+         LEFT JOIN support_email_domain_flags dom_flag
+           ON COALESCE(support_tickets.channel, 'email') = 'email'
+          AND dom_flag.domain = LOWER(SPLIT_PART(COALESCE(NULLIF(support_tickets.reply_to_email, ''), support_tickets.customer_email), '@', 2))
          LEFT JOIN LATERAL (
            SELECT
              esc.id AS esc_id,
@@ -630,6 +637,7 @@ export async function supportData(
            COUNT(*) FILTER(WHERE status<>'resolved' AND COALESCE((SELECT sm_d.direction FROM support_messages sm_d WHERE sm_d.ticket_id = support_tickets.id AND sm_d.delivery_status <> 'ai_draft' ORDER BY sm_d.created_at DESC, sm_d.id DESC LIMIT 1), 'inbound') = 'inbound') needs_reply,
            COUNT(*) FILTER(WHERE status<>'resolved' AND (first_response_at IS NULL OR COALESCE((SELECT sm_d2.direction FROM support_messages sm_d2 WHERE sm_d2.ticket_id = support_tickets.id AND sm_d2.delivery_status <> 'ai_draft' ORDER BY sm_d2.created_at DESC, sm_d2.id DESC LIMIT 1), 'inbound') = 'inbound') AND COALESCE(sla_due_at, created_at + interval '12 hours') < now()) sla_breached,
            COUNT(*) FILTER(WHERE status<>'resolved' AND ai_status IN ('needs_admin_input', 'needs_human_action')) ai_needs_admin,
+           COUNT(*) FILTER(WHERE status<>'resolved' AND (ai_status IN ('needs_admin_input', 'needs_human_action') OR status = 'escalated')) human_queue,
            COUNT(*) FILTER(WHERE status<>'resolved' AND ai_status = 'needs_human_action') ai_human_action,
            COUNT(*) FILTER(WHERE status<>'resolved' AND ai_status = 'draft_ready') ai_drafts
          FROM support_tickets WHERE ${summaryWhere}`,
@@ -721,6 +729,7 @@ export async function supportData(
     outputTokens: number;
     totalTokens: number;
     estimatedCostUsd: number;
+    details: AiTokenTraceDetails;
     createdAt: string;
   }> = [];
 
@@ -792,7 +801,8 @@ export async function supportData(
       db
         .prepare(
           `SELECT id, message_id, operation_type, provider, model,
-                  input_tokens, output_tokens, total_tokens, estimated_cost_usd, created_at
+                  input_tokens, output_tokens, total_tokens, estimated_cost_usd,
+                  details, created_at
            FROM support_ai_token_usage
            WHERE ticket_id=?
            ORDER BY created_at DESC
@@ -814,6 +824,7 @@ export async function supportData(
       outputTokens: Number(r.output_tokens || 0),
       totalTokens: Number(r.total_tokens || 0),
       estimatedCostUsd: Number(r.estimated_cost_usd || 0),
+      details: parseAiTokenTraceDetails(r.details),
       createdAt: String(r.created_at || ""),
     }));
     aiChatTokenTotals = {
@@ -827,12 +838,16 @@ export async function supportData(
     const tokenUsageByMessage = new Map<
       string,
       {
+        id: string;
         inputTokens: number;
         outputTokens: number;
         totalTokens: number;
         estimatedCostUsd: number;
+        provider: string;
         model: string;
         operationType: string;
+        createdAt: string;
+        details: AiTokenTraceDetails;
       }
     >();
     for (const log of aiChatTokenLogs) {
@@ -840,18 +855,25 @@ export async function supportData(
       const existing = tokenUsageByMessage.get(log.messageId);
       if (!existing) {
         tokenUsageByMessage.set(log.messageId, {
+          id: log.id,
           inputTokens: log.inputTokens,
           outputTokens: log.outputTokens,
           totalTokens: log.totalTokens,
           estimatedCostUsd: log.estimatedCostUsd,
+          provider: log.provider,
           model: log.model,
           operationType: log.operationType,
+          createdAt: log.createdAt,
+          details: log.details,
         });
       } else {
         existing.inputTokens += log.inputTokens;
         existing.outputTokens += log.outputTokens;
         existing.totalTokens += log.totalTokens;
         existing.estimatedCostUsd += log.estimatedCostUsd;
+        if (!existing.details?.contextBreakdown && log.details?.contextBreakdown) {
+          existing.details = log.details;
+        }
       }
     }
 
@@ -1057,6 +1079,7 @@ export async function supportData(
     needs_reply: 0,
     sla_breached: 0,
     ai_needs_admin: 0,
+    human_queue: 0,
     ai_human_action: 0,
     ai_drafts: 0,
   };
@@ -1432,7 +1455,7 @@ export async function mutateSupport(
             ...new Set(
               b.ticketIds
                 .map(String)
-                .filter((id) => /^[a-z0-9-]{8,}$/i.test(id)),
+                .filter((id) => /^[a-z0-9_-]{4,128}$/i.test(id)),
             ),
           ].slice(0, 50)
         : [];
@@ -1461,7 +1484,10 @@ export async function mutateSupport(
     if (b.action === "agent_settings") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
       const agentId = required(b.agentId, "Agent");
-      const maxOpen = Math.max(1, Math.min(200, Math.round(Number(b.maxOpenTickets || 25))));
+      const rawMax = Number(b.maxOpenTickets);
+      const maxOpen = Number.isFinite(rawMax)
+        ? Math.max(1, Math.min(200, Math.round(rawMax)))
+        : 25;
       const channels = normalizePreferredChannels(b.preferredChannels);
       await sql`
         UPDATE support_agents
@@ -1507,7 +1533,15 @@ export async function mutateSupport(
 
     const id = required(b.ticketId, "Ticket");
     const isViewing = b.action === "viewing";
-    const t = await ticketAccess(sql, id, u, !isViewing);
+    let t: Awaited<ReturnType<typeof ticketAccess>>;
+    try {
+      t = await ticketAccess(sql, id, u, !isViewing);
+    } catch (err) {
+      if (isViewing && b.leaving === true && err instanceof HttpError && err.status === 404) {
+        return { ok: true, activeViewers: [] };
+      }
+      throw err;
+    }
 
     // Lightweight presence heartbeat does not mutate version
     if (isViewing) {
@@ -1572,7 +1606,7 @@ export async function mutateSupport(
       });
     } else if (action === "status") {
       if (
-        !["open", "in_progress", "waiting", "resolved"].includes(
+        !["open", "in_progress", "waiting", "escalated", "resolved"].includes(
           String(b.status),
         )
       )
@@ -1606,7 +1640,14 @@ export async function mutateSupport(
         WHERE id=${id}
       `;
     } else if (action === "link_customer") {
-      const orderId = b.orderId ? Number(b.orderId) : null;
+      let orderId: number | null = null;
+      if (b.orderId !== undefined && b.orderId !== null && b.orderId !== "") {
+        const parsedOrderId = Number(b.orderId);
+        if (!Number.isInteger(parsedOrderId) || parsedOrderId <= 0) {
+          throw new HttpError(400, "Invalid order ID");
+        }
+        orderId = parsedOrderId;
+      }
       const customerEmail = String(b.customerEmail || "").trim();
       const customerPhone = String(b.customerPhone || "").trim();
       const customerName = String(b.customerName || "").trim();

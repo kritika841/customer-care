@@ -34,6 +34,8 @@ import {
   autoDraftPendingInboundTickets,
   getAiSettings,
   getAiTokenSpendReport,
+  paraphraseDeclineResponse,
+  parseAiTokenTraceDetails,
   processAiMemoryCommand,
   recordDeclineAndMaybeLearn,
   rephraseAdminClarification,
@@ -43,6 +45,13 @@ import {
   updateAiSettings,
   type AiOperatingMode,
 } from "../../../lib/operations/ai-agent";
+import {
+  allowEmailDomain,
+  listEmailDomainIntelligence,
+  restrictEmailDomains,
+  scanAndFlagNoResponseDomains,
+  unrestrictEmailDomain,
+} from "../../../lib/operations/email-domains";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -69,9 +78,15 @@ async function GETHandler(r: Request) {
         const db = await operationsDb();
         await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
       }
+      const rawOrderId = url.searchParams.get("orderId");
+      const parsedOrderId = rawOrderId ? Number(rawOrderId) : null;
+      const safeOrderId =
+        parsedOrderId !== null && Number.isInteger(parsedOrderId) && parsedOrderId > 0
+          ? parsedOrderId
+          : null;
       const tracking = await fetchLiveOrderTrackingInfo({
         awb: url.searchParams.get("awb") || undefined,
-        orderId: url.searchParams.get("orderId") ? Number(url.searchParams.get("orderId")) : null,
+        orderId: safeOrderId,
         orderCode: url.searchParams.get("orderCode") || undefined,
       });
       if (!tracking) throw new HttpError(404, "No tracking details found for this order");
@@ -86,6 +101,48 @@ async function GETHandler(r: Request) {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
       const days = Number(url.searchParams.get("days") || 30);
       return Response.json(await getAiTokenSpendReport(days));
+    }
+    if (mode === "ticket_token_logs") {
+      const ticketId = (url.searchParams.get("ticketId") || "").trim();
+      if (!ticketId) throw new HttpError(400, "Ticket ID is required");
+      const db = await operationsDb();
+      if (!manager(u)) {
+        await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
+      }
+      const rows = await db
+        .prepare(
+          `SELECT id, ticket_id, message_id, operation_type, provider, model,
+                  input_tokens, output_tokens, total_tokens, estimated_cost_usd,
+                  actor_id, details, created_at
+           FROM support_ai_token_usage
+           WHERE ticket_id = ?
+           ORDER BY created_at DESC
+           LIMIT 60`,
+        )
+        .bind(ticketId)
+        .all<Record<string, unknown>>();
+      return Response.json({
+        ok: true,
+        logs: (rows.results || []).map((row) => ({
+          id: String(row.id || ""),
+          ticketId: row.ticket_id ? String(row.ticket_id) : null,
+          messageId: row.message_id ? String(row.message_id) : null,
+          operationType: String(row.operation_type || ""),
+          provider: String(row.provider || ""),
+          model: String(row.model || ""),
+          inputTokens: Number(row.input_tokens || 0),
+          outputTokens: Number(row.output_tokens || 0),
+          totalTokens: Number(row.total_tokens || 0),
+          estimatedCostUsd: Number(row.estimated_cost_usd || 0),
+          actorId: String(row.actor_id || ""),
+          details: parseAiTokenTraceDetails(row.details),
+          createdAt: String(row.created_at || ""),
+        })),
+      });
+    }
+    if (mode === "email_domains") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      return Response.json({ ok: true, ...(await listEmailDomainIntelligence()) });
     }
     if (mode === "knowledge") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
@@ -340,6 +397,51 @@ async function POSTHandler(r: Request) {
       });
     }
 
+    if (b.action === "ai_paraphrase_reply") {
+      const draftResponse = String(b.draftResponse || b.correctedReply || "").trim();
+      if (!draftResponse) {
+        throw new HttpError(400, "Write your response first before paraphrasing");
+      }
+      const ticketId = String(b.ticketId || "").trim();
+      let ticketMeta: {
+        channel?: string;
+        customer_name?: string;
+        external_username?: string;
+        subject?: string;
+      } | null = null;
+      if (ticketId) {
+        const db = await operationsDb();
+        await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
+        ticketMeta = await db
+          .prepare(
+            "SELECT channel, customer_name, external_username, subject FROM support_tickets WHERE id = ?",
+          )
+          .bind(ticketId)
+          .first<{
+            channel?: string;
+            customer_name?: string;
+            external_username?: string;
+            subject?: string;
+          }>();
+      }
+      const result = await paraphraseDeclineResponse({
+        ticketId: ticketId || undefined,
+        customerName: String(
+          b.customerName || ticketMeta?.customer_name || ticketMeta?.external_username || "Customer",
+        ),
+        channel: String(b.channel || ticketMeta?.channel || "email"),
+        customerQuery: String(b.customerQuery || ticketMeta?.subject || ""),
+        proposedReply: b.proposedReply ? String(b.proposedReply) : undefined,
+        declineReason: b.declineReason ? String(b.declineReason) : undefined,
+        draftResponse,
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...result,
+      });
+    }
+
     if (b.action === "ai_decline_reply") {
       const ticketId = String(b.ticketId || "").trim();
       const declineReason = String(b.declineReason || "").trim();
@@ -348,12 +450,19 @@ async function POSTHandler(r: Request) {
       if (!declineReason) throw new HttpError(400, "Please enter a reason for declining");
       if (!correctedReply) throw new HttpError(400, "Please enter the corrected response");
 
+      if (b.saveToMemory === true && !admin(u)) {
+        throw new HttpError(403, "Administrator access required to update AI memory");
+      }
+      const allowMemoryUpdate =
+        admin(u) && (b.saveToMemory !== undefined ? Boolean(b.saveToMemory) : true);
+
       const db = await operationsDb();
       await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
 
       const ticketSnapshot = await db
         .prepare(
           `SELECT t.subject,
+                  t.version,
                   COALESCE(
                     (SELECT sm.body FROM support_messages sm WHERE sm.ticket_id = t.id AND sm.direction = 'inbound' ORDER BY sm.created_at DESC LIMIT 1),
                     t.subject
@@ -366,7 +475,14 @@ async function POSTHandler(r: Request) {
            WHERE t.id = ?`,
         )
         .bind(ticketId)
-        .first<{ subject?: string; latest_query?: string; proposed_reply?: string }>();
+        .first<{ subject?: string; version?: number; latest_query?: string; proposed_reply?: string }>();
+
+      if (!ticketSnapshot || Number(b.version) !== Number(ticketSnapshot.version)) {
+        throw new HttpError(
+          409,
+          "This ticket was updated by another teammate. Refresh before saving or replying.",
+        );
+      }
 
       const learningResult = await recordDeclineAndMaybeLearn({
         ticketId,
@@ -374,6 +490,7 @@ async function POSTHandler(r: Request) {
         proposedReply: String(b.proposedReply || ticketSnapshot?.proposed_reply || ""),
         declineReason,
         correctedReply,
+        saveToMemory: allowMemoryUpdate,
         actorId: u.id,
         actorName: u.name || u.email,
       });
@@ -393,20 +510,25 @@ async function POSTHandler(r: Request) {
       );
 
       await Promise.allSettled([flushOutbox(), flushMetaOutbox()]);
+      const opsSummary = learningResult.memoryOperations
+        .map((op) => `${op.op.toUpperCase()}: ${op.summary}`)
+        .join("; ");
       const learnNote = learningResult.learnedToMemory
-        ? ` AI learned a new rule ("${learningResult.memoryTitle}") from your correction.`
-        : ` Skipped global AI learning (${learningResult.skipReason || "order-specific query"}).`;
+        ? ` AI Memory updated (${opsSummary || learningResult.memoryTitle}).`
+        : !allowMemoryUpdate
+          ? " AI Memory was not updated."
+          : ` Skipped global AI learning (${learningResult.skipReason || "order-specific query"}).`;
 
       return Response.json({
         ...replyRes,
         ok: true,
         ...learningResult,
-        notice: `Sent corrected response.${learnNote}`,
+        notice: `Sent response to customer.${learnNote}`,
       });
     }
 
     if (b.action === "ai_memory_command") {
-      if (!manager(u)) throw new HttpError(403, "Manager access required to update AI memory");
+      if (!admin(u)) throw new HttpError(403, "Administrator access required to update AI memory");
       const instruction = String(b.instruction || "").trim();
       const result = await processAiMemoryCommand({
         instruction,
@@ -449,8 +571,8 @@ async function POSTHandler(r: Request) {
       const db = await operationsDb();
       await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
       const wantsMemorySave = b.saveToMemory === true;
-      if (wantsMemorySave && !manager(u)) {
-        throw new HttpError(403, "Manager access required to save rules to global AI memory");
+      if (wantsMemorySave && !admin(u)) {
+        throw new HttpError(403, "Administrator access required to update AI memory");
       }
       const res = await resolveAiEscalationWithAdminAnswer({
         ticketId,
@@ -504,7 +626,7 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "ai_knowledge_upsert") {
-      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      if (!admin(u)) throw new HttpError(403, "Administrator access required to update AI memory");
       const upserted = await upsertKnowledgeDocument({
         id: b.documentId ? String(b.documentId) : undefined,
         title: String(b.title || ""),
@@ -522,11 +644,69 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "ai_knowledge_delete") {
-      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      if (!admin(u)) throw new HttpError(403, "Administrator access required to update AI memory");
       const docId = String(b.documentId || "").trim();
       if (!docId) throw new HttpError(400, "Document ID is required");
       await deleteKnowledgeDocument(docId);
       return Response.json({ ok: true, notice: "Knowledge document removed from RAG." });
+    }
+
+    if (b.action === "email_domains_restrict") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const res = await restrictEmailDomains({
+        domains: b.domains ?? b.domain ?? "",
+        reason: b.reason ? String(b.reason) : undefined,
+        actorId: u.id,
+        resolveExistingOpen: Boolean(b.resolveExistingOpen),
+      });
+      const resolvedPart =
+        res.resolvedTicketsCount > 0
+          ? ` Resolved ${res.resolvedTicketsCount} open ticket(s) from ${res.addedDomains.join(", ")}.`
+          : "";
+      return Response.json({
+        ok: true,
+        ...res,
+        notice: `Restricted ${res.addedDomains.length} email domain(s): ${res.addedDomains.join(", ")}.${resolvedPart}`,
+      });
+    }
+
+    if (b.action === "email_domains_unrestrict") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const res = await unrestrictEmailDomain({
+        domain: String(b.domain || ""),
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+        notice: `Removed "${res.removedDomain}" from restricted email domains.`,
+      });
+    }
+
+    if (b.action === "email_domains_allow") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const res = await allowEmailDomain({
+        domain: String(b.domain || ""),
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+        notice: `Marked "${res.domain}" as an active domain that requires replies.`,
+      });
+    }
+
+    if (b.action === "email_domains_ai_scan") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const scanRes = await scanAndFlagNoResponseDomains({ actorId: u.id });
+      return Response.json({
+        ok: true,
+        ...scanRes,
+        notice:
+          scanRes.scannedCount === 0
+            ? "All observed non-consumer email domains have already been reviewed."
+            : `Scanned ${scanRes.scannedCount} inbox domain(s) and flagged ${scanRes.flaggedCount} no-response domain(s).`,
+      });
     }
 
     if (b.action === "ai_simulate") {
@@ -584,6 +764,11 @@ async function POSTHandler(r: Request) {
               : undefined,
           debounceSeconds:
             b.debounceSeconds !== undefined ? Number(b.debounceSeconds) : undefined,
+          humanActionPolicies: Array.isArray(b.humanActionPolicies)
+            ? b.humanActionPolicies.map((s: unknown) => String(s).trim()).filter(Boolean)
+            : typeof b.humanActionPolicies === "string"
+              ? b.humanActionPolicies.split(",").map((s: string) => s.trim()).filter(Boolean)
+              : undefined,
           brandPersonaPrompt:
             b.brandPersonaPrompt !== undefined ? String(b.brandPersonaPrompt) : undefined,
           ...(admin(u) && b.ticketLabelSingular !== undefined

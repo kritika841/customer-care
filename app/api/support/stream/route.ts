@@ -35,6 +35,21 @@ async function GETHandler(r: Request) {
     const encoder = new TextEncoder();
     let closed = false;
     let lastPayloadJson = "";
+    let sleepTimer: ReturnType<typeof setTimeout> | null = null;
+    let resolveSleep: (() => void) | null = null;
+
+    const closeStream = () => {
+      closed = true;
+      if (sleepTimer) {
+        clearTimeout(sleepTimer);
+        sleepTimer = null;
+      }
+      if (resolveSleep) {
+        const fn = resolveSleep;
+        resolveSleep = null;
+        fn();
+      }
+    };
 
     const stream = new ReadableStream({
       async start(controller) {
@@ -84,32 +99,44 @@ async function GETHandler(r: Request) {
           }
         };
 
-        r.signal.addEventListener("abort", () => {
-          closed = true;
+        const onAbort = () => {
+          closeStream();
           try {
             controller.close();
           } catch {
             /* stream already closed */
           }
-        });
+        };
+        r.signal.addEventListener("abort", onAbort);
 
         try {
           await pushSnapshot(true);
           for (let i = 0; i < 10 && !closed; i++) {
-            await new Promise((resolve) => setTimeout(resolve, 5000));
+            await new Promise<void>((resolve) => {
+              resolveSleep = resolve;
+              sleepTimer = setTimeout(() => {
+                sleepTimer = null;
+                resolveSleep = null;
+                resolve();
+              }, 5000);
+            });
             if (closed) break;
             await pushSnapshot(false);
           }
         } catch {
           /* terminate stream cleanly on DB timeout/disconnect */
         } finally {
-          closed = true;
+          r.signal.removeEventListener("abort", onAbort);
+          closeStream();
           try {
             controller.close();
           } catch {
             /* already closed */
           }
         }
+      },
+      cancel() {
+        closeStream();
       },
     });
 

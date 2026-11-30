@@ -20,6 +20,8 @@ import {
   Send,
   MessageSquare,
   Coins,
+  Eye,
+  Lock,
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { readJson, requestErrorMessage } from "../lib/http";
@@ -29,7 +31,9 @@ import {
   formatCostInr,
   formatCostUsd,
   formatTokensCompact,
+  type AiTokenTraceDetails,
 } from "../lib/support-ui";
+import TokenBreakdownModal, { type InspectableTokenLog } from "./TokenBreakdownModal";
 
 type KnowledgeDoc = {
   id: string;
@@ -179,10 +183,12 @@ function getChannelPill(channel?: string) {
 }
 
 export default function SupportAiKnowledgeView({
+  isAdmin = false,
   onOpenTicket,
   onRefreshDashboard,
   knowledgeSummary,
 }: {
+  isAdmin?: boolean;
   onOpenTicket: (ticketId: string) => void;
   onRefreshDashboard: () => void;
   knowledgeSummary?: {
@@ -255,10 +261,17 @@ export default function SupportAiKnowledgeView({
       totalTokens: number;
       estimatedCostUsd: number;
       actorId: string;
+      details?: AiTokenTraceDetails;
       createdAt: string;
     }>;
   } | null>(null);
   const [tokenLoading, setTokenLoading] = useState<boolean>(false);
+  const [inspectModal, setInspectModal] = useState<{
+    title: string;
+    logs: InspectableTokenLog[];
+    initialLogId?: string | null;
+    loading?: boolean;
+  } | null>(null);
   const [docs, setDocs] = useState<KnowledgeDoc[]>([]);
   const [pendingEscalations, setPendingEscalations] = useState<PendingEscalation[]>([]);
   const [aiTimeline, setAiTimeline] = useState<AiTimelineItem[]>([]);
@@ -309,7 +322,7 @@ export default function SupportAiKnowledgeView({
   const [confidenceThreshold, setConfidenceThreshold] = useState<number>(82);
   const [debounceSeconds, setDebounceSeconds] = useState<number>(30);
   const [humanPoliciesText, setHumanPoliciesText] = useState<string>(
-    "callback_requested, damaged_or_wrong_item, refund_or_cancellation, manual_order_modification, payment_dispute, vip_high_value_order, angry_customer_escalation"
+    "arrange_callback, damaged_or_wrong_item, manual_refund_or_bank_transfer, vip_high_value_order, angry_or_abusive_sentiment"
   );
   const [personaPrompt, setPersonaPrompt] = useState<string>("");
 
@@ -410,7 +423,7 @@ export default function SupportAiKnowledgeView({
   ) {
     const raw = (inlineAnswers[ticketId] || "").trim();
     if (!raw) return;
-    const saveMem = inlineSaveMemory[ticketId] ?? true;
+    const saveMem = isAdmin ? (inlineSaveMemory[ticketId] ?? true) : false;
     const res = await postAiAction({
       action: "ai_resolve_escalation",
       ticketId,
@@ -421,6 +434,27 @@ export default function SupportAiKnowledgeView({
     });
     if (res?.ok) {
       setInlineAnswers((prev) => ({ ...prev, [ticketId]: "" }));
+    }
+  }
+
+  async function inspectChatTokenLogs(ticketId: string, title: string) {
+    setInspectModal({ title, logs: [], loading: true });
+    try {
+      const res = await readJson<{ ok: boolean; logs: InspectableTokenLog[] }>(
+        await fetch(
+          `/api/support?mode=ticket_token_logs&ticketId=${encodeURIComponent(ticketId)}`,
+          { cache: "no-store" },
+        ),
+      );
+      setInspectModal({
+        title,
+        logs: res.logs || [],
+        initialLogId: res.logs?.[0]?.id || null,
+        loading: false,
+      });
+    } catch (err) {
+      setInspectModal(null);
+      setError(requestErrorMessage(err, "Failed to load per-chat token breakdown"));
     }
   }
 
@@ -1008,22 +1042,28 @@ export default function SupportAiKnowledgeView({
                                     <Send size={12} /> AI Rephrase &amp; Answer
                                   </Button>
                                 </div>
-                                <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
-                                  <input
-                                    type="checkbox"
-                                    checked={inlineSaveMemory[item.ticket_id] ?? true}
-                                    onChange={(e) =>
-                                      setInlineSaveMemory((prev) => ({
-                                        ...prev,
-                                        [item.ticket_id]: e.target.checked,
-                                      }))
-                                    }
-                                    className="size-3.5 rounded border-input accent-primary"
-                                  />
-                                  <span>
-                                    Save generalized answer to <strong>AI Memory</strong> for future questions
+                                {isAdmin ? (
+                                  <label className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground cursor-pointer select-none">
+                                    <input
+                                      type="checkbox"
+                                      checked={inlineSaveMemory[item.ticket_id] ?? true}
+                                      onChange={(e) =>
+                                        setInlineSaveMemory((prev) => ({
+                                          ...prev,
+                                          [item.ticket_id]: e.target.checked,
+                                        }))
+                                      }
+                                      className="size-3.5 rounded border-input accent-primary"
+                                    />
+                                    <span>
+                                      Save generalized answer to <strong>AI Memory</strong> for future questions
+                                    </span>
+                                  </label>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground">
+                                    <Lock size={11} /> Only Administrators can save rules to AI Memory
                                   </span>
-                                </label>
+                                )}
                               </div>
                             )}
                           </div>
@@ -1138,20 +1178,26 @@ export default function SupportAiKnowledgeView({
                         placeholder="Type the answer in plain words (e.g. '699 pack has 120 dhoop sticks + ceramic stand')..."
                         className="h-9 flex-1 rounded-xl border border-input bg-background px-3 text-xs text-foreground outline-none focus:border-ring"
                       />
-                      <label className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground cursor-pointer select-none px-2">
-                        <input
-                          type="checkbox"
-                          checked={inlineSaveMemory[esc.ticket_id] ?? true}
-                          onChange={(e) =>
-                            setInlineSaveMemory((prev) => ({
-                              ...prev,
-                              [esc.ticket_id]: e.target.checked,
-                            }))
-                          }
-                          className="size-4 rounded border-input accent-primary"
-                        />
-                        <span>Save to AI Memory</span>
-                      </label>
+                      {isAdmin ? (
+                        <label className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground cursor-pointer select-none px-2">
+                          <input
+                            type="checkbox"
+                            checked={inlineSaveMemory[esc.ticket_id] ?? true}
+                            onChange={(e) =>
+                              setInlineSaveMemory((prev) => ({
+                                ...prev,
+                                [esc.ticket_id]: e.target.checked,
+                              }))
+                            }
+                            className="size-4 rounded border-input accent-primary"
+                          />
+                          <span>Save to AI Memory</span>
+                        </label>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground px-2">
+                          <Lock size={11} /> Admin only
+                        </span>
+                      )}
                       <Button
                         variant="primary"
                         size="sm"
@@ -1170,11 +1216,15 @@ export default function SupportAiKnowledgeView({
         </div>
       )}
 
-      {/* TAB 3: CLAUDE-STYLE SELF-UPDATING AI MEMORY + STORE KNOWLEDGE BASE */}
+      {/* TAB 3: ADMIN-ONLY SELF-UPDATING AI MEMORY + STORE KNOWLEDGE BASE */}
       {subTab === "knowledge" && (
         <div className="space-y-4">
-          {/* Claude-Style Conversational AI Memory Updater */}
-          <div className="panel p-5 space-y-3 border-purple-500/30 bg-gradient-to-r from-purple-500/5 via-card to-primary/5">
+          {/* Admin-Only Conversational AI Memory Updater */}
+          {isAdmin ? (
+          <div
+            data-testid="admin-ai-memory-updater"
+            className="panel p-5 space-y-3 border-purple-500/30 bg-gradient-to-r from-purple-500/5 via-card to-primary/5"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2.5">
                 <span className="flex size-8 items-center justify-center rounded-xl bg-purple-500/15 text-purple-600 dark:text-purple-400">
@@ -1182,10 +1232,10 @@ export default function SupportAiKnowledgeView({
                 </span>
                 <div>
                   <h3 className="text-sm font-bold text-foreground">
-                    Talk to AI to Update Its Memory
+                    Update AI Memory (Admin Only)
                   </h3>
                   <p className="text-xs text-muted-foreground">
-                    Tell the AI what to remember, update, or forget (like Claude’s Memory Tool) — it inspects its existing memories and updates them automatically.
+                    Tell the AI what to remember, update, or forget — it inspects existing memories and updates them automatically.
                   </p>
                 </div>
               </div>
@@ -1197,6 +1247,7 @@ export default function SupportAiKnowledgeView({
                 value={memoryCommand}
                 onChange={(e) => setMemoryCommand(e.target.value)}
                 disabled={memoryChatBusy}
+                aria-label="Instruct AI agent to update memory"
                 placeholder="e.g. 'Remember that prepaid orders above ₹1,500 ship free' or 'Update exchange window from 7 to 14 days' or 'Forget Diwali offer'..."
                 className="h-9 flex-1 rounded-xl border border-input bg-background px-3 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:border-ring focus:ring-2 focus:ring-ring/20"
               />
@@ -1245,6 +1296,16 @@ export default function SupportAiKnowledgeView({
               </div>
             )}
           </div>
+          ) : (
+            <div className="panel p-4 border-border bg-muted/25 flex items-center gap-2.5 text-xs text-muted-foreground">
+              <Lock size={15} className="shrink-0 text-muted-foreground" />
+              <span>
+                <strong className="text-foreground">Admin-Only AI Memory:</strong> Only
+                Administrators can add, edit, delete, or command updates to AI Memory. You have
+                read-only visibility below.
+              </span>
+            </div>
+          )}
 
           <div className="panel p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1253,26 +1314,28 @@ export default function SupportAiKnowledgeView({
                 Store RAG Knowledge Base &amp; Learned Admin Memory ({docs.length})
               </h3>
               <p className="text-xs text-muted-foreground">
-                All store policies, product specs, templates, and answers learned when you checked &ldquo;Save to AI Memory&rdquo;.
+                All store policies, product specs, templates, and answers learned when an Admin updates AI Memory.
               </p>
             </div>
-            <Button
-              variant="primary"
-              size="sm"
-              className="h-8 px-3 text-xs"
-              onClick={() =>
-                setEditingDoc({
-                  title: "",
-                  category: "policy",
-                  content: "",
-                })
-              }
-            >
-              <Plus size={13} /> Add Store Knowledge
-            </Button>
+            {isAdmin && (
+              <Button
+                variant="primary"
+                size="sm"
+                className="h-8 px-3 text-xs"
+                onClick={() =>
+                  setEditingDoc({
+                    title: "",
+                    category: "policy",
+                    content: "",
+                  })
+                }
+              >
+                <Plus size={13} /> Add Store Knowledge
+              </Button>
+            )}
           </div>
 
-          {editingDoc && (
+          {isAdmin && editingDoc && (
             <form
               className="rounded-2xl border border-primary/30 bg-primary/5 p-4 space-y-3"
               onSubmit={async (e) => {
@@ -1414,6 +1477,7 @@ export default function SupportAiKnowledgeView({
                     </h4>
                   </div>
 
+                  {isAdmin && (
                   <div className="flex items-center gap-1 shrink-0">
                     <button
                       type="button"
@@ -1445,6 +1509,7 @@ export default function SupportAiKnowledgeView({
                       <Trash2 size={12} />
                     </button>
                   </div>
+                  )}
                 </div>
                 <p className="text-[11px] text-muted-foreground whitespace-pre-line line-clamp-3 leading-relaxed">
                   {doc.content.replace(/^#+\s*/gm, "")}
@@ -1757,7 +1822,7 @@ export default function SupportAiKnowledgeView({
                     Per-Chat Token Spend (Top 50 Conversations)
                   </div>
                   <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs border-collapse min-w-[680px]">
+                    <table className="w-full text-left text-xs border-collapse min-w-[740px]">
                       <thead className="bg-muted/50 text-[10px] uppercase text-muted-foreground border-b border-border">
                         <tr>
                           <th className="px-3 py-2">Conversation</th>
@@ -1765,12 +1830,13 @@ export default function SupportAiKnowledgeView({
                           <th className="px-3 py-2 text-right">Requests</th>
                           <th className="px-3 py-2 text-right">In / Out Tokens</th>
                           <th className="px-3 py-2 text-right">Total Spend</th>
+                          <th className="px-3 py-2 text-right">Breakdown</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
                         {tokenReport.byChat.length === 0 ? (
                           <tr>
-                            <td colSpan={5} className="px-3 py-6 text-center text-muted-foreground">
+                            <td colSpan={6} className="px-3 py-6 text-center text-muted-foreground">
                               No per-chat token records yet.
                             </td>
                           </tr>
@@ -1797,6 +1863,21 @@ export default function SupportAiKnowledgeView({
                               <td className="px-3 py-2 text-right font-mono font-semibold text-amber-700 dark:text-amber-300">
                                 {formatCostUsd(c.totalCostUsd)} ({formatCostInr(c.totalCostUsd)})
                               </td>
+                              <td className="px-3 py-2 text-right">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void inspectChatTokenLogs(
+                                      c.ticketId,
+                                      `Chat #${c.ticketNumber} · ${c.customerName || c.subject || "Conversation"}`,
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-primary/35 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
+                                >
+                                  <Eye size={10} /> Inspect
+                                </button>
+                              </td>
                             </tr>
                           ))
                         )}
@@ -1807,74 +1888,114 @@ export default function SupportAiKnowledgeView({
 
                 {/* Per-Request / Per-Message Audit Log */}
                 <div className="panel overflow-hidden">
-                  <div className="px-4 py-2.5 border-b border-border text-xs font-semibold text-foreground">
-                    Recent Per-Request &amp; Per-Message AI Log (Latest 100)
+                  <div className="px-4 py-2.5 border-b border-border flex items-center justify-between gap-2 text-xs font-semibold text-foreground">
+                    <span>Recent Per-Request &amp; Per-Message AI Log (Latest 100)</span>
+                    <span className="text-[11px] font-normal text-muted-foreground">
+                      Click Inspect on any row to see what was fed, AI memory used &amp; thought process
+                    </span>
                   </div>
                   <div className="overflow-x-auto max-h-96 overflow-y-auto">
-                    <table className="w-full text-left text-xs border-collapse min-w-[760px]">
+                    <table className="w-full text-left text-xs border-collapse min-w-[840px]">
                       <thead className="bg-muted/50 text-[10px] uppercase text-muted-foreground border-b border-border sticky top-0">
                         <tr>
                           <th className="px-3 py-2">Time</th>
                           <th className="px-3 py-2">Operation</th>
-                          <th className="px-3 py-2">Conversation / Message</th>
+                          <th className="px-3 py-2">Conversation / Context Fed</th>
                           <th className="px-3 py-2">Model</th>
                           <th className="px-3 py-2 text-right">Tokens (In/Out)</th>
                           <th className="px-3 py-2 text-right">Cost</th>
+                          <th className="px-3 py-2 text-right">Inspect</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-border">
                         {tokenReport.recentRequests.length === 0 ? (
                           <tr>
-                            <td colSpan={6} className="px-3 py-6 text-center text-muted-foreground">
+                            <td colSpan={7} className="px-3 py-6 text-center text-muted-foreground">
                               No AI requests recorded yet.
                             </td>
                           </tr>
                         ) : (
-                          tokenReport.recentRequests.map((req) => (
-                            <tr
-                              key={req.id}
-                              onClick={() => {
-                                if (req.ticketId) onOpenTicket(req.ticketId);
-                              }}
-                              className={req.ticketId ? "hover:bg-muted/25 cursor-pointer" : ""}
-                            >
-                              <td className="px-3 py-2 text-[11px] text-muted-foreground whitespace-nowrap">
-                                {formatExactTimestamp(req.createdAt)}
-                              </td>
-                              <td className="px-3 py-2 font-medium capitalize">
-                                {req.operationType.replaceAll("_", " ")}
-                              </td>
-                              <td className="px-3 py-2">
-                                {req.ticketNumber ? (
-                                  <span className="text-foreground">
-                                    <strong className="font-mono text-primary">
-                                      #{req.ticketNumber}
-                                    </strong>{" "}
-                                    {req.customerName || req.subject}
-                                    {req.messageId ? (
-                                      <span className="ml-1.5 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                                        msg:{req.messageId.slice(0, 8)}
-                                      </span>
-                                    ) : null}
+                          tokenReport.recentRequests.map((req) => {
+                            const cb = req.details?.contextBreakdown;
+                            const thought = req.details?.thinking?.reasoning;
+                            const openInspect = () =>
+                              setInspectModal({
+                                title: req.ticketNumber
+                                  ? `#${req.ticketNumber} · ${req.operationType.replaceAll("_", " ")}`
+                                  : `Global · ${req.operationType.replaceAll("_", " ")}`,
+                                logs: [req as InspectableTokenLog],
+                                initialLogId: req.id,
+                              });
+                            return (
+                              <tr
+                                key={req.id}
+                                onClick={openInspect}
+                                className="hover:bg-muted/25 cursor-pointer"
+                              >
+                                <td className="px-3 py-2 text-[11px] text-muted-foreground whitespace-nowrap">
+                                  {formatExactTimestamp(req.createdAt)}
+                                </td>
+                                <td className="px-3 py-2 font-medium capitalize whitespace-nowrap">
+                                  {req.operationType.replaceAll("_", " ")}
+                                </td>
+                                <td className="px-3 py-2 max-w-[300px]">
+                                  {req.ticketNumber ? (
+                                    <span className="text-foreground block truncate">
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          if (req.ticketId) onOpenTicket(req.ticketId);
+                                        }}
+                                        className="font-mono font-bold text-primary hover:underline mr-1 cursor-pointer"
+                                      >
+                                        #{req.ticketNumber}
+                                      </button>
+                                      {req.customerName || req.subject}
+                                    </span>
+                                  ) : (
+                                    <span className="text-muted-foreground block truncate">
+                                      Global / Memory / Sandbox
+                                    </span>
+                                  )}
+                                  {cb ? (
+                                    <span className="text-[10px] font-mono text-muted-foreground block truncate">
+                                      Mem: {cb.adminMemoryTokens} · KB: {cb.storeKnowledgeTokens} ·
+                                      Orders: {cb.ordersContextTokens} · Chat: {cb.threadHistoryTokens}
+                                    </span>
+                                  ) : thought ? (
+                                    <span className="text-[10px] text-muted-foreground block truncate">
+                                      {thought}
+                                    </span>
+                                  ) : null}
+                                </td>
+                                <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground whitespace-nowrap">
+                                  {req.model}
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono whitespace-nowrap">
+                                  {req.totalTokens.toLocaleString()}{" "}
+                                  <span className="text-[10px] text-muted-foreground">
+                                    ({req.inputTokens}/{req.outputTokens})
                                   </span>
-                                ) : (
-                                  <span className="text-muted-foreground">Global / Memory / Sandbox</span>
-                                )}
-                              </td>
-                              <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground">
-                                {req.model}
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono">
-                                {req.totalTokens.toLocaleString()}{" "}
-                                <span className="text-[10px] text-muted-foreground">
-                                  ({req.inputTokens}/{req.outputTokens})
-                                </span>
-                              </td>
-                              <td className="px-3 py-2 text-right font-mono text-amber-700 dark:text-amber-300 whitespace-nowrap">
-                                {formatCostUsd(req.estimatedCostUsd)} ({formatCostInr(req.estimatedCostUsd)})
-                              </td>
-                            </tr>
-                          ))
+                                </td>
+                                <td className="px-3 py-2 text-right font-mono text-amber-700 dark:text-amber-300 whitespace-nowrap">
+                                  {formatCostUsd(req.estimatedCostUsd)} ({formatCostInr(req.estimatedCostUsd)})
+                                </td>
+                                <td className="px-3 py-2 text-right whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openInspect();
+                                    }}
+                                    className="inline-flex items-center gap-1 rounded-md border border-border bg-background px-2 py-0.5 text-[10px] font-semibold text-primary hover:border-primary cursor-pointer"
+                                  >
+                                    <Eye size={10} /> Inspect
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })
                         )}
                       </tbody>
                     </table>
@@ -1884,6 +2005,16 @@ export default function SupportAiKnowledgeView({
             )
           )}
         </div>
+      )}
+
+      {inspectModal && (
+        <TokenBreakdownModal
+          title={inspectModal.title}
+          logs={inspectModal.logs}
+          initialLogId={inspectModal.initialLogId}
+          loading={inspectModal.loading}
+          onClose={() => setInspectModal(null)}
+        />
       )}
     </div>
   );

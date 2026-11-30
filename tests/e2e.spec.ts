@@ -373,14 +373,15 @@ test("1. Auth sign-in/sign-out flow & role gating (admin vs support_manager vs s
   const guards = attachStrictPageGuards(page);
   await page.setViewportSize({ width: 1440, height: 900 });
 
-  // 1a. Admin sign-in sees Users nav, AI & Memory, Approval Mode toggle, and Floating Memory Dock
+  // 1a. Admin sign-in sees Users nav, AI & Memory, Approval Mode toggle, and NO global floating memory hover box
   await signInThroughUi(page, ADMIN_USER.email);
   const mainNav = page.getByRole("navigation", { name: "Main navigation" });
   await expect(mainNav.getByText("AI & Memory")).toBeVisible();
   await expect(mainNav.getByText("Insights")).toBeVisible();
   await expect(mainNav.getByText("Users")).toBeVisible();
   await expect(page.getByRole("switch")).toBeVisible();
-  await expect(page.getByTestId("floating-ai-memory-toggle")).toBeVisible();
+  await expect(page.getByTestId("floating-ai-memory-toggle")).toHaveCount(0);
+  await expect(page.getByTestId("floating-ai-memory-dock")).toHaveCount(0);
 
   // Sign out via AccountMenu
   await page.getByRole("button", { name: "Open account menu" }).click();
@@ -389,11 +390,15 @@ test("1. Auth sign-in/sign-out flow & role gating (admin vs support_manager vs s
     page.getByRole("button", { name: "Sign out" }).click(),
   ]);
 
-  // 1b. Support Manager sign-in sees AI & Memory, Insights, Settings, Activity, but NOT Users
+  // 1b. Support Manager sign-in sees AI & Memory (read-only memory), Insights, Settings, Activity, but NOT Users
   await signInThroughUi(page, MANAGER_USER.email);
   await expect(mainNav.getByText("AI & Memory")).toBeVisible();
   await expect(mainNav.getByText("Insights")).toBeVisible();
   await expect(mainNav.getByText("Users")).toHaveCount(0);
+  await mainNav.getByRole("button", { name: /AI & Memory/i }).click();
+  await page.getByRole("button", { name: /Store Brain & AI Memory/i }).click();
+  await expect(page.getByTestId("admin-ai-memory-updater")).toHaveCount(0);
+  await expect(page.getByText(/Admin-Only AI Memory/i)).toBeVisible();
 
   await page.getByRole("button", { name: "Open account menu" }).click();
   await Promise.all([
@@ -493,21 +498,25 @@ test("2. Ticket sorting (8 modes), search, channel filters, Approval Mode toggle
     await page.mouse.up();
   }
 
-  // 2a. Decline order-specific ticket -> verify skipped from global AI memory
+  // 2a. Decline order-specific ticket using Paraphrase -> Send flow -> verify skipped from global AI memory
   const orderRow = page.locator("tr", { hasText: "E2E Order Status #S10729974" });
   await orderRow.getByRole("button", { name: "Decline" }).click();
 
   const declineDialog = page.getByRole("dialog");
   await expect(declineDialog).toBeVisible();
+  await expect(declineDialog.getByTestId("decline-save-to-memory-checkbox")).toBeVisible();
   await declineDialog
     .locator('input[type="text"]')
     .fill("Order #S10729974 is out for delivery today with AWB DL7766554433");
   await declineDialog
     .locator("textarea")
     .fill(
-      "Hi E2E Test Customer, your order #S10729974 with AWB DL7766554433 is out for delivery today.",
+      "your order #S10729974 with AWB DL7766554433 is out for delivery today",
     );
-  await declineDialog.getByRole("button", { name: /Send Correction/i }).click();
+  // Click 1-click Paraphrase -> button morphs into Send button
+  await declineDialog.getByTestId("decline-paraphrase-btn").click();
+  await expect(declineDialog.getByTestId("decline-send-btn")).toBeVisible({ timeout: 25000 });
+  await declineDialog.getByTestId("decline-send-btn").click();
 
   await expect(page.getByRole("status")).toContainText(/Skipped global AI learning/i);
 
@@ -523,7 +532,7 @@ test("2. Ticket sorting (8 modes), search, channel filters, Approval Mode toggle
     expect(memRow).toBeNull();
   });
 
-  // 2b. Decline general policy ticket -> verify learned into global AI memory
+  // 2b. Decline general policy ticket with Paraphrase -> Send & Update AI Memory -> verify updated in AI memory
   const uniquePolicyPhrase = `E2E_GIFT_WRAP_${E2E_SUFFIX}`;
   createdMemoryTitles.push(uniquePolicyPhrase);
   const policyRow = page.locator("tr", { hasText: "E2E Festive Gift Box Policy Question" });
@@ -536,11 +545,13 @@ test("2. Ticket sorting (8 modes), search, channel filters, Approval Mode toggle
   await declineDialog
     .locator("textarea")
     .fill(
-      `Hi there, Satmi provides complimentary festive gift wrapping (${uniquePolicyPhrase}) on all combo boxes at no extra cost.`,
+      `Satmi provides complimentary festive gift wrapping (${uniquePolicyPhrase}) on all combo boxes at no extra cost`,
     );
-  await declineDialog.getByRole("button", { name: /Send Correction/i }).click();
+  await declineDialog.getByTestId("decline-paraphrase-btn").click();
+  await expect(declineDialog.getByTestId("decline-send-btn")).toBeVisible({ timeout: 25000 });
+  await declineDialog.getByTestId("decline-send-btn").click();
 
-  await expect(page.getByRole("status")).toContainText(/AI learned a new rule/i);
+  await expect(page.getByRole("status")).toContainText(/AI Memory updated/i);
 
   // Verify in DB that an admin_memory doc WAS created for POLICY_TICKET_ID
   await withRequestDatabase(async () => {
@@ -612,83 +623,41 @@ test("3. Agent Queue (?view=queue) Prev/Skip navigation keeps header, escalation
   guards.assertZeroErrors();
 });
 
-test("4. Hovering Update AI Memory dock (Dark & Light Mode theme matching, create/update/list/delete commands, collapse) & Mobile viewport overlap check", async ({
+test("4. Admin-only AI Memory updater (no global hover dock), Settings Restricted Email Domains & Mobile viewport check", async ({
   page,
 }) => {
   const guards = attachStrictPageGuards(page);
   await page.setViewportSize({ width: 1440, height: 900 });
   await signInThroughUi(page, ADMIN_USER.email);
 
-  // Verify minimized by default
-  const toggleBtn = page.getByTestId("floating-ai-memory-toggle");
-  await expect(toggleBtn).toBeVisible();
+  // Verify global floating hover dock is completely removed
+  await expect(page.getByTestId("floating-ai-memory-toggle")).toHaveCount(0);
   await expect(page.getByTestId("floating-ai-memory-dock")).toHaveCount(0);
 
-  // Open dock
-  await toggleBtn.click();
-  const dock = page.getByTestId("floating-ai-memory-dock");
-  await expect(dock).toBeVisible();
+  // Navigate to AI & Memory -> Store Brain & AI Memory (Admin-Only Updater)
+  const mainNav = page.getByRole("navigation", { name: "Main navigation" });
+  await mainNav.getByRole("button", { name: /AI & Memory/i }).click();
+  await page.getByRole("button", { name: /Store Brain & AI Memory/i }).click();
+  const memPanel = page.getByTestId("admin-ai-memory-updater");
+  await expect(memPanel).toBeVisible();
 
-  // Check computed background color in Light vs Dark mode (poll past 150ms CSS transition)
-  const themeBtn = page.locator('header button[aria-label*="theme"]');
-  const isInitiallyDark = await page.evaluate(() =>
-    document.documentElement.classList.contains("dark"),
-  );
-  if (isInitiallyDark) {
-    await themeBtn.click();
-    await expect
-      .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-      .toBe(false);
-  }
-  const getDockCardBg = () =>
-    dock.locator("textarea").evaluate((el) => {
-      const card = el.closest("div");
-      return card ? window.getComputedStyle(card).backgroundColor : "";
-    });
-  const lightBg = await getDockCardBg();
-
-  // Switch to Dark mode and verify theme class + CSS variable + computed dock background color transition
-  await themeBtn.click();
-  await expect
-    .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-    .toBe(true);
-  await expect.poll(getDockCardBg).not.toEqual(lightBg);
-
-  // Switch back to Light mode
-  await themeBtn.click();
-  await expect
-    .poll(() => page.evaluate(() => document.documentElement.classList.contains("dark")))
-    .toBe(false);
-  await expect.poll(getDockCardBg).toEqual(lightBg);
-
-  // Run Create -> Update -> List -> Delete memory commands via dock UI
+  // Run Create -> Update -> List -> Delete memory commands via Admin Memory panel
   createdMemoryTitles.push("pitambari");
   createdMemoryTitles.push("Brass Diya");
-  const dockInput = dock.getByLabel("Instruct AI agent to update memory");
-  const updateBtn = dock.getByRole("button", { name: "Send memory command to AI" });
+  const memInput = memPanel.getByLabel("Instruct AI agent to update memory");
+  const updateBtn = memPanel.getByRole("button", { name: /Tell AI to Update Memory/i });
 
-  // 4a. Create memory
   const createCmd =
     "Remember Brass Diya Care Rule: Clean Satmi brass diyas gently with lemon and pitambari powder.";
-  await dockInput.fill(createCmd);
+  await memInput.fill(createCmd);
   await updateBtn.click();
-  await expect(dock).toContainText(createCmd, { timeout: 30000 });
-  await expect(updateBtn).toContainText("Update", { timeout: 30000 });
+  await expect(memPanel).toContainText(createCmd, { timeout: 30000 });
 
-  // 4b. Update memory
   const updateCmd =
     "Update Brass Diya Care Rule: Clean Satmi brass diyas gently with lemon and pitambari powder, then dry with a soft cotton cloth.";
-  await dockInput.fill(updateCmd);
+  await memInput.fill(updateCmd);
   await updateBtn.click();
-  await expect(dock).toContainText(updateCmd, { timeout: 30000 });
-  await expect(updateBtn).toContainText("Update", { timeout: 30000 });
-
-  // 4c. List memories & verify persistence in DB
-  const listCmd = "List everything currently stored in AI Memory.";
-  await dockInput.fill(listCmd);
-  await updateBtn.click();
-  await expect(dock).toContainText(listCmd, { timeout: 30000 });
-  await expect(updateBtn).toContainText("Update", { timeout: 30000 });
+  await expect(memPanel).toContainText(updateCmd, { timeout: 30000 });
 
   await withRequestDatabase(async () => {
     const db = await operationsDb();
@@ -701,32 +670,26 @@ test("4. Hovering Update AI Memory dock (Dark & Light Mode theme matching, creat
     expect(persistedBeforeDelete).not.toBeNull();
   });
 
-  // 4d. Delete memory
   const deleteCmd = "Delete the Brass Diya Care Rule about pitambari powder from AI Memory.";
-  await dockInput.fill(deleteCmd);
+  await memInput.fill(deleteCmd);
   await updateBtn.click();
-  await expect(dock).toContainText(deleteCmd, { timeout: 30000 });
-  await expect(updateBtn).toContainText("Update", { timeout: 30000 });
+  await expect(memPanel).toContainText(deleteCmd, { timeout: 30000 });
 
-  // 4e. Collapse dock cleanly
-  await dock.getByRole("button", { name: "Hide" }).click();
-  await expect(page.getByTestId("floating-ai-memory-dock")).toHaveCount(0);
-  await expect(toggleBtn).toBeVisible();
+  // Navigate to Settings and test Restricted Email Domains add & remove
+  await mainNav.getByRole("button", { name: /Settings/i }).click();
+  await expect(page.getByTestId("email-domain-settings-card")).toBeVisible();
+  const e2eDom = `e2e-noise-${E2E_SUFFIX}.vendor.test`;
+  await page.getByTestId("restrict-domain-input").fill(e2eDom);
+  await page.getByTestId("restrict-domain-submit-btn").click();
+  const chip = page.getByTestId(`restricted-domain-chip-${e2eDom}`);
+  await expect(chip).toBeVisible();
+  await chip.getByRole("button", { name: new RegExp(`Remove ${e2eDom}`, "i") }).click();
+  await expect(chip).toHaveCount(0);
 
-  // 4f. Mobile viewport (390x844) layout & overlap check
+  // Mobile viewport (390x844) sidebar check
   await page.setViewportSize({ width: 390, height: 844 });
   const mobileMenuBtn = page.getByLabel("Open navigation menu");
   await expect(mobileMenuBtn).toBeVisible();
-  const headerBox = await mobileMenuBtn.boundingBox();
-  const toggleBox = await toggleBtn.boundingBox();
-  expect(headerBox).not.toBeNull();
-  expect(toggleBox).not.toBeNull();
-  if (headerBox && toggleBox) {
-    // Top bar and bottom floating toggle must never overlap vertically
-    expect(toggleBox.y).toBeGreaterThan(headerBox.y + headerBox.height);
-  }
-
-  // Open and close mobile sidebar drawer
   await mobileMenuBtn.click();
   await expect(page.getByLabel("Close navigation").last()).toBeVisible();
   await page.getByLabel("Close navigation").last().click();
@@ -747,8 +710,8 @@ test("5. Token Spend observability, 1-click Order Tracking modal, and Customer 3
   const orderRow = page.locator("tr", { hasText: "E2E Order Status #S10729974" });
   await expect(orderRow).toBeVisible();
 
-  // Verify token badge in Excel review table row
-  await expect(orderRow).toContainText(/1,600 tok/i);
+  // Verify token badge in Excel review table row (includes seeded 1,600 tok + Test 2a paraphrase call)
+  await expect(orderRow).toContainText(/[\d,]+ tok/i);
 
   // Click 1-click Order Tracking button (DL7766554433) in table
   await orderRow.getByRole("button", { name: /DL7766554433/ }).click();
@@ -779,12 +742,19 @@ test("5. Token Spend observability, 1-click Order Tracking modal, and Customer 3
     .first()
     .click();
 
-  // Expand per-chat & per-request token breakdown in TicketAiAssistantCard
-  const chatTokenBtn = page.getByRole("button", { name: /Chat AI:.*1,600 tok/i });
+  // Expand per-chat & per-request token breakdown in TicketAiAssistantCard and open full breakdown modal
+  const chatTokenBtn = page.getByRole("button", { name: /Chat AI:.*tok/i });
   await expect(chatTokenBtn).toBeVisible();
   await chatTokenBtn.click();
   await expect(page.getByText("Per-Chat & Per-Request AI Token Breakdown")).toBeVisible();
   await expect(page.getByText("gemini-2.5-flash").first()).toBeVisible();
+  await page.getByRole("button", { name: /Full Context & Thinking Breakdown/i }).click();
+  const breakdownModal = page.getByTestId("token-breakdown-modal");
+  await expect(breakdownModal).toBeVisible();
+  await expect(breakdownModal).toContainText(/What Information Was Fed/i);
+  await expect(breakdownModal).toContainText(/How the AI Thought/i);
+  await breakdownModal.getByRole("button", { name: "Close token breakdown modal" }).first().click();
+  await expect(breakdownModal).toHaveCount(0);
 
   // Navigate to global AI & Memory -> Token Spend view
   const mainNav = page.getByRole("navigation", { name: "Main navigation" });

@@ -309,7 +309,10 @@ export default function CustomerProfileSidebar({
             </p>
             {searching && <p className="text-[11px] text-muted-foreground">Searching orders…</p>}
             {searchError && <p className="text-[11px] text-destructive">{searchError}</p>}
-            {!searching && searchQuery.trim().length >= 2 && searchHits.length === 0 && (
+            {!searching && searchQuery.trim().length > 0 && searchQuery.trim().length < 3 && (
+              <p className="text-[11px] text-muted-foreground">Type at least 3 characters to search orders.</p>
+            )}
+            {!searching && searchQuery.trim().length >= 3 && searchHits.length === 0 && (
               <p className="text-[11px] text-muted-foreground">No matching Shopify orders found.</p>
             )}
             {searchHits.length > 0 && (

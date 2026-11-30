@@ -63,11 +63,19 @@ const {
   validateAiDraftSafety,
   evaluateQueryWithStoreRag,
   rephraseAdminClarification,
+  paraphraseDeclineResponse,
   sanitizeNomenclatureLabel,
   isOrderSpecificQueryOrCorrection,
   cleanRagTextForCustomerReply,
   stripRetrievalBoilerplate,
 } = await import("../lib/operations/ai-agent");
+const {
+  normalizeDomain,
+  extractDomainFromEmail,
+  isConsumerEmailDomain,
+  matchesRestrictedDomain,
+  parseDomainInputList,
+} = await import("../lib/operations/email-domains");
 
 test("AES-256-GCM token encryption and MIME header sanitization", async () => {
   assert.equal(decrypt(encrypt("secret-refresh-token")), "secret-refresh-token");
@@ -713,6 +721,7 @@ test("AI draft safety validator, Hinglish/money-back triggers, PII scrubbing, an
         liveOutboundEnabled: true,
         envLiveOutboundEnabled: false,
         testRecipientAllowlist: [],
+        restrictedEmailDomains: [],
         compactionTokenThreshold: 10000,
         autoReplyConfidenceThreshold: 0.82,
         vipOrderValueThreshold: 3000,
@@ -1389,6 +1398,169 @@ test("Satmi lookalike order code expansion, hint extraction, and Velocity tracki
     buildCourierTrackingUrl("Xpressbees", "153793960138402"),
     "https://www.xpressbees.com/shipment/tracking?awbNo=153793960138402"
   );
+});
+
+test("Email domain normalization, consumer-domain safety guard, and custom restricted domain filtering", () => {
+  assert.equal(normalizeDomain("https://www.Alerts.Vendor.CO/path"), "alerts.vendor.co");
+  assert.equal(normalizeDomain("Billing <billing@Mail.Partner.IN>"), "mail.partner.in");
+  assert.equal(normalizeDomain("not-a-domain"), "");
+  assert.equal(extractDomainFromEmail("Promo <news@updates.brand.com>"), "updates.brand.com");
+
+  assert.equal(isConsumerEmailDomain("gmail.com"), true);
+  assert.equal(isConsumerEmailDomain("yahoo.co.in"), true);
+  assert.equal(isConsumerEmailDomain("outlook.com"), true);
+  assert.equal(isConsumerEmailDomain("vendor-alerts.io"), false);
+
+  const list = parseDomainInputList("alerts.vendor.com, news@partner.in; https://www.spam.org");
+  assert.deepEqual(list, ["alerts.vendor.com", "partner.in", "spam.org"]);
+
+  // Matches exact domain and subdomains
+  assert.equal(matchesRestrictedDomain("team@partner.in", list), true);
+  assert.equal(matchesRestrictedDomain("noreply@mail.partner.in", list), true);
+  assert.equal(matchesRestrictedDomain("customer@gmail.com", list), false);
+
+  // isAutomatedSupportNoise respects custom restrictedDomains
+  assert.equal(
+    isAutomatedSupportNoise(new Map(), "hello@customvendor.io", "Weekly digest", ["INBOX"], []),
+    false,
+  );
+  assert.equal(
+    isAutomatedSupportNoise(
+      new Map(),
+      "hello@sub.customvendor.io",
+      "Weekly digest",
+      ["INBOX"],
+      ["customvendor.io"],
+    ),
+    true,
+  );
+});
+
+test("Paraphrase decline response polishes grammar/tone and evaluateQueryWithStoreRag returns full token breakdown trace", async () => {
+  const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+  const prevGemini = process.env.GEMINI_API_KEY;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevProvider = process.env.AI_PROVIDER;
+  try {
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.AI_PROVIDER;
+
+    const polished = await paraphraseDeclineResponse({
+      customerName: "Ananya",
+      channel: "instagram",
+      customerQuery: "Do you offer free gift wrap?",
+      declineReason: "Gift wrapping is complimentary on festive boxes",
+      draftResponse: "yes we provide complimentary festive gift wrap on all combo boxes with no extra charge",
+    });
+    assert.match(polished.paraphrasedReply, /Hi Ananya/);
+    assert.match(polished.paraphrasedReply, /complimentary festive gift wrap/i);
+    assert.match(polished.paraphrasedReply, /Team Satmi/);
+
+    const evalRes = await evaluateQueryWithStoreRag({
+      channel: "email",
+      customerName: "Riya",
+      customerEmail: "riya@gmail.com",
+      latestCustomerText: "What is your size exchange policy?",
+      compactedContext: {
+        totalMessages: 1,
+        totalRawTokens: 25,
+        compactionThreshold: 10000,
+        wasCompacted: false,
+        compactedNow: false,
+        summaryText: "",
+        summaryTokens: 0,
+        summaryUpToMessageId: "",
+        pinnedFacts: {
+          orderCodes: [],
+          phones: [],
+          awbNumbers: [],
+          emails: [],
+          mentionedSizes: [],
+          customerCommitments: [],
+        },
+        recentVerbatimMessages: [],
+        promptReadyTranscript: "[CUSTOMER] Riya: What is your size exchange policy?",
+      },
+      storeContext: {
+        query: "What is your size exchange policy?",
+        extractedHints: { orderCodes: [], phones: [] },
+        requestedOrderCodes: [],
+        orders: [],
+        associatedCustomerPhone: "",
+        phoneMismatchDetected: false,
+        phoneMismatchReason: "",
+        newlyVerifiedPhoneToAssociate: "",
+        customer360: computeCustomer360([], 0),
+        hasVipOrder: false,
+        highestOrderTotal: 0,
+        ragChunks: [
+          {
+            chunkId: "chk_mem_1",
+            documentId: "doc_mem_1",
+            documentTitle: "Admin Memory: Exchange Window",
+            category: "admin_memory",
+            heading: "Exchange Window",
+            content: "Satmi offers a 14-day size exchange on unworn items with tags intact.",
+            sourceRef: "",
+            vectorSimilarity: 0.91,
+            lexicalScore: 0.85,
+            rrfScore: 0.032,
+          },
+        ],
+        topRrfScore: 0.032,
+        topVectorSimilarity: 0.91,
+        topLexicalScore: 0.85,
+        hasStrongKnowledgeMatch: true,
+        embeddingModel: "satmi-hashed-ngram-768",
+        embeddingUsage: {
+          inputTokens: 12,
+          outputTokens: 0,
+          totalTokens: 12,
+          estimatedCostUsd: 0,
+          isEstimated: true,
+        },
+      },
+      settings: {
+        id: "default",
+        operatingMode: "draft_only",
+        approvalModeEnabled: true,
+        liveOutboundEnabled: false,
+        envLiveOutboundEnabled: false,
+        testRecipientAllowlist: [],
+        restrictedEmailDomains: [],
+        compactionTokenThreshold: 10000,
+        autoReplyConfidenceThreshold: 0.82,
+        vipOrderValueThreshold: 3000,
+        debounceSeconds: 30,
+        humanActionPolicies: ["arrange_callback"],
+        brandPersonaPrompt: "You are Satmi Support AI.",
+        ticketLabelSingular: "Ticket",
+        ticketLabelPlural: "Tickets",
+        providerInfo: {
+          provider: "local_heuristic",
+          chatModel: "local",
+          embeddingModel: "local",
+          apiKeyConfigured: false,
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      isSimulation: true,
+    });
+
+    assert.ok(evalRes.trace.contextBreakdown);
+    assert.ok(evalRes.trace.contextBreakdown!.systemPromptTokens > 0);
+    assert.ok(evalRes.trace.contextBreakdown!.adminMemoryTokens > 0);
+    assert.equal(evalRes.trace.contextBreakdown!.adminMemoryChunksCount, 1);
+    assert.equal(evalRes.trace.fedContext?.ragChunks?.[0]?.title, "Admin Memory: Exchange Window");
+    assert.ok(evalRes.trace.thinking?.reasoning);
+  } finally {
+    if (prevAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropic;
+    if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+    if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevProvider !== undefined) process.env.AI_PROVIDER = prevProvider;
+  }
 });
 
 
