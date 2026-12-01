@@ -34,6 +34,14 @@ import {
 import { getDelayedOrdersReport } from "../../../lib/operations/delayed-orders";
 import { syncVelocityStatusesForOpenOrders } from "../../../lib/operations/velocity";
 import {
+  autoDetectAndRecordScheduledCall,
+  createScheduledCall,
+  deleteScheduledCall,
+  getScheduledCallsReport,
+  updateScheduledCall,
+  type ScheduledCallStatus,
+} from "../../../lib/operations/scheduled-calls";
+import {
   autoDraftPendingInboundTickets,
   getAiSettings,
   getAiTokenSpendReport,
@@ -116,6 +124,14 @@ async function GETHandler(r: Request) {
         includeRtoAndLost: url.searchParams.get("includeRtoAndLost") === "1",
         onlyWithTicket: url.searchParams.get("onlyWithTicket") === "1",
         search: url.searchParams.get("q") || "",
+      });
+      return Response.json({ ok: true, ...report });
+    }
+    if (mode === "scheduled_calls") {
+      const report = await getScheduledCallsReport(u, {
+        status: url.searchParams.get("status") || "all",
+        search: url.searchParams.get("q") || "",
+        assigneeId: url.searchParams.get("assigneeId") || "all",
       });
       return Response.json({ ok: true, ...report });
     }
@@ -412,6 +428,28 @@ async function POSTHandler(r: Request) {
       });
 
       await Promise.allSettled([flushOutbox(), flushMetaOutbox()]);
+      const approvedMeta = await db
+        .prepare(
+          `SELECT t.customer_name, t.customer_email, t.associated_phone, t.assignee_id,
+                  COALESCE(ord.channel_order_id, '') AS order_code,
+                  COALESCE(ord.customer_phone, '') AS order_phone
+           FROM support_tickets t
+           LEFT JOIN orders ord ON ord.id = t.order_id
+           WHERE t.id = ? LIMIT 1`,
+        )
+        .bind(ticketId)
+        .first<Record<string, unknown>>()
+        .catch(() => null);
+      await autoDetectAndRecordScheduledCall({
+        ticketId,
+        text: bodyToSend,
+        customerName: String(approvedMeta?.customer_name || ""),
+        customerPhone: String(approvedMeta?.associated_phone || approvedMeta?.order_phone || ""),
+        customerEmail: String(approvedMeta?.customer_email || ""),
+        orderCode: String(approvedMeta?.order_code || ""),
+        assignedAgentId: approvedMeta?.assignee_id ? String(approvedMeta.assignee_id) : u.id,
+        reason: "Call schedule confirmed in approved response",
+      }).catch(() => null);
       return Response.json({
         ...replyRes,
         ok: true,
@@ -782,6 +820,70 @@ async function POSTHandler(r: Request) {
       });
     }
 
+    if (b.action === "schedule_call") {
+      const call = await createScheduledCall(u, {
+        ticketId: b.ticketId ? String(b.ticketId) : null,
+        customerName: b.customerName ? String(b.customerName) : "",
+        customerPhone: b.customerPhone ? String(b.customerPhone) : "",
+        customerEmail: b.customerEmail ? String(b.customerEmail) : "",
+        orderCode: b.orderCode ? String(b.orderCode) : "",
+        scheduledAt: String(b.scheduledAt || ""),
+        durationMinutes: b.durationMinutes != null ? Number(b.durationMinutes) : 15,
+        reason: b.reason ? String(b.reason) : "",
+        notes: b.notes ? String(b.notes) : "",
+        assignedAgentId: b.assignedAgentId ? String(b.assignedAgentId) : null,
+        source: "manual",
+      });
+      return Response.json({
+        ok: true,
+        call,
+        notice: "Call scheduled successfully.",
+      });
+    }
+
+    if (b.action === "update_scheduled_call") {
+      const callId = String(b.callId || "").trim();
+      const call = await updateScheduledCall(u, callId, {
+        ...(b.scheduledAt !== undefined ? { scheduledAt: String(b.scheduledAt) } : {}),
+        ...(b.durationMinutes !== undefined
+          ? { durationMinutes: Number(b.durationMinutes) }
+          : {}),
+        ...(b.status !== undefined
+          ? { status: String(b.status) as ScheduledCallStatus }
+          : {}),
+        ...(b.reason !== undefined ? { reason: String(b.reason) } : {}),
+        ...(b.notes !== undefined ? { notes: String(b.notes) } : {}),
+        ...(b.assignedAgentId !== undefined
+          ? { assignedAgentId: b.assignedAgentId ? String(b.assignedAgentId) : null }
+          : {}),
+        ...(b.customerPhone !== undefined ? { customerPhone: String(b.customerPhone) } : {}),
+        ...(b.customerName !== undefined ? { customerName: String(b.customerName) } : {}),
+        ...(b.orderCode !== undefined ? { orderCode: String(b.orderCode) } : {}),
+      });
+      const statusMsg =
+        call.status === "completed"
+          ? "Call marked as completed."
+          : call.status === "cancelled"
+            ? "Scheduled call cancelled."
+            : call.status === "missed"
+              ? "Call marked as missed."
+              : "Call schedule updated.";
+      return Response.json({
+        ok: true,
+        call,
+        notice: statusMsg,
+      });
+    }
+
+    if (b.action === "delete_scheduled_call") {
+      const callId = String(b.callId || "").trim();
+      await deleteScheduledCall(u, callId);
+      return Response.json({
+        ok: true,
+        notice: "Scheduled call removed.",
+      });
+    }
+
     if (b.action === "ai_knowledge_sync") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
       const syncRes = await syncStoreKnowledgeToRag(u.id);
@@ -1029,6 +1131,31 @@ async function POSTHandler(r: Request) {
 
     const appOrigin = getTrustedAppOrigin(r);
     const result = await mutateSupport(b, u, { appOrigin });
+    if (b.action === "reply" && b.ticketId && b.body) {
+      const db = await operationsDb();
+      const tkMeta = await db
+        .prepare(
+          `SELECT t.customer_name, t.customer_email, t.associated_phone, t.assignee_id,
+                  COALESCE(ord.channel_order_id, '') AS order_code,
+                  COALESCE(ord.customer_phone, '') AS order_phone
+           FROM support_tickets t
+           LEFT JOIN orders ord ON ord.id = t.order_id
+           WHERE t.id = ? LIMIT 1`,
+        )
+        .bind(String(b.ticketId))
+        .first<Record<string, unknown>>()
+        .catch(() => null);
+      await autoDetectAndRecordScheduledCall({
+        ticketId: String(b.ticketId),
+        text: String(b.body),
+        customerName: String(tkMeta?.customer_name || ""),
+        customerPhone: String(tkMeta?.associated_phone || tkMeta?.order_phone || ""),
+        customerEmail: String(tkMeta?.customer_email || ""),
+        orderCode: String(tkMeta?.order_code || ""),
+        assignedAgentId: tkMeta?.assignee_id ? String(tkMeta.assignee_id) : u.id,
+        reason: "Call schedule confirmed in reply",
+      }).catch(() => null);
+    }
     if (b.action === "reply" || b.action === "retry") {
       try {
         await Promise.allSettled([flushOutbox(), flushMetaOutbox()]);

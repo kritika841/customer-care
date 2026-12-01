@@ -344,6 +344,9 @@ export const emptySupportSnapshot = {
     needs_reply: 0,
     sla_breached: 0,
     human_queue: 0,
+    delayed_shipments: 0,
+    scheduled_calls: 0,
+    overdue_calls: 0,
   },
   agents: [],
   availableAgents: 0,
@@ -366,6 +369,7 @@ export const emptySupportSnapshot = {
   canManage: false,
   userId: "",
   aiEscalations: [],
+  scheduledCalls: [],
   aiThreadTokenEstimate: 0,
   aiChatTokenTotals: {
     inputTokens: 0,
@@ -507,4 +511,100 @@ export function formatCostInr(costUsd: number, usdToInr = 85): string {
   if (inr < 0.01) return `₹${inr.toFixed(4)}`;
   if (inr < 1) return `₹${inr.toFixed(2)}`;
   return `₹${inr.toFixed(2)}`;
+}
+
+export function formatCallDateTime(iso: unknown): string {
+  if (!iso) return "";
+  const d = new Date(String(iso));
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "numeric",
+    month: "short",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+}
+
+export function describeCallTiming(iso: unknown, nowMs = Date.now()): {
+  shortLabel: string;
+  relativeLabel: string;
+  tone: "overdue" | "soon" | "today" | "upcoming";
+} {
+  if (!iso) {
+    return { shortLabel: "", relativeLabel: "", tone: "upcoming" };
+  }
+  const d = new Date(String(iso));
+  const ms = d.getTime();
+  if (Number.isNaN(ms)) {
+    return { shortLabel: "", relativeLabel: "", tone: "upcoming" };
+  }
+  const diffMin = Math.round((ms - nowMs) / 60_000);
+  const istDateFmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const timeFmt = new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  });
+  const nowDateStr = istDateFmt.format(new Date(nowMs));
+  const tomorrowDateStr = istDateFmt.format(new Date(nowMs + 86_400_000));
+  const callDateStr = istDateFmt.format(d);
+  const timePart = timeFmt.format(d);
+
+  const dayPrefix =
+    callDateStr === nowDateStr
+      ? "Today"
+      : callDateStr === tomorrowDateStr
+        ? "Tomorrow"
+        : d.toLocaleDateString("en-IN", {
+            timeZone: "Asia/Kolkata",
+            day: "numeric",
+            month: "short",
+          });
+  const shortLabel = `${dayPrefix}, ${timePart}`;
+
+  if (diffMin < 0) {
+    const overdueMin = Math.abs(diffMin);
+    const relativeLabel =
+      overdueMin < 60
+        ? `Overdue by ${overdueMin}m`
+        : overdueMin < 1440
+          ? `Overdue by ${Math.floor(overdueMin / 60)}h ${overdueMin % 60}m`
+          : `Overdue by ${Math.floor(overdueMin / 1440)}d`;
+    return { shortLabel, relativeLabel, tone: "overdue" };
+  }
+  if (diffMin <= 60) {
+    return {
+      shortLabel,
+      relativeLabel: diffMin <= 1 ? "Due now" : `In ${diffMin}m`,
+      tone: "soon",
+    };
+  }
+  if (callDateStr === nowDateStr) {
+    const hrs = Math.floor(diffMin / 60);
+    const rem = diffMin % 60;
+    return {
+      shortLabel,
+      relativeLabel: rem > 0 ? `In ${hrs}h ${rem}m` : `In ${hrs}h`,
+      tone: "today",
+    };
+  }
+  const days = Math.max(1, Math.round(diffMin / 1440));
+  return {
+    shortLabel,
+    relativeLabel: days === 1 ? "Tomorrow" : `In ${days}d`,
+    tone: "upcoming",
+  };
+}
+
+export function toDateTimeLocalValue(date: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }

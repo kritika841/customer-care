@@ -5,6 +5,7 @@ import { operationsDb } from "./schema";
 import { supportEvent } from "./support";
 import { extractOrderOrPhoneHints } from "./sla";
 import { visibleEmailBody } from "../email-body";
+import { autoDetectAndRecordScheduledCall } from "./scheduled-calls";
 import {
   checkPaidAiBudgetGuard,
   estimateTokenCount,
@@ -2363,6 +2364,26 @@ export async function runAiAgentOnTicket(params: {
         });
       }
     });
+
+    // Auto-detect explicit call timing from customer message (or AI callback draft) so arranged calls show up in the schedule
+    const primaryOrder = storeContext.orders[0];
+    await autoDetectAndRecordScheduledCall({
+      ticketId: params.ticketId,
+      text: `${latestCustomerText}\n${decision.customerReplyDraft || ""}`,
+      customerName: String(
+        ticket.customer_name || primaryOrder?.customerName || ticket.external_username || "",
+      ),
+      customerPhone: String(
+        ticket.associated_phone || primaryOrder?.customerPhone || "",
+      ),
+      customerEmail: String(ticket.customer_email || ""),
+      orderCode: String(primaryOrder?.channelOrderId || ""),
+      assignedAgentId: ticket.assignee_id ? String(ticket.assignee_id) : null,
+      reason:
+        decision.humanActionCategory === "arrange_callback"
+          ? decision.humanActionSummary || "Customer requested a scheduled callback"
+          : "Callback timing detected in conversation",
+    }).catch(() => null);
 
     await Promise.all([
       compaction.compactionUsage

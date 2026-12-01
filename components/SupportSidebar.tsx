@@ -11,6 +11,7 @@ import {
   Inbox,
   MessageSquareWarning,
   PackageX,
+  PhoneCall,
   Settings,
   Sparkles,
   Users,
@@ -21,6 +22,7 @@ export type SidebarNavSection =
   | "tickets"
   | "queue"
   | "delays"
+  | "calls"
   | "ai"
   | "insights"
   | "settings"
@@ -40,6 +42,8 @@ export default function SupportSidebar({
   openCount = 0,
   humanQueueCount = 0,
   delayedOrdersCount = 0,
+  scheduledCallsCount = 0,
+  overdueCallsCount = 0,
   mobileOpen = false,
   onCloseMobile,
   onSelectView,
@@ -51,9 +55,11 @@ export default function SupportSidebar({
   openCount?: number;
   humanQueueCount?: number;
   delayedOrdersCount?: number;
+  scheduledCallsCount?: number;
+  overdueCallsCount?: number;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
-  onSelectView?: (view: "tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs") => void;
+  onSelectView?: (view: "tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs") => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const pluralLabel = nomenclature.plural.trim() || "Tickets";
@@ -64,7 +70,7 @@ export default function SupportSidebar({
     href: string;
     icon: React.ReactNode;
     badge?: number;
-    badgeTone?: "amber" | "default";
+    badgeTone?: "amber" | "red" | "default";
     show: boolean;
   }> = [
     {
@@ -92,6 +98,15 @@ export default function SupportSidebar({
       icon: <PackageX size={17} className="shrink-0" />,
       badge: delayedOrdersCount > 0 ? delayedOrdersCount : undefined,
       badgeTone: "amber",
+      show: true,
+    },
+    {
+      key: "calls",
+      label: "Call Schedule",
+      href: "/?view=calls",
+      icon: <PhoneCall size={17} className="shrink-0" />,
+      badge: scheduledCallsCount > 0 ? scheduledCallsCount : undefined,
+      badgeTone: overdueCallsCount > 0 ? "red" : "amber",
       show: true,
     },
     {
@@ -251,11 +266,13 @@ export default function SupportSidebar({
                   {!isCollapsed && item.badge !== undefined && (
                     <span
                       className={`rounded-full px-1.5 py-0.5 text-[10px] font-mono font-bold ${
-                        isActive
-                          ? "bg-white/20 text-primary-foreground"
-                          : item.badgeTone === "amber"
-                            ? "bg-amber-500/20 text-amber-800 dark:text-amber-300"
-                            : "bg-muted text-foreground"
+                          isActive
+                            ? "bg-white/20 text-primary-foreground"
+                            : item.badgeTone === "red"
+                              ? "bg-destructive/20 text-destructive"
+                              : item.badgeTone === "amber"
+                                ? "bg-amber-500/20 text-amber-800 dark:text-amber-300"
+                                : "bg-muted text-foreground"
                       }`}
                     >
                       {item.badge}
@@ -276,6 +293,7 @@ export default function SupportSidebar({
                           | "tickets"
                           | "queue"
                           | "delays"
+                          | "calls"
                           | "ai"
                           | "insights"
                           | "settings"

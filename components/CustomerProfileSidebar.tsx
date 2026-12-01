@@ -2,6 +2,9 @@
 
 import { useState } from "react";
 import {
+  CalendarClock,
+  CheckCircle2,
+  Clock,
   ExternalLink,
   Link2,
   LockKeyhole,
@@ -9,16 +12,22 @@ import {
   MapPin,
   Package,
   Phone,
+  PhoneCall,
+  Plus,
   Search,
+  Sparkles,
   Star,
   StickyNote,
   Tag,
   Truck,
   Unlink,
+  X,
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { readJson } from "../lib/http";
 import type { Customer360Summary } from "../lib/operations/sla";
+import type { ScheduledCallItem, ScheduledCallStatus } from "../lib/operations/scheduled-calls";
+import { describeCallTiming, toDateTimeLocalValue } from "../lib/support-ui";
 
 type OrderSearchHit = {
   id: number;
@@ -87,6 +96,8 @@ export default function CustomerProfileSidebar({
   linkedCustomer,
   orders,
   events,
+  scheduledCalls = [],
+  agents = [],
   busy,
   priorityBadgeClass,
   formatShortDate,
@@ -94,6 +105,8 @@ export default function CustomerProfileSidebar({
   onLinkCustomer,
   onUnlinkCustomer,
   onTrackOrder,
+  onScheduleCall,
+  onUpdateScheduledCall,
 }: {
   visibleOnMobile: boolean;
   ticket: {
@@ -129,6 +142,8 @@ export default function CustomerProfileSidebar({
   };
   orders: OrderItem[];
   events: EventItem[];
+  scheduledCalls?: ScheduledCallItem[];
+  agents?: Array<{ user_id: string; name: string }>;
   busy: boolean;
   priorityBadgeClass: string;
   formatShortDate: (s: unknown) => string;
@@ -143,15 +158,42 @@ export default function CustomerProfileSidebar({
     courier?: string;
     trackingUrl?: string;
   }) => void;
+  onScheduleCall?: (payload: {
+    scheduledAt: string;
+    durationMinutes: number;
+    customerPhone: string;
+    customerName: string;
+    orderCode: string;
+    assignedAgentId: string | null;
+    reason: string;
+  }) => Promise<void>;
+  onUpdateScheduledCall?: (
+    callId: string,
+    patch: { status?: ScheduledCallStatus; scheduledAt?: string; notes?: string },
+  ) => Promise<void>;
 }) {
   const [linkSearchOpen, setLinkSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [searchHits, setSearchHits] = useState<OrderSearchHit[]>([]);
   const [searchError, setSearchError] = useState("");
+  const [callFormOpen, setCallFormOpen] = useState(false);
+  const [callDateTime, setCallDateTime] = useState(() =>
+    toDateTimeLocalValue(new Date(Date.now() + 60 * 60_000)),
+  );
+  const [callPhone, setCallPhone] = useState("");
+  const [callReason, setCallReason] = useState("");
+  const [callAgentId, setCallAgentId] = useState("");
+  const [callSaving, setCallSaving] = useState(false);
+  const [rescheduleCallId, setRescheduleCallId] = useState<string | null>(null);
+  const [rescheduleDateTime, setRescheduleDateTime] = useState("");
   const uniqueTags = deduplicateCustomerTags(activeCustomer.tags || []);
   const rawEmail = activeCustomer.email || ticket.customer_email || "";
   const displayEmail = rawEmail && !rawEmail.endsWith("@facebook.com") ? rawEmail : "";
+  const activeCalls = scheduledCalls.filter((c) => c.status === "scheduled");
+  const pastCalls = scheduledCalls.filter((c) => c.status !== "scheduled");
+  const primaryOrderCode = String(orders[0]?.channel_order_id || orders[0]?.channelOrderId || "");
+  const defaultCallPhone = activeCustomer.phone || linkedCustomer.linkedPhone || "";
 
   async function runOrderSearch(q: string) {
     setSearchQuery(q);
@@ -187,6 +229,267 @@ export default function CustomerProfileSidebar({
         visibleOnMobile ? "flex" : "hidden lg:flex"
       } w-full min-h-0 border-t lg:border-t-0 lg:border-l border-border bg-card flex-col overflow-y-auto max-h-[42vh] lg:max-h-full lg:h-full divide-y divide-border`}
     >
+      {/* 0. ARRANGED CALLS & CALLBACK TIMING */}
+      {onScheduleCall && (
+        <section className="p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <PhoneCall size={15} className="text-primary" />
+              <h3 className="text-xs font-bold uppercase tracking-wider text-foreground">
+                Call Schedule ({activeCalls.length})
+              </h3>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (!callFormOpen) {
+                  setCallPhone(defaultCallPhone);
+                  setCallDateTime(toDateTimeLocalValue(new Date(Date.now() + 60 * 60_000)));
+                  setCallReason("");
+                }
+                setCallFormOpen((v) => !v);
+              }}
+              className="inline-flex items-center gap-1 rounded-lg border border-primary/35 bg-primary/10 px-2 py-1 text-[11px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
+              data-testid="sidebar-schedule-call-btn"
+            >
+              {callFormOpen ? <X size={11} /> : <Plus size={11} />}
+              {callFormOpen ? "Close" : "Schedule"}
+            </button>
+          </div>
+
+          {callFormOpen && (
+            <div className="rounded-xl border border-primary/35 bg-primary/5 p-2.5 space-y-2 text-xs">
+              <div className="flex flex-wrap gap-1">
+                {(
+                  [
+                    ["+30m", () => new Date(Date.now() + 30 * 60_000)],
+                    ["+1h", () => new Date(Date.now() + 60 * 60_000)],
+                    [
+                      "Tmrw 11 AM",
+                      () => {
+                        const d = new Date();
+                        d.setDate(d.getDate() + 1);
+                        d.setHours(11, 0, 0, 0);
+                        return d;
+                      },
+                    ],
+                  ] as const
+                ).map(([lbl, fn]) => (
+                  <button
+                    key={lbl}
+                    type="button"
+                    onClick={() => setCallDateTime(toDateTimeLocalValue(fn()))}
+                    className="rounded-full border border-border bg-card px-2 py-0.5 text-[10px] font-medium text-foreground hover:border-primary hover:text-primary cursor-pointer"
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+              <input
+                type="datetime-local"
+                aria-label="Call date and time"
+                value={callDateTime}
+                onChange={(e) => setCallDateTime(e.target.value)}
+                className="h-8 w-full rounded-lg border border-input bg-card px-2 text-xs text-foreground"
+              />
+              <input
+                type="tel"
+                placeholder="Customer phone number"
+                value={callPhone}
+                onChange={(e) => setCallPhone(e.target.value)}
+                className="h-8 w-full rounded-lg border border-input bg-card px-2 text-xs text-foreground"
+              />
+              <input
+                type="text"
+                placeholder="Call agenda / reason (e.g. Callback for order update)"
+                value={callReason}
+                onChange={(e) => setCallReason(e.target.value)}
+                className="h-8 w-full rounded-lg border border-input bg-card px-2 text-xs text-foreground"
+              />
+              {agents.length > 0 && (
+                <select
+                  aria-label="Assign call to agent"
+                  value={callAgentId}
+                  onChange={(e) => setCallAgentId(e.target.value)}
+                  className="h-8 w-full rounded-lg border border-input bg-card px-2 text-xs text-foreground"
+                >
+                  <option value="">Assign to me / ticket owner</option>
+                  {agents.map((a) => (
+                    <option key={a.user_id} value={a.user_id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                disabled={callSaving || busy || !callDateTime}
+                onClick={async () => {
+                  setCallSaving(true);
+                  try {
+                    await onScheduleCall({
+                      scheduledAt: new Date(callDateTime).toISOString(),
+                      durationMinutes: 15,
+                      customerPhone: callPhone.trim() || defaultCallPhone,
+                      customerName:
+                        activeCustomer.name ||
+                        ticket.customer_name ||
+                        ticket.external_username ||
+                        "",
+                      orderCode: primaryOrderCode,
+                      assignedAgentId: callAgentId || null,
+                      reason: callReason.trim() || "Scheduled customer callback",
+                    });
+                    setCallFormOpen(false);
+                    setCallReason("");
+                  } finally {
+                    setCallSaving(false);
+                  }
+                }}
+                className="w-full h-8 text-xs"
+              >
+                <CalendarClock size={12} />
+                {callSaving ? "Scheduling…" : "Confirm Call Timing"}
+              </Button>
+            </div>
+          )}
+
+          {activeCalls.length === 0 ? (
+            !callFormOpen && (
+              <p className="text-[11px] text-muted-foreground">
+                No call scheduled for this ticket yet.
+              </p>
+            )
+          ) : (
+            <div className="space-y-2">
+              {activeCalls.map((c) => {
+                const timing = describeCallTiming(c.scheduledAt);
+                const badgeCls =
+                  timing.tone === "overdue"
+                    ? "border-destructive/40 bg-destructive/10 text-destructive"
+                    : timing.tone === "soon"
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                      : "border-primary/35 bg-primary/10 text-primary";
+                return (
+                  <div
+                    key={c.id}
+                    className={`rounded-xl border p-2.5 text-xs space-y-1.5 ${badgeCls}`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold flex items-center gap-1">
+                        <Clock size={12} /> {timing.shortLabel}
+                      </span>
+                      <span className="rounded-full bg-card/80 px-2 py-0.5 text-[10px] font-semibold">
+                        {timing.relativeLabel}
+                      </span>
+                    </div>
+                    {c.customerPhone && (
+                      <a
+                        href={`tel:${c.customerPhone.replace(/[^\d+]/g, "")}`}
+                        className="inline-flex items-center gap-1 font-mono text-[11px] underline"
+                      >
+                        <Phone size={10} /> {c.customerPhone}
+                      </a>
+                    )}
+                    {c.reason && (
+                      <p className="text-[11px] text-foreground/90 leading-snug">{c.reason}</p>
+                    )}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+                      {c.assignedAgentName && <span>Agent: {c.assignedAgentName}</span>}
+                      {c.source === "ai_detected" && (
+                        <span className="inline-flex items-center gap-0.5 text-purple-700 dark:text-purple-300 font-semibold">
+                          <Sparkles size={9} /> AI Detected
+                        </span>
+                      )}
+                    </div>
+                    {onUpdateScheduledCall && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void onUpdateScheduledCall(c.id, { status: "completed" })}
+                          className="inline-flex items-center gap-1 rounded-md bg-success px-2 py-0.5 text-[10px] font-semibold text-white hover:bg-success/90 cursor-pointer"
+                        >
+                          <CheckCircle2 size={10} /> Done
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => {
+                            if (rescheduleCallId === c.id) {
+                              setRescheduleCallId(null);
+                            } else {
+                              setRescheduleCallId(c.id);
+                              setRescheduleDateTime(toDateTimeLocalValue(new Date(c.scheduledAt)));
+                            }
+                          }}
+                          className="rounded-md border border-border bg-card px-2 py-0.5 text-[10px] font-semibold text-foreground hover:bg-muted cursor-pointer"
+                        >
+                          Reschedule
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void onUpdateScheduledCall(c.id, { status: "cancelled" })}
+                          className="rounded-md border border-border bg-card px-2 py-0.5 text-[10px] text-muted-foreground hover:text-destructive cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    )}
+                    {rescheduleCallId === c.id && onUpdateScheduledCall && (
+                      <div className="pt-1.5 flex items-center gap-1.5">
+                        <input
+                          type="datetime-local"
+                          value={rescheduleDateTime}
+                          onChange={(e) => setRescheduleDateTime(e.target.value)}
+                          className="h-7 flex-1 min-w-0 rounded-md border border-input bg-card px-1.5 text-[11px] text-foreground"
+                        />
+                        <button
+                          type="button"
+                          disabled={!rescheduleDateTime || busy}
+                          onClick={async () => {
+                            await onUpdateScheduledCall(c.id, {
+                              status: "scheduled",
+                              scheduledAt: new Date(rescheduleDateTime).toISOString(),
+                            });
+                            setRescheduleCallId(null);
+                          }}
+                          className="h-7 rounded-md bg-primary px-2 text-[10px] font-semibold text-primary-foreground cursor-pointer"
+                        >
+                          Save
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {pastCalls.length > 0 && (
+            <details className="text-[11px] text-muted-foreground">
+              <summary className="cursor-pointer font-semibold hover:text-foreground">
+                Past calls ({pastCalls.length})
+              </summary>
+              <div className="mt-1.5 space-y-1">
+                {pastCalls.slice(0, 5).map((pc) => (
+                  <div
+                    key={pc.id}
+                    className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2 py-1 text-[10px]"
+                  >
+                    <span className="truncate">{formatShortDate(pc.scheduledAt)}</span>
+                    <span className="uppercase font-semibold">{pc.status}</span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+        </section>
+      )}
+
       {/* 1. TOP-RIGHT INTERNAL NOTES & PRIORITY */}
       <section className="p-4 space-y-3">
         <div className="flex items-center justify-between gap-2">

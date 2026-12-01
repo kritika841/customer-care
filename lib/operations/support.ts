@@ -25,6 +25,11 @@ import {
   DELAY_QUERY_REGEX_SQL,
   getDelayedShipmentsQuickCount,
 } from "./delayed-orders";
+import {
+  getScheduledCallsForTicket,
+  getScheduledCallsQuickCount,
+  type ScheduledCallItem,
+} from "./scheduled-calls";
 
 // Support records combine ticket, mailbox and user tables. Mutation inputs are
 // validated below; the workspace reads the selected row's dynamic columns.
@@ -71,6 +76,7 @@ export type SupportSnapshot = {
   metaPageId: string;
   aiSettings?: AiSettings;
   aiEscalations?: SupportRow[];
+  scheduledCalls?: ScheduledCallItem[];
   aiThreadTokenEstimate?: number;
   aiChatTokenTotals?: {
     inputTokens: number;
@@ -464,6 +470,14 @@ export async function supportData(
         ))`,
     );
     values.push(DELAY_QUERY_REGEX_SQL);
+  } else if (queue === "scheduled_calls") {
+    clauses.push(
+      `EXISTS (
+        SELECT 1 FROM support_scheduled_calls sc_q
+        WHERE sc_q.ticket_id = support_tickets.id
+          AND sc_q.status = 'scheduled'
+      )`,
+    );
   } else if (queue !== "all") {
     clauses.push("support_tickets.status=?");
     values.push(queue);
@@ -550,7 +564,13 @@ export async function supportData(
            COALESCE(latest_esc.esc_type, '') AS ai_escalation_type,
            COALESCE(latest_esc.esc_category, '') AS ai_action_category,
            COALESCE(latest_esc.esc_question, '') AS ai_question_for_admin,
-           latest_esc.esc_at AS ai_escalated_at
+           latest_esc.esc_at AS ai_escalated_at,
+           COALESCE(next_call.call_id, '') AS next_call_id,
+           next_call.scheduled_at AS next_call_at,
+           COALESCE(next_call.call_status, '') AS next_call_status,
+           COALESCE(next_call.call_reason, '') AS next_call_reason,
+           COALESCE(next_call.call_phone, '') AS next_call_phone,
+           COALESCE(next_call.call_agent_name, '') AS next_call_agent_name
          FROM support_tickets
          LEFT JOIN orders ord ON ord.id = support_tickets.order_id
          LEFT JOIN support_customer_links scl
@@ -630,10 +650,24 @@ export async function supportData(
            FROM support_ai_escalations esc
            WHERE esc.ticket_id = support_tickets.id
              AND esc.status = 'pending'
-           ORDER BY esc.created_at DESC
-           LIMIT 1
-         ) latest_esc ON TRUE
-         WHERE ${where}
+             ORDER BY esc.created_at DESC
+             LIMIT 1
+           ) latest_esc ON TRUE
+           LEFT JOIN LATERAL (
+             SELECT
+               sc.id AS call_id,
+               sc.scheduled_at,
+               sc.status AS call_status,
+               sc.reason AS call_reason,
+               sc.customer_phone AS call_phone,
+               sc.assigned_agent_name AS call_agent_name
+             FROM support_scheduled_calls sc
+             WHERE sc.ticket_id = support_tickets.id
+               AND sc.status = 'scheduled'
+             ORDER BY sc.scheduled_at ASC
+             LIMIT 1
+           ) next_call ON TRUE
+           WHERE ${where}
          ORDER BY ${orderByClause}
          LIMIT 50 OFFSET ?`,
       )
@@ -730,6 +764,7 @@ export async function supportData(
   };
   let activeViewers: SupportSnapshot["activeViewers"] = [];
   let aiEscalations: SupportRow[] = [];
+  let scheduledCalls: ScheduledCallItem[] = [];
   let aiThreadTokenEstimate = 0;
   let aiChatTokenTotals = {
     inputTokens: 0,
@@ -1093,9 +1128,13 @@ export async function supportData(
         ]),
       ],
     };
+    scheduledCalls = await getScheduledCallsForTicket(String(selectedTicket.id)).catch(() => []);
   }
 
-  const delayedShipmentsCount = await getDelayedShipmentsQuickCount(7, 60).catch(() => 0);
+  const [delayedShipmentsCount, callCounts] = await Promise.all([
+    getDelayedShipmentsQuickCount(7, 60).catch(() => 0),
+    getScheduledCallsQuickCount(u).catch(() => ({ scheduled: 0, overdue: 0 })),
+  ]);
 
   const summary = {
     ...(summaryRow || {
@@ -1111,6 +1150,8 @@ export async function supportData(
       ai_drafts: 0,
     }),
     delayed_shipments: delayedShipmentsCount,
+    scheduled_calls: callCounts.scheduled,
+    overdue_calls: callCounts.overdue,
   };
 
   const [aiSettings, kbSummaryRow] = await Promise.all([
@@ -1181,6 +1222,7 @@ export async function supportData(
     metaPageId: process.env.META_PAGE_ID || "",
     aiSettings,
     aiEscalations,
+    scheduledCalls,
     aiThreadTokenEstimate,
     aiChatTokenTotals,
     aiChatTokenLogs,
@@ -1860,6 +1902,7 @@ export async function mutateSupport(
       await sql`UPDATE support_messages SET delivery_status='queued',send_started_at=NULL,last_error='' WHERE id=${m.id}`;
     } else if (action === "delete_ticket") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
+      await sql`DELETE FROM support_scheduled_calls WHERE ticket_id=${id}`;
       await sql`DELETE FROM support_events WHERE ticket_id=${id}`;
       await sql`DELETE FROM support_messages WHERE ticket_id=${id}`;
       await sql`DELETE FROM support_tickets WHERE id=${id}`;

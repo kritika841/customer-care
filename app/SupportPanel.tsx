@@ -32,6 +32,8 @@ import {
   XCircle,
   Truck,
   Phone,
+  PhoneCall,
+  CalendarClock,
   Package,
   Coins,
   Eye,
@@ -52,13 +54,16 @@ import SupportErrorBoundary from "../components/SupportErrorBoundary";
 import SupportLogsView from "../components/SupportLogsView";
 import SupportSettingsView from "../components/SupportSettingsView";
 import DelayedOrdersView from "../components/DelayedOrdersView";
+import ScheduledCallsView from "../components/ScheduledCallsView";
 import { SupportModals } from "../components/SupportModals";
 import { Button } from "../components/ui/button";
 import { useEntryDialog } from "./Modal";
 import { splitEmailBody, visibleEmailBody } from "../lib/email-body";
 import { computeCustomer360, evaluateSlaState } from "../lib/operations/sla";
+import type { ScheduledCallItem } from "../lib/operations/scheduled-calls";
 import {
   cleanTicketPreviewText,
+  describeCallTiming,
   emptySupportSnapshot,
   extractLegacyAttachmentUrls,
   fileToBase64Attachment,
@@ -103,7 +108,7 @@ export default function SupportPanel({
   userLabel?: string;
   userEmail?: string;
   userRole?: string;
-  initialView?: "tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs";
+  initialView?: "tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs";
   initialQuery?: string;
 }) {
   const [data, setData] = useState<Data>(empty);
@@ -161,7 +166,7 @@ export default function SupportPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs">(initialView);
+  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs">(initialView);
   const [listLayout, setListLayout] = useState<"grid" | "list">("list");
   const [selectedTickets, setSelectedTickets] = useState<string[]>([]);
   const [bulkAssignee, setBulkAssignee] = useState("");
@@ -465,7 +470,7 @@ export default function SupportPanel({
   }
 
   const selectView = useCallback(
-    (next: "tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs") => {
+    (next: "tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs") => {
       setViewMode(next);
       if (next === "tickets") {
         setQueue("all");
@@ -476,7 +481,7 @@ export default function SupportPanel({
         setChannelFilter("all");
         setPage(1);
         setSelected("");
-      } else if (next === "delays") {
+      } else if (next === "delays" || next === "calls") {
         setSelected("");
       }
       if (typeof window !== "undefined") {
@@ -858,6 +863,12 @@ export default function SupportPanel({
       count: Number(data.summary.delayed_shipments) || undefined,
       tone: "amber",
     },
+    {
+      key: "scheduled_calls",
+      label: "Scheduled Calls",
+      count: Number(data.summary.scheduled_calls) || undefined,
+      tone: Number(data.summary.overdue_calls || 0) > 0 ? "red" : "amber",
+    },
     { key: "resolved", label: "Resolved", count: Number(data.summary.resolved) || undefined, tone: "" },
   ];
 
@@ -940,6 +951,23 @@ export default function SupportPanel({
                 <Phone size={10} /> {t.resolved_customer_phone}
               </div>
             )}
+            {t.next_call_at && (() => {
+              const ct = describeCallTiming(t.next_call_at);
+              return (
+                <div
+                  title={String(t.next_call_reason || "Scheduled customer call")}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                    ct.tone === "overdue"
+                      ? "border-destructive/40 bg-destructive/15 text-destructive"
+                      : ct.tone === "soon"
+                        ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                        : "border-primary/35 bg-primary/10 text-primary"
+                  }`}
+                >
+                  <PhoneCall size={9} /> Call: {ct.shortLabel}
+                </div>
+              );
+            })()}
             {Number(t.ai_total_tokens || 0) > 0 && (
               <button
                 type="button"
@@ -1278,6 +1306,8 @@ export default function SupportPanel({
         openCount={Number(data.summary.open || 0)}
         humanQueueCount={Number(data.summary.human_queue ?? data.summary.ai_needs_admin ?? 0)}
         delayedOrdersCount={Number(data.summary.delayed_shipments || 0)}
+        scheduledCallsCount={Number(data.summary.scheduled_calls || 0)}
+        overdueCallsCount={Number(data.summary.overdue_calls || 0)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectView={(next) => {
@@ -1460,6 +1490,17 @@ export default function SupportPanel({
                   openTicket(ticketId);
                 }}
                 onTrackOrder={(target) => setTrackingTarget(target)}
+                onRefreshDashboard={() => void load()}
+              />
+            </SupportErrorBoundary>
+          ) : viewMode === "calls" ? (
+            <SupportErrorBoundary fallbackTitle="Call Schedule view failed to render">
+              <ScheduledCallsView
+                canManage={canManage}
+                onOpenTicket={(ticketId) => {
+                  selectView("tickets");
+                  openTicket(ticketId);
+                }}
                 onRefreshDashboard={() => void load()}
               />
             </SupportErrorBoundary>
@@ -1753,6 +1794,23 @@ export default function SupportPanel({
                           <p className="text-xs text-muted-foreground line-clamp-2 leading-relaxed">
                             {cleanQuery}
                           </p>
+                          {t.next_call_at && (() => {
+                            const ct = describeCallTiming(t.next_call_at);
+                            return (
+                              <span
+                                title={String(t.next_call_reason || "Scheduled customer call")}
+                                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                                  ct.tone === "overdue"
+                                    ? "border-destructive/40 bg-destructive/15 text-destructive"
+                                    : ct.tone === "soon"
+                                      ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                                      : "border-primary/35 bg-primary/10 text-primary"
+                                }`}
+                              >
+                                <PhoneCall size={9} /> Call: {ct.shortLabel} ({ct.relativeLabel})
+                              </span>
+                            );
+                          })()}
                           {Number(t.ai_total_tokens || 0) > 0 && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-[10px] font-mono text-amber-700 dark:text-amber-300">
                               <Coins size={9} />
@@ -2028,6 +2086,82 @@ export default function SupportPanel({
               )}
             </div>
           </header>
+
+          {/* Scheduled Call Banner for this Ticket */}
+          {(() => {
+            const ticketCalls = ((data.scheduledCalls || []) as ScheduledCallItem[]).filter(
+              (c) => c.status === "scheduled",
+            );
+            const nextCall = ticketCalls[0];
+            if (!nextCall) return null;
+            const ct = describeCallTiming(nextCall.scheduledAt);
+            const bannerCls =
+              ct.tone === "overdue"
+                ? "border-destructive/40 bg-destructive/10 text-destructive"
+                : ct.tone === "soon"
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-900 dark:text-amber-200"
+                  : "border-primary/35 bg-primary/10 text-foreground";
+            return (
+              <div className="shrink-0 px-4 sm:px-6 pt-2.5 bg-muted/20 dark:bg-background">
+                <div
+                  data-testid="ticket-scheduled-call-banner"
+                  className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2 text-xs ${bannerCls}`}
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <PhoneCall size={14} className="shrink-0" />
+                    <strong className="font-bold">
+                      Call Scheduled: {ct.shortLabel}
+                    </strong>
+                    <span className="rounded-full bg-card/85 px-2 py-0.5 text-[10px] font-semibold text-foreground">
+                      {ct.relativeLabel} · {nextCall.durationMinutes}m
+                    </span>
+                    {nextCall.customerPhone && (
+                      <a
+                        href={`tel:${nextCall.customerPhone.replace(/[^\d+]/g, "")}`}
+                        className="font-mono text-[11px] font-semibold underline"
+                      >
+                        {nextCall.customerPhone}
+                      </a>
+                    )}
+                    {nextCall.reason && (
+                      <span className="text-[11px] opacity-90 truncate max-w-[340px]">
+                        — {nextCall.reason}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() =>
+                        void act("update_scheduled_call", {
+                          callId: nextCall.id,
+                          status: "completed",
+                        })
+                      }
+                      className="h-6 px-2.5 text-[11px] bg-success hover:bg-success/90 border-success text-white"
+                    >
+                      <CheckCircle2 size={11} /> Mark Done
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => {
+                        setSelected("");
+                        selectView("calls");
+                      }}
+                      className="h-6 px-2.5 text-[11px]"
+                    >
+                      <CalendarClock size={11} /> All Calls
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Soft Collision & Live Presence Banner */}
           {(liveViewers.length > 0 || staleVersion) && (
@@ -2981,10 +3115,27 @@ export default function SupportPanel({
               }
               orders={data.orders || []}
               events={(data.events as Event[]) || []}
+              scheduledCalls={(data.scheduledCalls || []) as ScheduledCallItem[]}
+              agents={(data.agents || []).map((a) => ({
+                user_id: String(a.user_id),
+                name: String(a.name || a.email || "Agent"),
+              }))}
               busy={busy}
               priorityBadgeClass={getPriorityBadgeStyle(ticket.priority)}
               formatShortDate={formatShortDate}
               visibleBody={visibleEmailBody}
+              onScheduleCall={async (payload) => {
+                await act("schedule_call", {
+                  ticketId: ticket.id,
+                  ...payload,
+                });
+              }}
+              onUpdateScheduledCall={async (callId, patch) => {
+                await act("update_scheduled_call", {
+                  callId,
+                  ...patch,
+                });
+              }}
               onLinkCustomer={async (hit) => {
                 await act("link_customer", {
                   orderId: hit.id,

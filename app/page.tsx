@@ -17,17 +17,19 @@ export default async function Home({
       ? "queue"
       : params.view === "delays"
         ? "delays"
-        : canManage && params.view === "ai"
-          ? "ai"
-          : canManage && params.view === "insights"
-            ? "insights"
-            : canManage && params.view === "settings"
-              ? "settings"
-              : canManage && params.view === "logs"
-                ? "logs"
-                : canManage
-                  ? "tickets"
-                  : "queue";
+        : params.view === "calls"
+          ? "calls"
+          : canManage && params.view === "ai"
+            ? "ai"
+            : canManage && params.view === "insights"
+              ? "insights"
+              : canManage && params.view === "settings"
+                ? "settings"
+                : canManage && params.view === "logs"
+                  ? "logs"
+                  : canManage
+                    ? "tickets"
+                    : "queue";
 
   return (
     <SupportDashboard

@@ -264,10 +264,15 @@ test.afterAll(async () => {
   await withRequestDatabase(async () => {
     const db = await operationsDb();
     for (const tid of [CSAT_TICKET_ID, BULK_TICKET_ID, DELAY_TICKET_ID]) {
+      await db.prepare("DELETE FROM support_scheduled_calls WHERE ticket_id = ?").bind(tid).run().catch(() => null);
       await db.prepare("DELETE FROM support_events WHERE ticket_id = ?").bind(tid).run().catch(() => null);
       await db.prepare("DELETE FROM support_messages WHERE ticket_id = ?").bind(tid).run().catch(() => null);
       await db.prepare("DELETE FROM support_tickets WHERE id = ?").bind(tid).run().catch(() => null);
     }
+    await db
+      .prepare("DELETE FROM support_scheduled_calls WHERE customer_name LIKE 'E2E Call Customer %'")
+      .run()
+      .catch(() => null);
     // Remove any manually created tickets/templates from this E2E suffix
     await db.prepare("DELETE FROM support_events WHERE ticket_id IN (SELECT id FROM support_tickets WHERE subject LIKE ?)").bind(`%${SUFFIX}%`).run().catch(() => null);
     await db.prepare("DELETE FROM support_messages WHERE ticket_id IN (SELECT id FROM support_tickets WHERE subject LIKE ?)").bind(`%${SUFFIX}%`).run().catch(() => null);
@@ -725,6 +730,39 @@ test.describe("Full-Dashboard QA E2E Verification Suite", () => {
     await expect(view.getByText(`Order not received after 10 days ${SUFFIX}`)).toBeVisible({ timeout: 10_000 });
     await view.getByRole("button", { name: /Open Ticket/i }).first().click();
     await expect(page.getByText("Customer Information")).toBeVisible({ timeout: 15_000 });
+
+    guards.assertZeroErrors();
+  });
+
+  test("9. Call Schedule view (?view=calls): schedule a customer callback, display exact timing, mark done & clean up", async ({ page }) => {
+    const guards = attachStrictPageGuards(page);
+    await signIn(page, ADMIN_USER.email);
+
+    // Navigate via sidebar to Call Schedule
+    await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: /Call Schedule/i }).click();
+    await expect(page).toHaveURL(/view=calls/);
+    await expect(page.getByRole("heading", { name: /Call Schedule & Arranged Callbacks/i })).toBeVisible({ timeout: 15_000 });
+
+    // Open Schedule Call form and create a call
+    await page.getByTestId("open-schedule-call-btn").click();
+    const form = page.getByTestId("schedule-call-form");
+    await expect(form).toBeVisible();
+    await form.getByPlaceholder("e.g. 9955729365").fill("9876501122");
+    await form.getByPlaceholder("Customer name").fill(`E2E Call Customer ${SUFFIX}`);
+    await form.getByPlaceholder("e.g. SI0727027").fill("SI0799111");
+    await form.getByPlaceholder(/Confirm re-delivery/i).fill(`Callback check ${SUFFIX}`);
+    await form.getByTestId("submit-schedule-call-btn").click();
+
+    // Mark the scheduled call done and delete the E2E fixture cleanly
+    const row = page.locator("[data-testid^='scheduled-call-row-']").filter({ hasText: `E2E Call Customer ${SUFFIX}` }).first();
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await expect(row.getByText("9876501122")).toBeVisible();
+    await row.getByRole("button", { name: /Mark Done/i }).click();
+    await expect(row.getByText("COMPLETED", { exact: true })).toBeVisible({ timeout: 10_000 });
+
+    page.once("dialog", (d) => void d.accept());
+    await row.getByTitle("Delete call entry").click();
+    await expect(page.getByText(`E2E Call Customer ${SUFFIX}`)).toBeHidden({ timeout: 10_000 });
 
     guards.assertZeroErrors();
   });

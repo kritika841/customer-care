@@ -2175,5 +2175,62 @@ test("Velocity Shipping status mapping, RTO Delivered parsing (SI0726473), and s
   assert.equal(delivParsed.deliveredDate, "2026-11-15T15:20:00+05:30");
 });
 
+test("Callback timing extraction (IST) and call countdown formatting", async () => {
+  const { extractCallbackScheduleHint } = await import("../lib/operations/scheduled-calls");
+  const { describeCallTiming } = await import("../lib/support-ui");
+
+  // Fixed reference: 1 Dec 2026 14:00 IST (08:30 UTC)
+  const ref = new Date("2026-12-01T14:00:00+05:30");
+
+  const tmrw = extractCallbackScheduleHint(
+    "Please call me tomorrow at 4:30 PM regarding my delayed order #SI0727027.",
+    ref,
+  );
+  assert.ok(tmrw);
+  assert.equal(tmrw.scheduledAtIso, "2026-12-02T16:30:00+05:30");
+
+  const range = extractCallbackScheduleHint(
+    "We have arranged a call today between 3 pm and 5 pm to assist you.",
+    ref,
+  );
+  assert.ok(range);
+  assert.equal(range.scheduledAtIso, "2026-12-01T15:00:00+05:30");
+  assert.equal(range.durationMinutes, 120);
+
+  const rel = extractCallbackScheduleHint("Can your team call back in 2 hours?", ref);
+  assert.ok(rel);
+  assert.equal(rel.scheduledAtIso, "2026-12-01T16:00:00+05:30");
+
+  const dated = extractCallbackScheduleHint(
+    "Please schedule a call on 5 Dec at 11:00 AM.",
+    ref,
+  );
+  assert.ok(dated);
+  assert.equal(dated.scheduledAtIso, "2026-12-05T11:00:00+05:30");
+
+  // Non-call messages with times must NEVER falsely trigger a scheduled call
+  assert.equal(
+    extractCallbackScheduleHint(
+      "My order was placed at 11:53 AM and marked out for delivery at 4:37 PM.",
+      ref,
+    ),
+    null,
+  );
+
+  // Countdown badge tones
+  const overdue = describeCallTiming("2026-12-01T13:30:00+05:30", ref.getTime());
+  assert.equal(overdue.tone, "overdue");
+  assert.match(overdue.relativeLabel, /Overdue by 30m/);
+
+  const soon = describeCallTiming("2026-12-01T14:40:00+05:30", ref.getTime());
+  assert.equal(soon.tone, "soon");
+  assert.match(soon.relativeLabel, /In 40m/);
+
+  const upcoming = describeCallTiming("2026-12-02T11:00:00+05:30", ref.getTime());
+  assert.equal(upcoming.tone, "upcoming");
+  assert.match(upcoming.shortLabel, /^Tomorrow,/);
+});
+
+
 
 

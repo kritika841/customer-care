@@ -1977,6 +1977,117 @@ test("Exhaustive QA Suite: All 14 API Routes, All Modes/Actions, RBAC Matrix & R
         });
       }
     });
+
+    await t.test("10. Scheduled Calls & Callback Timing CRUD, ticket hydration & scheduled_calls queue", async () => {
+      const callTicketRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: {
+            action: "create",
+            channel: "email",
+            subject: `Callback timing QA ${suffix}`,
+            email: `callback.qa.${suffix}@example.test`,
+            query: "Please arrange a callback tomorrow at 4:00 PM.",
+            requestKey: randomUUID(),
+          },
+        }),
+      );
+      assert.equal(callTicketRes.status, 200);
+      const { id: callTid } = (await callTicketRes.json()) as { id: string };
+      createdTicketIds.push(callTid);
+
+      const scheduledIso = new Date(Date.now() + 45 * 60_000).toISOString();
+      const createCallRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: {
+            action: "schedule_call",
+            ticketId: callTid,
+            customerName: "Callback QA Customer",
+            customerPhone: "9876543211",
+            orderCode: "SI0799999",
+            scheduledAt: scheduledIso,
+            durationMinutes: 30,
+            reason: "Follow up on delivery issue",
+          },
+        }),
+      );
+      assert.equal(createCallRes.status, 200);
+      const createdCallJson = (await createCallRes.json()) as {
+        ok: boolean;
+        call: { id: string; status: string; durationMinutes: number; customerPhone: string };
+      };
+      assert.equal(createdCallJson.ok, true);
+      assert.equal(createdCallJson.call.status, "scheduled");
+      assert.equal(createdCallJson.call.durationMinutes, 30);
+      assert.equal(createdCallJson.call.customerPhone, "9876543211");
+      const callId = createdCallJson.call.id;
+
+      // Verify GET ?mode=scheduled_calls returns the call and summary counts
+      const listRes = await supportGET(
+        req(`/api/support?mode=scheduled_calls&q=${encodeURIComponent("9876543211")}`, {
+          cookie: adminCookie,
+        }),
+      );
+      assert.equal(listRes.status, 200);
+      const listJson = (await listRes.json()) as {
+        ok: boolean;
+        summary: { totalScheduled: number };
+        calls: Array<{ id: string; ticketId: string; orderCode: string }>;
+      };
+      assert.equal(listJson.ok, true);
+      assert.ok(listJson.summary.totalScheduled >= 1);
+      assert.ok(listJson.calls.some((c) => c.id === callId && c.ticketId === callTid));
+
+      // Verify ticket list queue=scheduled_calls & selected ticket scheduledCalls hydration
+      const queueRes = await supportGET(
+        req(`/api/support?queue=scheduled_calls&ticket=${encodeURIComponent(callTid)}`, {
+          cookie: adminCookie,
+        }),
+      );
+      assert.equal(queueRes.status, 200);
+      const queueJson = (await queueRes.json()) as {
+        tickets: Array<{ id: string; next_call_at?: string }>;
+        scheduledCalls?: Array<{ id: string; status: string }>;
+        summary: { scheduled_calls?: number };
+      };
+      assert.ok((queueJson.summary.scheduled_calls || 0) >= 1);
+      const listedTicket = queueJson.tickets.find((tk) => tk.id === callTid);
+      assert.ok(listedTicket?.next_call_at, "Ticket list row must expose next_call_at");
+      assert.ok(queueJson.scheduledCalls?.some((c) => c.id === callId));
+
+      // Update: reschedule + mark completed
+      const completeRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: {
+            action: "update_scheduled_call",
+            callId,
+            status: "completed",
+            notes: "Spoke with customer, re-delivery confirmed.",
+          },
+        }),
+      );
+      assert.equal(completeRes.status, 200);
+      const completedJson = (await completeRes.json()) as {
+        call: { status: string; notes: string; completedAt: string | null };
+      };
+      assert.equal(completedJson.call.status, "completed");
+      assert.ok(completedJson.call.completedAt);
+
+      // Delete call cleanly
+      const delRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: { action: "delete_scheduled_call", callId },
+        }),
+      );
+      assert.equal(delRes.status, 200);
+    });
   } finally {
     // Thorough cleanup so zero QA artifacts remain in the database
     await withRequestDatabase(async () => {

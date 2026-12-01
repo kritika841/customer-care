@@ -17,7 +17,13 @@ import {
 import { Button } from "./ui/button";
 import { readJson, requestErrorMessage } from "../lib/http";
 import { splitEmailBody, visibleEmailBody } from "../lib/email-body";
-import { formatShortDate, getChannelBadge, type CustomerInfo, type Message } from "../lib/support-ui";
+import {
+  describeCallTiming,
+  formatShortDate,
+  getChannelBadge,
+  type CustomerInfo,
+  type Message,
+} from "../lib/support-ui";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type QueueTicketSummary = Record<string, any>;
@@ -222,6 +228,21 @@ export default function AgentQueueView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {ticket.next_call_at && (() => {
+            const ct = describeCallTiming(ticket.next_call_at);
+            return (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${
+                  ct.tone === "overdue"
+                    ? "border-destructive/40 bg-destructive/15 text-destructive"
+                    : "border-primary/40 bg-primary/10 text-primary"
+                }`}
+                title={String(ticket.next_call_reason || "Scheduled customer call")}
+              >
+                <Phone size={11} /> Call: {ct.shortLabel}
+              </span>
+            );
+          })()}
           {assocPhone && (
             <span className="inline-flex items-center gap-1 rounded-full border border-border bg-card px-2.5 py-1 font-mono text-[11px] text-foreground">
               <Phone size={11} className="text-primary" /> {assocPhone}
