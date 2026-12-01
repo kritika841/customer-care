@@ -55,7 +55,7 @@ import DelayedOrdersView from "../components/DelayedOrdersView";
 import { SupportModals } from "../components/SupportModals";
 import { Button } from "../components/ui/button";
 import { useEntryDialog } from "./Modal";
-import { visibleEmailBody } from "../lib/email-body";
+import { splitEmailBody, visibleEmailBody } from "../lib/email-body";
 import { computeCustomer360, evaluateSlaState } from "../lib/operations/sla";
 import {
   cleanTicketPreviewText,
@@ -155,6 +155,7 @@ export default function SupportPanel({
     loading?: boolean;
   } | null>(null);
   const [lightboxImage, setLightboxImage] = useState<{ src: string; name: string; downloadUrl: string } | null>(null);
+  const [expandedQuotedIds, setExpandedQuotedIds] = useState<Record<string, boolean>>({});
   const [activeMacro, setActiveMacro] = useState<ActiveMacro | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [error, setError] = useState("");
@@ -389,6 +390,34 @@ export default function SupportPanel({
   );
   const chatMessages = activeMessages.filter((m) => m.direction !== "note");
   const internalNotes = activeMessages.filter((m) => m.direction === "note");
+  // Deduplicate identical attachments within a message and suppress re-quoted inline CID images
+  // (e.g. `image001.png` carried forward across Gmail/Outlook replies with the exact same byte size).
+  const dedupedAttachmentsByMessageId = (() => {
+    const map = new Map<string, Message["attachments"]>();
+    const seenThreadInlineImages = new Set<string>();
+    const inlineAutoNameRe = /^(?:image\d+|outlook-[^.\s]+)\.(?:png|jpe?g|gif|webp|bmp)$/i;
+    for (const msg of chatMessages) {
+      const seenIds = new Set<string>();
+      const seenMsgKeys = new Set<string>();
+      const kept: Message["attachments"] = [];
+      for (const att of msg.attachments || []) {
+        if (att.attachmentId && seenIds.has(att.attachmentId)) continue;
+        const normName = String(att.name || "").trim().toLowerCase();
+        const sz = typeof att.size === "number" ? att.size : 0;
+        const key = normName && sz > 0 ? `${normName}:${sz}` : "";
+        if (key && seenMsgKeys.has(key)) continue;
+        const isAutoInlineImage =
+          isImageAttachment(att) && inlineAutoNameRe.test(normName);
+        if (isAutoInlineImage && key && seenThreadInlineImages.has(key)) continue;
+        if (att.attachmentId) seenIds.add(att.attachmentId);
+        if (key) seenMsgKeys.add(key);
+        if (isAutoInlineImage && key) seenThreadInlineImages.add(key);
+        kept.push(att);
+      }
+      map.set(msg.id, kept);
+    }
+    return map;
+  })();
   const activeCustomer = data.customer as CustomerInfo;
   const hasAdminRole =
     isAdmin ||
@@ -2094,12 +2123,12 @@ export default function SupportPanel({
             compactionThreshold={Number(data.aiSettings?.compactionTokenThreshold || 10000)}
             approvalModeEnabled={approvalModeEnabled}
             isAdmin={hasAdminRole}
-            latestInboundText={
+            latestInboundText={visibleEmailBody(
               [...chatMessages]
                 .reverse()
                 .find((m) => m.direction === "inbound")?.body ||
-              String(ticket.subject || "")
-            }
+                String(ticket.subject || ""),
+            )}
             onLoadIntoComposer={(rephrasedBody) =>
               setCraftedReply({
                 reply: rephrasedBody,
@@ -2220,15 +2249,51 @@ export default function SupportPanel({
                           </div>
 
                           {(() => {
-                            const { cleanBody, urls: legacyUrls } = extractLegacyAttachmentUrls(
-                              visibleEmailBody(m.body || "")
-                            );
-                            const structuredAtts = m.attachments || [];
+                            const { visible, quoted, isForwarded } = splitEmailBody(m.body || "");
+                            const { cleanBody, urls: legacyUrls } = extractLegacyAttachmentUrls(visible);
+                            const structuredAtts = dedupedAttachmentsByMessageId.get(m.id) || [];
+                            const quotedExpanded = Boolean(expandedQuotedIds[m.id]);
                             return (
                               <>
                                 {cleanBody && (
                                   <div className="text-sm leading-relaxed text-foreground whitespace-pre-wrap break-words">
                                     {cleanBody}
+                                  </div>
+                                )}
+
+                                {quoted && (
+                                  <div className="mt-2">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setExpandedQuotedIds((prev) => ({
+                                          ...prev,
+                                          [m.id]: !prev[m.id],
+                                        }))
+                                      }
+                                      className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-[11px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition cursor-pointer"
+                                      title={
+                                        quotedExpanded
+                                          ? "Hide quoted email history"
+                                          : "Show quoted email history"
+                                      }
+                                    >
+                                      <span className="font-mono tracking-widest leading-none">···</span>
+                                      <span>
+                                        {quotedExpanded
+                                          ? isForwarded
+                                            ? "Hide forwarded message"
+                                            : "Hide quoted thread"
+                                          : isForwarded
+                                            ? "Show forwarded message"
+                                            : "Show quoted thread"}
+                                      </span>
+                                    </button>
+                                    {quotedExpanded && (
+                                      <div className="mt-2 rounded-lg border border-border/80 border-l-2 border-l-muted-foreground/50 bg-muted/35 px-3 py-2 text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap break-words max-h-72 overflow-y-auto">
+                                        {quoted}
+                                      </div>
+                                    )}
                                   </div>
                                 )}
 
@@ -2320,26 +2385,27 @@ export default function SupportPanel({
                                               key={a.attachmentId}
                                               className="group relative overflow-hidden rounded-xl border border-border bg-background/80"
                                             >
-                                              <button
-                                                type="button"
-                                                onClick={() =>
-                                                  setLightboxImage({
-                                                    src: inlineSrc,
-                                                    name: a.name,
-                                                    downloadUrl: downloadSrc,
-                                                  })
-                                                }
-                                                className="block cursor-zoom-in"
-                                                title={`Preview ${a.name}`}
-                                              >
-                                                {/* eslint-disable-next-line @next/next/no-img-element */}
-                                                <img
-                                                  src={inlineSrc}
-                                                  alt={a.name}
-                                                  loading="lazy"
-                                                  className="max-h-56 max-w-[260px] object-cover transition group-hover:opacity-95"
-                                                />
-                                              </button>
+                                                <button
+                                                  type="button"
+                                                  onClick={() =>
+                                                    setLightboxImage({
+                                                      src: inlineSrc,
+                                                      name: a.name,
+                                                      downloadUrl: downloadSrc,
+                                                    })
+                                                  }
+                                                  className="block cursor-zoom-in"
+                                                  title={`Preview ${a.name}`}
+                                                  aria-label={`Preview ${a.name}`}
+                                                >
+                                                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                                                  <img
+                                                    src={inlineSrc}
+                                                    alt=""
+                                                    loading="lazy"
+                                                    className="max-h-56 max-w-[260px] object-cover transition group-hover:opacity-95"
+                                                  />
+                                                </button>
                                               <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-[11px] bg-card/90 border-t border-border">
                                                 <span className="truncate max-w-[160px] font-medium text-foreground">
                                                   {a.name}

@@ -3,6 +3,7 @@ import type { DashboardUser } from "../auth/access";
 import type { TransactionSql } from "postgres";
 import { getSupabaseAdmin } from "../supabase/admin";
 import { HttpError, required } from "../http";
+import { visibleEmailBody } from "../email-body";
 import { operationsDb } from "./schema";
 import { manager } from "./access";
 import {
@@ -913,7 +914,12 @@ export async function supportData(
     aiThreadTokenEstimate = messages
       .filter((m) => m.delivery_status !== "ai_draft")
       .reduce(
-        (sum, m) => sum + estimateTokenCount(`${m.sender || ""}: ${m.body || ""}`) + 8,
+        (sum, m) =>
+          sum +
+          estimateTokenCount(
+            `${m.sender || ""}: ${visibleEmailBody(m.body || "")}`,
+          ) +
+          8,
         0,
       );
 

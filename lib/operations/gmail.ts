@@ -11,7 +11,7 @@ import { checkAiLiveOutboundGate } from "./ai-gate";
 import { computeSlaDueAt } from "./sla";
 import { HttpError } from "../http";
 import { randomUUID } from "node:crypto";
-import { visibleEmailBody } from "../email-body";
+import { decodeHtmlEntities, normalizeEmailForStorage } from "../email-body";
 import { getRestrictedEmailDomains, matchesRestrictedDomain } from "./email-domains";
 function key() {
   const k = Buffer.from(process.env.SUPPORT_TOKEN_KEY || "", "base64");
@@ -112,25 +112,107 @@ type Part = {
   parts?: Part[];
   headers?: Array<{ name: string; value: string }>;
 };
-export function messageText(part: Part): string {
-  if (part.mimeType === "text/plain" && part.body?.data)
-    return Buffer.from(part.body.data, "base64url").toString("utf8");
-  const plain = part.parts?.map(messageText).filter(Boolean).join("\n");
-  if (plain) return plain;
-  if (part.mimeType === "text/html" && part.body?.data)
-    return Buffer.from(part.body.data, "base64url")
-      .toString("utf8")
-      .replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, "")
-      .replace(/<[^>]*>/g, " ")
-      .replace(/&nbsp;/g, " ")
-      .replace(/&amp;/g, "&")
-      .replace(/&lt;/g, "<")
-      .replace(/&gt;/g, ">");
-  return "";
+function partHeader(part: Part, name: string): string {
+  const lower = name.toLowerCase();
+  return (
+    part.headers?.find((h) => h.name.toLowerCase() === lower)?.value || ""
+  ).trim();
 }
-function attachments(
-  part: Part,
-): Array<{ name: string; attachmentId: string; size: number; mimeType: string }> {
+
+function isFileAttachmentPart(part: Part): boolean {
+  const disposition = partHeader(part, "content-disposition").toLowerCase();
+  if (disposition.startsWith("attachment")) return true;
+  if (part.filename && part.body?.attachmentId) return true;
+  return false;
+}
+
+function htmlToReadableText(html: string): string {
+  return decodeHtmlEntities(
+    html
+      .replace(/<head[\s\S]*?<\/head>/gi, "")
+      .replace(/<style[\s\S]*?<\/style>/gi, "")
+      .replace(/<script[\s\S]*?<\/script>/gi, "")
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, "")
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<hr\b[^>]*>/gi, "\n")
+      .replace(/<\/(?:p|div|li|tr|h[1-6]|blockquote|table|section|article|header|footer)>/gi, "\n")
+      .replace(/<(?:p|div|blockquote|tr|h[1-6]|li)\b[^>]*>/gi, "\n")
+      .replace(/<[^>]*>/g, " "),
+  )
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u00a0\u202f\u2007]/g, " ")
+    .replace(/[ \t]+/g, " ")
+    .replace(/[ \t]*\n[ \t]*/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function extractMimeText(part: Part, plainOnly: boolean): string {
+  if (!part || isFileAttachmentPart(part)) return "";
+  const mime = (part.mimeType || "").toLowerCase();
+
+  if (mime === "text/plain" && part.body?.data) {
+    return Buffer.from(part.body.data, "base64url").toString("utf8");
+  }
+  if (!plainOnly && mime === "text/html" && part.body?.data) {
+    return htmlToReadableText(
+      Buffer.from(part.body.data, "base64url").toString("utf8"),
+    );
+  }
+  if (!part.parts?.length) return "";
+
+  // RFC 2046 multipart/alternative: pick ONLY text/plain when present; never concatenate plain + html.
+  if (mime === "multipart/alternative") {
+    for (const child of part.parts) {
+      const plain = extractMimeText(child, true);
+      if (plain.trim()) return plain;
+    }
+    if (plainOnly) return "";
+    for (const child of part.parts) {
+      const alt = extractMimeText(child, false);
+      if (alt.trim()) return alt;
+    }
+    return "";
+  }
+
+  // multipart/mixed, multipart/related, multipart/signed, etc.: collect non-empty child bodies
+  const chunks: string[] = [];
+  for (const child of part.parts) {
+    const childMime = (child.mimeType || "").toLowerCase();
+    // Do not merge attached RFC822 message files inline into the top-level reply
+    if (childMime === "message/rfc822") continue;
+    const text = extractMimeText(child, plainOnly);
+    if (text.trim()) chunks.push(text);
+  }
+  return chunks.join("\n\n");
+}
+
+export function messageText(part: Part): string {
+  const plainPreferred = extractMimeText(part, true);
+  if (plainPreferred.trim()) return plainPreferred;
+  return extractMimeText(part, false);
+}
+
+export type ExtractedGmailAttachment = {
+  name: string;
+  attachmentId: string;
+  size: number;
+  mimeType: string;
+  inline?: boolean;
+};
+
+const GENERIC_INLINE_IMAGE_RE = /^(?:image\d+|outlook-[^.\s]+)\.(?:png|jpe?g|gif|webp|bmp)$/i;
+
+function isInlinePart(part: Part, name: string): boolean {
+  const disposition = partHeader(part, "content-disposition").toLowerCase();
+  if (disposition.startsWith("attachment")) return false;
+  if (disposition.startsWith("inline")) return true;
+  if (partHeader(part, "content-id")) return true;
+  return GENERIC_INLINE_IMAGE_RE.test(name.trim());
+}
+
+function collectAttachmentsRaw(part: Part): ExtractedGmailAttachment[] {
   return [
     ...(part.filename && part.body?.attachmentId
       ? [
@@ -139,11 +221,54 @@ function attachments(
             attachmentId: part.body.attachmentId,
             size: part.body.size || 0,
             mimeType: part.mimeType || "",
+            inline: isInlinePart(part, part.filename),
           },
         ]
       : []),
-    ...(part.parts || []).flatMap(attachments),
+    ...(part.parts || []).flatMap(collectAttachmentsRaw),
   ];
+}
+
+export function extractMessageAttachments(part: Part): ExtractedGmailAttachment[] {
+  const raw = collectAttachmentsRaw(part);
+  const seenIds = new Set<string>();
+  const seenNameSizes = new Set<string>();
+  const deduped: ExtractedGmailAttachment[] = [];
+  for (const att of raw) {
+    if (seenIds.has(att.attachmentId)) continue;
+    const nameSizeKey =
+      att.size > 0 ? `${att.name.trim().toLowerCase()}:${att.size}` : "";
+    if (nameSizeKey && seenNameSizes.has(nameSizeKey)) continue;
+    seenIds.add(att.attachmentId);
+    if (nameSizeKey) seenNameSizes.add(nameSizeKey);
+    deduped.push(att);
+  }
+  return deduped;
+}
+
+function attachments(
+  part: Part,
+  seenThreadInlineKeys?: Set<string>,
+): Array<{ name: string; attachmentId: string; size: number; mimeType: string }> {
+  const deduped = extractMessageAttachments(part);
+  const kept: Array<{ name: string; attachmentId: string; size: number; mimeType: string }> = [];
+  for (const att of deduped) {
+    const key =
+      att.size > 0 ? `${att.name.trim().toLowerCase()}:${att.size}` : "";
+    if (att.inline && key && seenThreadInlineKeys?.has(key)) {
+      continue;
+    }
+    if (key && seenThreadInlineKeys) {
+      seenThreadInlineKeys.add(key);
+    }
+    kept.push({
+      name: att.name,
+      attachmentId: att.attachmentId,
+      size: att.size,
+      mimeType: att.mimeType,
+    });
+  }
+  return kept;
 }
 export function emailAddress(s: string) {
   return (
@@ -279,6 +404,19 @@ async function importThread(
     await sql`SELECT pg_advisory_xact_lock(hashtext(${threadLockKey}))`;
     let [ticket] =
       await sql`SELECT * FROM support_tickets WHERE mailbox=${mailbox()} AND gmail_thread_id=${threadId}`;
+    const seenThreadInlineKeys = new Set<string>();
+    if (ticket) {
+      const priorMsgs = await sql`SELECT attachments FROM support_messages WHERE ticket_id=${ticket.id}`;
+      for (const row of priorMsgs) {
+        const list = Array.isArray(row.attachments) ? row.attachments : [];
+        for (const rawAtt of list) {
+          const att = rawAtt as { name?: string; size?: number };
+          const nm = String(att?.name || "").trim().toLowerCase();
+          const sz = Number(att?.size || 0);
+          if (nm && sz > 0) seenThreadInlineKeys.add(`${nm}:${sz}`);
+        }
+      }
+    }
     for (const m of ms) {
       if (
         m.labelIds?.includes("DRAFT") ||
@@ -328,8 +466,12 @@ async function importThread(
         }
       }
       const msgIso = new Date(Number(m.internalDate)).toISOString();
+      const cleanedBody = normalizeEmailForStorage(
+        messageText(m.payload || {}) || m.snippet || "",
+      );
+      const dedupedAttachments = attachments(m.payload || {}, seenThreadInlineKeys);
       const inserted =
-        await sql`INSERT INTO support_messages(id,ticket_id,gmail_message_id,message_id,direction,sender,recipients,body,attachments,delivery_status,created_at) VALUES(${randomUUID()},${ticket.id},${m.id},${mid},${outbound ? "outbound" : "inbound"},${headers.get("from") || from},${headers.get("to") || mailbox()},${visibleEmailBody(messageText(m.payload || {}) || m.snippet || "")},${sql.json(attachments(m.payload || {}))},${outbound ? "sent" : "received"},${msgIso}) ON CONFLICT(gmail_message_id) DO NOTHING RETURNING id`;
+        await sql`INSERT INTO support_messages(id,ticket_id,gmail_message_id,message_id,direction,sender,recipients,body,attachments,delivery_status,created_at) VALUES(${randomUUID()},${ticket.id},${m.id},${mid},${outbound ? "outbound" : "inbound"},${headers.get("from") || from},${headers.get("to") || mailbox()},${cleanedBody},${sql.json(dedupedAttachments)},${outbound ? "sent" : "received"},${msgIso}) ON CONFLICT(gmail_message_id) DO NOTHING RETURNING id`;
       if (inserted.length) {
         if (outbound) {
           await sql`UPDATE support_tickets SET updated_at=GREATEST(updated_at,${msgIso}::timestamptz),first_response_at=COALESCE(first_response_at,${msgIso}::timestamptz),version=version+1 WHERE id=${ticket.id}`;
@@ -471,10 +613,12 @@ export function replyMime(
   id: string,
   replyTo: string,
   outboundAttachments?: OutboundEmailAttachment[],
+  references?: string,
 ) {
   const validAttachments = (outboundAttachments || []).filter(
     (a) => a && a.dataBase64,
   );
+  const refsHeader = cleanHeader(references || replyTo);
   if (!validAttachments.length) {
     return [
       `From: ${cleanHeader(from)}`,
@@ -484,7 +628,7 @@ export function replyMime(
       ...(replyTo
         ? [
             `In-Reply-To: ${cleanHeader(replyTo)}`,
-            `References: ${cleanHeader(replyTo)}`,
+            `References: ${refsHeader}`,
           ]
         : []),
       "MIME-Version: 1.0",
@@ -507,7 +651,7 @@ export function replyMime(
     ...(replyTo
       ? [
           `In-Reply-To: ${cleanHeader(replyTo)}`,
-          `References: ${cleanHeader(replyTo)}`,
+          `References: ${refsHeader}`,
         ]
       : []),
     "MIME-Version: 1.0",
@@ -626,21 +770,39 @@ export async function flushOutbox() {
       continue;
     }
     try {
-      const prev = await db
+      const priorMessages = await db
         .prepare(
-          "SELECT message_id FROM support_messages WHERE ticket_id=? AND direction='inbound' ORDER BY created_at DESC LIMIT 1",
+          "SELECT message_id, direction FROM support_messages WHERE ticket_id=? AND id<>? AND COALESCE(message_id,'')<>'' ORDER BY created_at ASC",
         )
-        .bind(m.ticket_id)
-        .first<{ message_id: string }>();
+        .bind(m.ticket_id, m.id)
+        .all<{ message_id: string; direction: string }>();
+      const priorIds = Array.from(
+        new Set(
+          priorMessages.results
+            .map((row) => String(row.message_id || "").trim())
+            .filter(Boolean),
+        ),
+      );
+      const latestInboundId =
+        [...priorMessages.results]
+          .reverse()
+          .find((row) => row.direction === "inbound" && String(row.message_id || "").trim())
+          ?.message_id?.trim() || "";
+      const inReplyTo = latestInboundId || priorIds[priorIds.length - 1] || "";
+      const referencesChain = priorIds.slice(-10).join(" ");
+      const rawSubject = String(m.subject || "(No subject)").trim();
+      const threadedSubject =
+        inReplyTo && !/^re:/i.test(rawSubject) ? `Re: ${rawSubject}` : rawSubject;
       const recipientAddress = String(m.reply_to_email || m.recipients || m.customer_email || "");
       const raw = replyMime(
         mailbox(),
         recipientAddress,
-        m.subject,
+        threadedSubject,
         m.body,
         m.message_id,
-        prev?.message_id || "",
+        inReplyTo,
         Array.isArray(m.attachments) ? (m.attachments as OutboundEmailAttachment[]) : undefined,
+        referencesChain,
       );
       const sent = await gmail("messages/send", token, {
         raw: Buffer.from(raw).toString("base64url"),

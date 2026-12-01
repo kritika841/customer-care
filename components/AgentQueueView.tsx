@@ -16,7 +16,8 @@ import {
 } from "lucide-react";
 import { Button } from "./ui/button";
 import { readJson, requestErrorMessage } from "../lib/http";
-import { cleanTicketPreviewText, formatShortDate, getChannelBadge, type CustomerInfo, type Message } from "../lib/support-ui";
+import { splitEmailBody, visibleEmailBody } from "../lib/email-body";
+import { formatShortDate, getChannelBadge, type CustomerInfo, type Message } from "../lib/support-ui";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type QueueTicketSummary = Record<string, any>;
@@ -110,6 +111,7 @@ export default function AgentQueueView({
   >({});
   const [paraphraseBusy, setParaphraseBusy] = useState(false);
   const [paraphraseErr, setParaphraseErr] = useState("");
+  const [expandedQuotedIds, setExpandedQuotedIds] = useState<Record<string, boolean>>({});
   const threadEndRef = useRef<HTMLDivElement | null>(null);
 
   const instructionText = draftEdits[activeId]?.instruction ?? "";
@@ -310,9 +312,47 @@ export default function AgentQueueView({
                     </strong>
                     <time>{formatShortDate(m.created_at)}</time>
                   </div>
-                  <p className="whitespace-pre-wrap break-words leading-relaxed">
-                    {cleanTicketPreviewText(m.body, m.body)}
-                  </p>
+                  {(() => {
+                    const { visible, quoted, isForwarded } = splitEmailBody(m.body || "");
+                    const expanded = Boolean(expandedQuotedIds[m.id]);
+                    return (
+                      <>
+                        <p className="whitespace-pre-wrap break-words leading-relaxed">
+                          {visible || m.body}
+                        </p>
+                        {quoted && (
+                          <div className="mt-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedQuotedIds((prev) => ({
+                                  ...prev,
+                                  [m.id]: !prev[m.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[10px] font-medium text-muted-foreground hover:bg-muted hover:text-foreground transition cursor-pointer"
+                            >
+                              <span className="font-mono tracking-widest leading-none">···</span>
+                              <span>
+                                {expanded
+                                  ? isForwarded
+                                    ? "Hide forwarded"
+                                    : "Hide quoted"
+                                  : isForwarded
+                                    ? "Show forwarded"
+                                    : "Show quoted thread"}
+                              </span>
+                            </button>
+                            {expanded && (
+                              <div className="mt-1.5 rounded-lg border border-border/80 border-l-2 border-l-muted-foreground/50 bg-muted/35 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground whitespace-pre-wrap break-words max-h-56 overflow-y-auto">
+                                {quoted}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </article>
               </div>
             );
@@ -443,7 +483,7 @@ export default function AgentQueueView({
                           customerName:
                             customer.name || ticket.external_username || ticket.customer_name || "Customer",
                           channel: ticket.channel || "email",
-                          customerQuery: latestInbound?.body || ticket.subject || "",
+                          customerQuery: visibleEmailBody(latestInbound?.body || ticket.subject || ""),
                           proposedReply: aiProposed,
                           declineReason: correctionReason.trim(),
                           draftResponse: instruction,
@@ -476,7 +516,7 @@ export default function AgentQueueView({
                   const ok = await onSendCorrectedResponse({
                     ticketId: ticket.id,
                     version: ticket.version,
-                    customerQuery: latestInbound?.body || ticket.subject || "",
+                    customerQuery: visibleEmailBody(latestInbound?.body || ticket.subject || ""),
                     proposedReply: aiProposed,
                     declineReason:
                       correctionReason.trim() ||

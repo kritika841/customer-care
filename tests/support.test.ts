@@ -11,11 +11,17 @@ const {
   replyMime,
   emailAddress,
   messageText,
+  extractMessageAttachments,
   isAutomatedSupportNoise,
   extractReplyToEmail,
   isInboundEmailAuthVerified,
 } = await import("../lib/operations/gmail");
-const { visibleEmailBody } = await import("../lib/email-body");
+const {
+  visibleEmailBody,
+  splitEmailBody,
+  normalizeEmailForStorage,
+  decodeHtmlEntities,
+} = await import("../lib/email-body");
 const { readJson, errorResponse, getTrustedAppOrigin } = await import("../lib/http");
 const { createSessionToken, verifySessionToken, verifySessionTokenPayload } = await import(
   "../lib/auth/session"
@@ -146,6 +152,189 @@ test("Email address parsing and quoted thread stripping", () => {
     },
   };
   assert.match(messageText(htmlPart), /Hello\s+Satmi\s+&\s+team/);
+});
+
+test("Gmail MIME alternative deduplication, attachment dedupe, and multi-line quote stripping (Ticket #0468 patterns)", () => {
+  // 1. multipart/related -> multipart/alternative MUST prefer ONLY text/plain (never concatenate plain + html)
+  const plainPayload = "Dear Customer Support,\nOrder #SI0727027 has not been delivered.";
+  const htmlPayload =
+    "<div><p>Dear Customer Support,</p><p>Order <b>#SI0727027</b> has not been delivered &amp; &quot;quoted&quot; &#39;ok&#39;.</p></div>";
+  const multipartEmail = {
+    mimeType: "multipart/related",
+    parts: [
+      {
+        mimeType: "multipart/alternative",
+        parts: [
+          {
+            mimeType: "text/plain",
+            body: { data: Buffer.from(plainPayload).toString("base64url") },
+          },
+          {
+            mimeType: "text/html",
+            body: { data: Buffer.from(htmlPayload).toString("base64url") },
+          },
+        ],
+      },
+      {
+        mimeType: "image/png",
+        filename: "image001.png",
+        headers: [{ name: "Content-ID", value: "<image001.png@01DD6D54>" }],
+        body: { attachmentId: "att-1", size: 57763 },
+      },
+      {
+        mimeType: "image/png",
+        filename: "image001.png",
+        headers: [{ name: "Content-Disposition", value: "inline" }],
+        body: { attachmentId: "att-2", size: 57763 },
+      },
+    ],
+  };
+  assert.equal(messageText(multipartEmail), plainPayload);
+
+  // HTML-only email decodes entities and preserves line breaks
+  const htmlOnly = {
+    mimeType: "multipart/alternative",
+    parts: [
+      {
+        mimeType: "text/html",
+        body: { data: Buffer.from(htmlPayload).toString("base64url") },
+      },
+    ],
+  };
+  const extractedHtml = messageText(htmlOnly);
+  assert.match(extractedHtml, /Order #SI0727027 has not been delivered & "quoted" 'ok'\./);
+  assert.doesNotMatch(extractedHtml, /&quot;|&#39;/);
+
+  // Attachment deduplication collapses identical (name, size) inline duplicates
+  const atts = extractMessageAttachments(multipartEmail);
+  assert.equal(atts.length, 1);
+  assert.equal(atts[0].name, "image001.png");
+  assert.equal(atts[0].inline, true);
+
+  // 2. Legacy plain+HTML concatenated duplicate body (no quote header, with [cid:...] & &quot;)
+  const legacyDuplicatedFirstMail = [
+    "Dear Customer Support,",
+    "I regret to inform you that my Order #SI0727027 has not been delivered to my home doorstep by the Xpressbees courier service. The tracking status indicates that the parcel could not be delivered.",
+    "[cid:image001.png@01DD6D54.56CABAB0]",
+    "Please process a full refund of the order amount.",
+    'Sensitivity : This Document is Classified as "LNT Internal Use".',
+    "",
+    " ",
+    " Dear Customer Support,   ",
+    " I regret to inform you that my Order  #SI0727027  has not been delivered to my home doorstep by the",
+    " Xpressbees  courier service. The tracking status indicates that the parcel could not be delivered.   ",
+    " Please process a full refund of the order amount.   ",
+    "Sensitivity : This Document is Classified as &quot;LNT Internal Use&quot;.",
+  ].join("\n");
+  const splitFirst = splitEmailBody(legacyDuplicatedFirstMail);
+  assert.equal(splitFirst.quoted, "");
+  assert.doesNotMatch(splitFirst.visible, /\[cid:/i);
+  assert.doesNotMatch(splitFirst.visible, /&quot;/);
+  assert.equal(
+    (splitFirst.visible.match(/I regret to inform you/g) || []).length,
+    1,
+    "Concatenated plain+HTML duplicate must appear only once",
+  );
+
+  // 3. Wrapped 2-line Gmail quote header (with \u202f narrow space) + Gmail tel artifact + duplicated HTML self-copy
+  const legacyWrappedReply = [
+    "Dear Customer Support,",
+    "",
+    "Till date you have not responded on 9403891731 <(940)%20389-1731>, please refund my Order #SI0727027.",
+    "",
+    "Regards,",
+    "Kishorkumar B. Amritkar",
+    "",
+    "On Thu, Nov 5, 2026 at 6:34\u202fPM KISHORKUMAR BHILA AMRITKAR <",
+    "kishorkumar.amritkar-CNT@larsentoubro.com> wrote:",
+    "",
+    "  Dear Customer Support, Till date you have not responded on 9403891731, please refund my Order #SI0727027. Regards, Kishorkumar B. Amritkar   On Thu, Nov 5, 2026 at 6:34\u202fPM KISHORKUMAR BHILA AMRITKAR < kishorkumar.amritkar-CNT@larsentoubro.com > wrote:",
+    "",
+    "Dear Customer Support,",
+    "I regret to inform you that my delivery partner&#39;s parcel was marked &quot;Out for Delivery&quot;.",
+  ].join("\n");
+  const splitWrapped = splitEmailBody(legacyWrappedReply);
+  assert.doesNotMatch(splitWrapped.visible, /On Thu, Nov 5/);
+  assert.doesNotMatch(splitWrapped.visible, /<\(940\)%20389-1731>/);
+  assert.match(splitWrapped.visible, /responded on 9403891731, please refund/);
+  assert.match(splitWrapped.quoted, /^On Thu, Nov 5, 2026 at 6:34 PM/);
+  assert.doesNotMatch(splitWrapped.quoted, /Till date you have not responded/);
+  assert.match(splitWrapped.quoted, /delivery partner's parcel was marked "Out for Delivery"/);
+
+  // 4. Outlook multi-line From / Sent / To / Subject header block with leading spaces
+  const outlookReply = [
+    "Dear Customer Support,",
+    "Please check the tracking status for SI0732125.",
+    "",
+    "   From:   ",
+    " Satmi Support < support@satmi.in >",
+    " Sent:  01 December 2026 13:03 ",
+    " To:  KISHORKUMAR BHILA AMRITKAR < kishorkumar@larsentoubro.com > ",
+    " Subject:  Re: Request for Refund",
+    "",
+    "Old quoted message from Satmi Support.",
+  ].join("\n");
+  const splitOutlook = splitEmailBody(outlookReply);
+  assert.equal(
+    splitOutlook.visible,
+    "Dear Customer Support,\nPlease check the tracking status for SI0732125.",
+  );
+  assert.match(splitOutlook.quoted, /From:/);
+  assert.match(splitOutlook.quoted, /Old quoted message/);
+
+  // 5. Pure forwarded email with no top text must NEVER become empty
+  const pureForward = [
+    "---------- Forwarded message ---------",
+    "From: Xpressbees <support@xpressbees.com>",
+    "Subject: Tracking Update",
+    "",
+    "Shipment delayed in transit.",
+  ].join("\n");
+  const splitForward = splitEmailBody(pureForward);
+  assert.match(splitForward.visible, /Shipment delayed in transit/);
+  assert.equal(splitForward.isForwarded, true);
+
+  // 6. normalizeEmailForStorage strips normal reply quotes but keeps forwarded context
+  const normalReplyWithQuote = [
+    "Dear Kishor, we have arranged a replacement order SI0732125 for you and shared live tracking details.",
+    "",
+    "On Tue, 1 Dec 2026 at 14:38, KISHORKUMAR <k@larsentoubro.com> wrote:",
+    "> Previous complaint text",
+  ].join("\n");
+  const storedNormal = normalizeEmailForStorage(normalReplyWithQuote);
+  assert.doesNotMatch(storedNormal, /On Tue, 1 Dec/);
+  assert.match(storedNormal, /SI0732125/);
+
+  const shortNoteWithForward = [
+    "Please see below:",
+    "",
+    "---------- Forwarded message ---------",
+    "From: Xpressbees <ops@xpressbees.com>",
+    "Parcel is held at Barauni hub.",
+  ].join("\n");
+  const storedForward = normalizeEmailForStorage(shortNoteWithForward);
+  assert.match(storedForward, /Please see below:/);
+  assert.match(storedForward, /Parcel is held at Barauni hub\./);
+
+  // 7. replyMime preserves full RFC 5322 References chain when provided
+  const threadedMime = replyMime(
+    "support@satmi.in",
+    "customer@example.test",
+    "Re: Order #SI0727027",
+    "Here is your update.",
+    "<msg-3@satmi.in>",
+    "<msg-2@example.test>",
+    undefined,
+    "<msg-1@example.test> <msg-2@example.test>",
+  );
+  assert.match(threadedMime, /In-Reply-To: <msg-2@example\.test>/);
+  assert.match(threadedMime, /References: <msg-1@example\.test> <msg-2@example\.test>/);
+
+  // 8. HTML entity decoding handles named, decimal, and hex entities safely
+  assert.equal(
+    decodeHtmlEntities("A &amp; B &quot;C&quot; &#39;D&#39; &#x2013; E"),
+    "A & B \"C\" 'D' \u2013 E",
+  );
 });
 
 test("Self-hosted HMAC session token creation and verification", async () => {
