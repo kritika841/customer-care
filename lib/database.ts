@@ -379,9 +379,11 @@ async function createSchema(db: PostgresDatabase) {
         shipping_cost NUMERIC(14,2) NOT NULL DEFAULT 0, pickup_location TEXT NOT NULL DEFAULT '', awb TEXT NOT NULL DEFAULT '',
         courier TEXT NOT NULL DEFAULT '', shipment_id BIGINT,
         products_json TEXT NOT NULL DEFAULT '[]', raw_json TEXT NOT NULL DEFAULT '{}',
-        synced_at TEXT NOT NULL
+        synced_at TEXT NOT NULL,
+        confirmation_status TEXT NOT NULL DEFAULT 'not_required'
       )
     `),
+    db.prepare("ALTER TABLE orders ADD COLUMN IF NOT EXISTS confirmation_status TEXT NOT NULL DEFAULT 'not_required'"),
     db.prepare(`CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL)`),
     db.prepare(`CREATE TABLE IF NOT EXISTS activity_logs (id BIGSERIAL PRIMARY KEY, source TEXT NOT NULL, event_type TEXT NOT NULL, level TEXT NOT NULL DEFAULT 'info', message TEXT NOT NULL, details_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, actor_id TEXT NOT NULL DEFAULT '', actor_name TEXT NOT NULL DEFAULT '', actor_role TEXT NOT NULL DEFAULT '')`),
     db.prepare("ALTER TABLE activity_logs ADD COLUMN IF NOT EXISTS actor_id TEXT NOT NULL DEFAULT ''"),

@@ -10,6 +10,7 @@ import {
 } from "../lib/auth/session";
 import { GET as supportGET, POST as supportPOST } from "../app/api/support/route";
 import { GET as delayedExportGET } from "../app/api/support/delayed-orders/export/route";
+import { findAndLinkOrderForTicket, retrieveStoreContext } from "../lib/operations/rag";
 import { GET as attachmentGET } from "../app/api/support/attachment/route";
 import { GET as csatGET, POST as csatPOST } from "../app/api/support/csat/route";
 import { GET as streamGET } from "../app/api/support/stream/route";
@@ -1823,6 +1824,154 @@ test("Exhaustive QA Suite: All 14 API Routes, All Modes/Actions, RBAC Matrix & R
           await db.prepare("DELETE FROM support_messages WHERE ticket_id = ?").bind(delayTicketId).run().catch(() => null);
           await db.prepare("DELETE FROM support_tickets WHERE id = ?").bind(delayTicketId).run().catch(() => null);
           for (const oid of [delayedOrderId, freshOrderId, deliveredOrderId]) {
+            await db.prepare("DELETE FROM orders WHERE id = ?").bind(oid).run().catch(() => null);
+          }
+        });
+      }
+    });
+
+    await t.test("9. Hard order-status repeat phone-match verification across tickets (same phone allowed, different phone escalated & never auto-linked)", async () => {
+      const ord1Id = 995201;
+      const ord2Id = 995202;
+      const ord3Id = 995203;
+      const custEmail = `priya.phonecheck.${suffix}@example.com`;
+      const custPhone = "9876509988";
+      const strangerPhone = "9111122222";
+      const numSuffix = String(Date.now()).slice(-4);
+      const code1 = `SI0881${numSuffix}`;
+      const code2 = `SI0882${numSuffix}`;
+      const code3 = `SI0883${numSuffix}`;
+      const t1Id = `t_qa_ph1_${suffix}`;
+      const t2Id = `t_qa_ph2_${suffix}`;
+      const t3Id = `t_qa_ph3_${suffix}`;
+      const nowIso = new Date().toISOString();
+
+      try {
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          // Order 1 & 2 belong to customer's phone; Order 3 belongs to a different phone
+          for (const row of [
+            { id: ord1Id, code: code1, status: "DELIVERED", phone: custPhone, email: custEmail, awb: `AWB1${suffix.slice(0, 5)}` },
+            { id: ord2Id, code: code2, status: "OUT FOR DELIVERY", phone: custPhone, email: custEmail, awb: `AWB2${suffix.slice(0, 5)}` },
+            { id: ord3Id, code: code3, status: "IN TRANSIT", phone: strangerPhone, email: `other.${suffix}@example.com`, awb: `AWB3${suffix.slice(0, 5)}` },
+          ]) {
+            await db
+              .prepare(
+                `INSERT INTO orders (
+                   id, channel_order_id, channel_id, channel_name, customer_name,
+                   customer_email, customer_phone, customer_city, customer_state,
+                   order_date, created_at, updated_at, shipped_at, status,
+                   payment_method, payment_status, total, awb, courier, products_json, raw_json, synced_at
+                 ) VALUES (?, ?, 1, 'Shopify', 'Priya PhoneCheck', ?, ?, 'Pune', 'Maharashtra', ?, ?, ?, ?, ?, 'Prepaid', 'paid', 1199.00, ?, 'Xpressbees', '[]', '{}', ?)
+                 ON CONFLICT (id) DO UPDATE SET
+                   channel_order_id = EXCLUDED.channel_order_id,
+                   customer_email = EXCLUDED.customer_email,
+                   customer_phone = EXCLUDED.customer_phone,
+                   status = EXCLUDED.status,
+                   awb = EXCLUDED.awb`,
+              )
+              .bind(row.id, row.code, row.email, row.phone, nowIso, nowIso, nowIso, nowIso, row.status, row.awb, nowIso)
+              .run();
+          }
+
+          // Ticket 1: customer already fetched Order 1 so phone 9876543210 is attached to Ticket 1 & customer link
+          await db
+            .prepare(
+              `INSERT INTO support_tickets (
+                 id, mailbox, gmail_thread_id, subject, customer_email, customer_name,
+                 channel, status, priority, version, order_id, associated_phone
+               ) VALUES (?, 'kritika@satmi.in', ?, ?, ?, 'Priya PhoneCheck', 'email', 'resolved', 'normal', 1, ?, ?)`,
+            )
+            .bind(t1Id, `qa-ph1-${suffix}`, `Status of ${code1}`, custEmail, ord1Id, custPhone)
+            .run();
+
+          // Ticket 2 (NEW ticket from same customer asking about Order 2 — SAME phone)
+          await db
+            .prepare(
+              `INSERT INTO support_tickets (
+                 id, mailbox, gmail_thread_id, subject, customer_email, customer_name,
+                 channel, status, priority, version
+               ) VALUES (?, 'kritika@satmi.in', ?, ?, ?, 'Priya PhoneCheck', 'email', 'open', 'normal', 1)`,
+            )
+            .bind(t2Id, `qa-ph2-${suffix}`, `Where is my order #${code2}?`, custEmail)
+            .run();
+
+          // Ticket 3 (NEW ticket from same customer asking about Order 3 — DIFFERENT phone!)
+          await db
+            .prepare(
+              `INSERT INTO support_tickets (
+                 id, mailbox, gmail_thread_id, subject, customer_email, customer_name,
+                 channel, status, priority, version
+               ) VALUES (?, 'kritika@satmi.in', ?, ?, ?, 'Priya PhoneCheck', 'email', 'open', 'normal', 1)`,
+            )
+            .bind(t3Id, `qa-ph3-${suffix}`, `Status for #${code3} please`, custEmail)
+            .run();
+
+          // 1. Auto-linker MUST refuse to link Order 3 (different phone) onto Ticket 3
+          const linked3 = await findAndLinkOrderForTicket(t3Id);
+          assert.equal(linked3, null, "findAndLinkOrderForTicket must NOT auto-link a different-phone order");
+
+          // 2. retrieveStoreContext on Ticket 2 (same phone, even with lookalike typo S10...) MUST verify and return Order 2
+          const typoCode2 = code2.replace(/^SI0/, "S10");
+          const ctxSame = await retrieveStoreContext({
+            query: `What is the status of order #${typoCode2}?`,
+            latestMessageText: `What is the status of order #${typoCode2}?`,
+            ticketId: t2Id,
+            customerEmail: custEmail,
+            channel: "email",
+          });
+          assert.equal(ctxSame.associatedCustomerPhone, custPhone);
+          assert.equal(ctxSame.customerVerified, true);
+          assert.equal(ctxSame.phoneMismatchDetected, false);
+          assert.equal(ctxSame.orders.length, 1);
+          assert.equal(ctxSame.orders[0].channelOrderId, code2);
+          assert.equal(ctxSame.orders[0].status, "OUT FOR DELIVERY");
+
+          // 3. retrieveStoreContext on Ticket 3 (different phone Order 3) MUST flag phoneMismatchDetected and expose ZERO orders
+          const ctxMismatch = await retrieveStoreContext({
+            query: `Please give me status of order #${code3}`,
+            latestMessageText: `Please give me status of order #${code3}`,
+            ticketId: t3Id,
+            customerEmail: custEmail,
+            channel: "email",
+          });
+          assert.equal(ctxMismatch.associatedCustomerPhone, custPhone);
+          assert.equal(ctxMismatch.customerVerified, false);
+          assert.equal(ctxMismatch.phoneMismatchDetected, true);
+          assert.equal(ctxMismatch.orders.length, 0);
+          assert.match(ctxMismatch.phoneMismatchReason, new RegExp(code3));
+
+          // 4. Running ai_run_ticket on Ticket 3 via API MUST escalate to needs_human_action (phone_mismatch_verification)
+          const runRes = await supportPOST(
+            req("/api/support", {
+              method: "POST",
+              cookie: adminCookie,
+              body: { action: "ai_run_ticket", ticketId: t3Id },
+            }),
+          );
+          assert.equal(runRes.status, 200);
+          const runJson = (await runRes.json()) as {
+            aiStatus?: string;
+            decision?: { decision: string; humanActionCategory?: string; customerReplyDraft?: string };
+          };
+          assert.equal(runJson.aiStatus, "needs_human_action");
+          assert.equal(runJson.decision?.decision, "human_action_required");
+          assert.equal(runJson.decision?.humanActionCategory, "phone_mismatch_verification");
+          assert.doesNotMatch(String(runJson.decision?.customerReplyDraft || ""), /IN TRANSIT|AWB3/i);
+        });
+      } finally {
+        // Clean up test rows
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          for (const tid of [t1Id, t2Id, t3Id]) {
+            await db.prepare("DELETE FROM support_ai_token_usage WHERE ticket_id = ?").bind(tid).run().catch(() => null);
+            await db.prepare("DELETE FROM support_ai_escalations WHERE ticket_id = ?").bind(tid).run().catch(() => null);
+            await db.prepare("DELETE FROM support_events WHERE ticket_id = ?").bind(tid).run().catch(() => null);
+            await db.prepare("DELETE FROM support_messages WHERE ticket_id = ?").bind(tid).run().catch(() => null);
+            await db.prepare("DELETE FROM support_tickets WHERE id = ?").bind(tid).run().catch(() => null);
+          }
+          await db.prepare("DELETE FROM support_customer_links WHERE LOWER(customer_email) = LOWER(?)").bind(custEmail).run().catch(() => null);
+          for (const oid of [ord1Id, ord2Id, ord3Id]) {
             await db.prepare("DELETE FROM orders WHERE id = ?").bind(oid).run().catch(() => null);
           }
         });

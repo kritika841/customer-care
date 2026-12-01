@@ -1672,10 +1672,25 @@ export async function mutateSupport(
         orderId = parsedOrderId;
       }
       const customerEmail = String(b.customerEmail || "").trim();
-      const customerPhone = String(b.customerPhone || "").trim();
-      const customerName = String(b.customerName || "").trim();
+      let customerPhone = String(b.customerPhone || "").trim();
+      let customerName = String(b.customerName || "").trim();
       if (!orderId && !customerEmail && !customerPhone) {
         throw new HttpError(400, "Select an order or customer profile to link");
+      }
+
+      if (orderId && (!customerPhone || !customerName)) {
+        const [linkedOrd] = await sql`
+          SELECT customer_phone, customer_name
+          FROM orders
+          WHERE id = ${orderId}
+          LIMIT 1
+        `;
+        if (!customerPhone && linkedOrd?.customer_phone) {
+          customerPhone = String(linkedOrd.customer_phone).trim();
+        }
+        if (!customerName && linkedOrd?.customer_name) {
+          customerName = String(linkedOrd.customer_name).trim();
+        }
       }
 
       if (orderId || customerPhone) {

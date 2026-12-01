@@ -62,6 +62,7 @@ const {
   buildFtsOrQuery,
   computeKeywordLexicalScore,
   isSparseHashedVector,
+  verifyCustomerOrderPhoneMatch,
 } = await import("../lib/operations/rag");
 const {
   extractPinnedFactsFromMessages,
@@ -1652,6 +1653,245 @@ test("Delayed orders aggregator detection, CSV formula neutralization, and multi
   assert.ok(rawStr.includes("xl/workbook.xml"));
   assert.ok(rawStr.includes("xl/worksheets/sheet1.xml"));
   assert.ok(rawStr.includes("xl/worksheets/sheet2.xml"));
+});
+
+test("Hard order-status phone-match rule: attaches phone on first fetch, allows same-phone repeat (incl. lookalike codes), escalates any mismatch with zero leakage", async () => {
+  const mkOrder = (overrides: Partial<{
+    id: number;
+    channelOrderId: string;
+    status: string;
+    awb: string;
+    courier: string;
+    customerPhone: string;
+    customerEmail: string;
+    shippedAt: string;
+    trackingUrl: string;
+  }> = {}) => ({
+    id: overrides.id ?? 1,
+    channelOrderId: overrides.channelOrderId ?? "SI0731124",
+    status: overrides.status ?? "OUT FOR DELIVERY",
+    awb: overrides.awb ?? "153793960180506",
+    courier: overrides.courier ?? "Xpressbees",
+    total: 1049,
+    isVipHighValue: false,
+    paymentMethod: "COD",
+    orderDate: "2026-11-23T10:00:00+05:30",
+    shippedAt: overrides.shippedAt ?? "2026-11-25T09:27:00+05:30",
+    trackingUrl: overrides.trackingUrl ?? "https://www.velocityshipping.in/track/153793960180506",
+    ndrReason: "",
+    ndrAttempts: 0,
+    confirmationStatus: "confirmed",
+    customerName: "Priya Sharma",
+    customerEmail: overrides.customerEmail ?? "priya@example.com",
+    customerPhone: overrides.customerPhone ?? "+91 9876543210",
+    customerCity: "Pune",
+    customerState: "Maharashtra",
+    itemsSummary: "Satmi Festive Kurta",
+  });
+
+  const ownOrder1 = mkOrder({ id: 101, channelOrderId: "SI0731101", status: "DELIVERED", customerPhone: "9876543210" });
+  const ownOrder2 = mkOrder({ id: 102, channelOrderId: "SI0731102", status: "OUT FOR DELIVERY", customerPhone: "+91 98765-43210" });
+  const otherOrder = mkOrder({ id: 103, channelOrderId: "SI0731199", status: "IN TRANSIT", awb: "SECRET999", customerPhone: "9111122222", customerEmail: "stranger@example.com" });
+  const blankPhoneOrder = mkOrder({ id: 104, channelOrderId: "SI0731188", status: "IN TRANSIT", customerPhone: "" });
+
+  // 1. First-time email lookup: verifies email and captures 10-digit phone to attach to customer
+  const firstCheck = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "",
+    requestedOrderCodes: ["SI0731101"],
+    latestPhones: [],
+    threadPhones: [],
+    orders: [ownOrder1],
+    channel: "email",
+    threadEmail: "priya@example.com",
+    hasSavedLink: false,
+    hasLinkedOrderId: false,
+    inboundAuthVerified: true,
+  });
+  assert.equal(firstCheck.customerVerified, true);
+  assert.equal(firstCheck.phoneMismatchDetected, false);
+  assert.equal(firstCheck.newlyVerifiedPhoneToAssociate, "9876543210");
+  assert.equal(firstCheck.verifiedOrders.length, 1);
+
+  // 2. Repeat order-status request with SAME phone (using lookalike code S10731102 -> SI0731102) -> ALLOWED
+  const repeatSamePhone = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "9876543210",
+    requestedOrderCodes: ["S10731102"],
+    latestPhones: [],
+    threadPhones: [],
+    orders: [ownOrder1, ownOrder2],
+    channel: "email",
+    threadEmail: "priya@example.com",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: true,
+  });
+  assert.equal(repeatSamePhone.customerVerified, true);
+  assert.equal(repeatSamePhone.phoneMismatchDetected, false);
+  assert.deepEqual(
+    repeatSamePhone.verifiedOrders.map((o) => o.channelOrderId),
+    ["SI0731102"],
+  );
+
+  // 3. Repeat order-status request for DIFFERENT-phone order (even with lookalike typo S10731199) -> HARD MISMATCH ESCALATION
+  const repeatDiffPhone = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "9876543210",
+    requestedOrderCodes: ["S10731199"],
+    latestPhones: [],
+    threadPhones: [],
+    orders: [ownOrder1, otherOrder],
+    channel: "email",
+    threadEmail: "priya@example.com",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: true,
+  });
+  assert.equal(repeatDiffPhone.customerVerified, false);
+  assert.equal(repeatDiffPhone.phoneMismatchDetected, true);
+  assert.deepEqual(repeatDiffPhone.verifiedOrders, []);
+  assert.match(repeatDiffPhone.phoneMismatchReason, /SI0731199/);
+
+  // 4. Mixed query containing own order + stranger's order -> mismatch ALWAYS wins (no leakage!)
+  const mixedCheck = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "9876543210",
+    requestedOrderCodes: ["SI0731102", "SI0731199"],
+    latestPhones: [],
+    threadPhones: [],
+    orders: [ownOrder2, otherOrder],
+    channel: "instagram",
+    threadEmail: "",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+  });
+  assert.equal(mixedCheck.customerVerified, false);
+  assert.equal(mixedCheck.phoneMismatchDetected, true);
+  assert.deepEqual(mixedCheck.verifiedOrders, []);
+
+  // 5. Repeat request for specific order with blank phone (cannot verify match) -> ESCALATE (savedLink must not bypass!)
+  const blankPhoneCheck = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "9876543210",
+    requestedOrderCodes: ["SI0731188"],
+    latestPhones: [],
+    threadPhones: [],
+    orders: [blankPhoneOrder],
+    channel: "email",
+    threadEmail: "priya@example.com",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+  });
+  assert.equal(blankPhoneCheck.customerVerified, false);
+  assert.equal(blankPhoneCheck.phoneMismatchDetected, true);
+  assert.deepEqual(blankPhoneCheck.verifiedOrders, []);
+
+  // 6. Repeat request where customer gives a conflicting phone in latest message -> ESCALATE
+  const conflictingInputPhone = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "9876543210",
+    requestedOrderCodes: [],
+    latestPhones: ["9111122222"],
+    threadPhones: [],
+    orders: [ownOrder1, otherOrder],
+    channel: "instagram",
+    threadEmail: "",
+    hasSavedLink: true,
+    hasLinkedOrderId: false,
+  });
+  assert.equal(conflictingInputPhone.customerVerified, false);
+  assert.equal(conflictingInputPhone.phoneMismatchDetected, true);
+
+  // 7. Even with humanActionPolicies=[] (all optional policies disabled), phone mismatch STILL forces human_action_required with zero order leakage
+  const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+  const prevGemini = process.env.GEMINI_API_KEY;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevProvider = process.env.AI_PROVIDER;
+  try {
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.AI_PROVIDER;
+
+    const evalMismatch = await evaluateQueryWithStoreRag({
+      channel: "email",
+      customerName: "Priya",
+      customerEmail: "priya@example.com",
+      latestCustomerText: "What is the status of order #SI0731199?",
+      compactedContext: {
+        totalMessages: 2,
+        totalRawTokens: 40,
+        compactionThreshold: 10000,
+        wasCompacted: false,
+        compactedNow: false,
+        summaryText: "",
+        summaryTokens: 0,
+        summaryUpToMessageId: "",
+        pinnedFacts: {
+          orderCodes: ["SI0731199"],
+          phones: ["9876543210"],
+          awbNumbers: [],
+          emails: [],
+          mentionedSizes: [],
+          customerCommitments: [],
+        },
+        recentVerbatimMessages: [],
+        promptReadyTranscript: "[CUSTOMER] Priya: What is the status of order #SI0731199?",
+      },
+      storeContext: {
+        query: "What is the status of order #SI0731199?",
+        extractedHints: { orderCodes: ["SI0731199"], phones: [] },
+        requestedOrderCodes: ["SI0731199"],
+        orders: [],
+        customerVerified: false,
+        verificationReason: repeatDiffPhone.phoneMismatchReason,
+        associatedCustomerPhone: "9876543210",
+        phoneMismatchDetected: true,
+        phoneMismatchReason: repeatDiffPhone.phoneMismatchReason,
+        newlyVerifiedPhoneToAssociate: "",
+        customer360: computeCustomer360([], 0),
+        hasVipOrder: false,
+        highestOrderTotal: 0,
+        ragChunks: [],
+        topRrfScore: 0,
+        topVectorSimilarity: 0,
+        topLexicalScore: 0,
+        hasStrongKnowledgeMatch: false,
+        embeddingModel: "satmi-hashed-ngram-768",
+        embeddingUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0, isEstimated: true },
+      },
+      settings: {
+        id: "default",
+        operatingMode: "draft_only",
+        approvalModeEnabled: true,
+        liveOutboundEnabled: false,
+        envLiveOutboundEnabled: false,
+        testRecipientAllowlist: [],
+        restrictedEmailDomains: [],
+        compactionTokenThreshold: 10000,
+        autoReplyConfidenceThreshold: 0.82,
+        vipOrderValueThreshold: 3000,
+        debounceSeconds: 30,
+        humanActionPolicies: [], // Proves phone_mismatch_verification CANNOT be disabled
+        brandPersonaPrompt: "You are Satmi Support AI.",
+        ticketLabelSingular: "Ticket",
+        ticketLabelPlural: "Tickets",
+        providerInfo: {
+          provider: "local_heuristic",
+          chatModel: "local",
+          embeddingModel: "local",
+          apiKeyConfigured: false,
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      isSimulation: true,
+    });
+
+    assert.equal(evalMismatch.decision.decision, "human_action_required");
+    assert.equal(evalMismatch.decision.humanActionCategory, "phone_mismatch_verification");
+    assert.equal(evalMismatch.decision.shouldResolveTicket, false);
+    assert.doesNotMatch(evalMismatch.decision.customerReplyDraft, /SECRET999|IN TRANSIT|SI0731199/i);
+  } finally {
+    if (prevAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropic;
+    if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+    if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevProvider !== undefined) process.env.AI_PROVIDER = prevProvider;
+  }
 });
 
 

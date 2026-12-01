@@ -809,6 +809,14 @@ export default function SupportAiKnowledgeView({
                 className="h-8 rounded-lg border border-input bg-background px-3 text-xs text-foreground font-mono"
               />
             </label>
+            <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 space-y-0.5">
+              <strong className="font-bold uppercase tracking-wider text-[10px] block">
+                Locked Hard Rule (Always-On · Cannot Be Disabled): Order Status &amp; Repeat Phone-Match Verification
+              </strong>
+              <p className="leading-relaxed">
+                When an order status is fetched, the order&apos;s 10-digit phone number attaches to the customer profile. On every repeat order-status request (same or new ticket), Satmi AI verifies that the requested order has the <strong>exact same associated phone number</strong>: if it matches, AI immediately provides the accurate live status; if it does not match (or cannot be verified), AI discloses zero order details and immediately escalates to a human agent (<code className="font-mono">phone_mismatch_verification</code>).
+              </p>
+            </div>
             <label className="grid gap-1 text-xs font-semibold text-muted-foreground">
               <span>Satmi AI Brand Persona &amp; Grounding Instructions</span>
               <textarea
