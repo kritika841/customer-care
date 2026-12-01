@@ -29,6 +29,37 @@ export type AiTokenTraceDetails = {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   uncachedInputTokens?: number;
+  ragPipeline?: {
+    embeddingModel?: string;
+    embeddingTokens?: number;
+    retrievalQuery?: string;
+    extractedHints?: {
+      orderCodes?: string[];
+      phones?: string[];
+    };
+    topRrfScore?: number;
+    topVectorSimilarity?: number;
+    topLexicalScore?: number;
+    hasStrongKnowledgeMatch?: boolean;
+    hasVipOrder?: boolean;
+    highestOrderTotal?: number;
+    phoneMismatchDetected?: boolean;
+    phoneMismatchReason?: string;
+    customer360?: {
+      totalOrders: number;
+      totalSpend: number;
+      deliveredOrders: number;
+      rtoOrders: number;
+      codOrders: number;
+      prepaidOrders: number;
+      pastTicketsCount: number;
+    };
+    compactionThreshold?: number;
+    totalMessagesInThread?: number;
+    summaryExcerpt?: string;
+    confidenceThreshold?: number;
+    operatingMode?: string;
+  };
   contextBreakdown?: {
     systemPromptTokens: number;
     adminMemoryTokens: number;

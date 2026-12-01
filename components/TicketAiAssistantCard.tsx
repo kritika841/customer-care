@@ -102,7 +102,6 @@ export default function TicketAiAssistantCard({
   const [summaryOpen, setSummaryOpen] = useState<boolean>(false);
   const [tokenLogOpen, setTokenLogOpen] = useState<boolean>(false);
   const [stripHidden, setStripHidden] = useState<boolean>(false);
-  const [showEmbeddingRows, setShowEmbeddingRows] = useState<boolean>(false);
   const [inspectLogId, setInspectLogId] = useState<string | null>(null);
   const [adminRawAnswer, setAdminRawAnswer] = useState<string>("");
   const [saveToMemory, setSaveToMemory] = useState<boolean>(isAdmin);
@@ -132,24 +131,6 @@ export default function TicketAiAssistantCard({
   }, [anyDrawerOpen, inspectLogId]);
 
   const decisionTokenLogs = chatTokenLogs.filter((l) => l.operationType !== "embedding");
-  const embeddingTokenLogs = chatTokenLogs.filter((l) => l.operationType === "embedding");
-  const visibleTokenLogs =
-    showEmbeddingRows || decisionTokenLogs.length === 0 ? chatTokenLogs : decisionTokenLogs;
-
-  const friendlyOp = (op: string) => {
-    const map: Record<string, string> = {
-      triage: "Auto-Draft Reply",
-      paraphrase: "Crafted Reply",
-      decline_learning: "Memory Update",
-      memory_command: "Admin Memory Edit",
-      admin_rephrase: "Escalation Reply",
-      compaction: "Thread Summary",
-      domain_scan: "Domain Scan",
-      simulate: "Simulator Test",
-      embedding: "Search Embedding",
-    };
-    return map[op] || op.replaceAll("_", " ");
-  };
 
   const pinnedFacts: {
     orderCodes?: string[];
@@ -637,17 +618,6 @@ export default function TicketAiAssistantCard({
                   </span>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                  {embeddingTokenLogs.length > 0 && decisionTokenLogs.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowEmbeddingRows((v) => !v)}
-                      className="rounded-full border border-border bg-card px-2 py-0.5 text-[10px] font-medium text-muted-foreground hover:text-foreground transition cursor-pointer"
-                    >
-                      {showEmbeddingRows
-                        ? "Hide internal search calls"
-                        : `+ ${embeddingTokenLogs.length} internal search`}
-                    </button>
-                  )}
                   {chatTokenLogs.length > 0 && (
                     <button
                       type="button"
@@ -682,7 +652,7 @@ export default function TicketAiAssistantCard({
                   <table className="w-full min-w-[640px] text-left text-[11px] border-collapse">
                     <thead className="bg-muted/50 text-[10px] uppercase text-muted-foreground border-b border-border sticky top-0">
                       <tr>
-                        <th className="px-2.5 py-1.5">AI Decision</th>
+                        <th className="px-2.5 py-1.5">Request</th>
                         <th className="px-2.5 py-1.5">Context Fed / Reasoning</th>
                         <th className="px-2.5 py-1.5">Model</th>
                         <th className="px-2.5 py-1.5 text-right">In / Out</th>
@@ -692,7 +662,7 @@ export default function TicketAiAssistantCard({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-border font-mono">
-                      {visibleTokenLogs.map((log) => {
+                      {chatTokenLogs.map((log) => {
                         const cb = log.details?.contextBreakdown;
                         const thought = log.details?.thinking?.reasoning;
                         return (
@@ -701,8 +671,13 @@ export default function TicketAiAssistantCard({
                             onClick={() => setInspectLogId(log.id)}
                             className="hover:bg-muted/25 cursor-pointer"
                           >
-                            <td className="px-2.5 py-1.5 font-sans font-medium text-foreground whitespace-nowrap">
-                              {friendlyOp(log.operationType)}
+                            <td className="px-2.5 py-1.5 font-mono font-medium text-foreground whitespace-nowrap">
+                              {log.operationType}
+                              {log.messageId ? (
+                                <span className="ml-1 font-sans text-[10px] text-muted-foreground">
+                                  (linked msg)
+                                </span>
+                              ) : null}
                             </td>
                             <td className="px-2.5 py-1.5 font-sans text-[10px] text-muted-foreground max-w-[260px]">
                               {cb ? (
@@ -714,7 +689,7 @@ export default function TicketAiAssistantCard({
                               {thought ? (
                                 <span className="block truncate text-foreground/80">{thought}</span>
                               ) : (
-                                !cb && <span>Click to view decision process</span>
+                                !cb && <span>Click to view full RAG trace</span>
                               )}
                             </td>
                             <td className="px-2.5 py-1.5 text-muted-foreground whitespace-nowrap">

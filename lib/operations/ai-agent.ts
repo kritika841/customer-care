@@ -1736,6 +1736,39 @@ Return JSON with fields:
   const latestMessageTokens = estimateTokenCount(sanitizedLatestMessage);
 
   const trace: AiTokenTraceDetails = {
+    ragPipeline: {
+      embeddingModel: storeContext.embeddingModel,
+      embeddingTokens: storeContext.embeddingUsage.totalTokens,
+      retrievalQuery: storeContext.query.slice(0, 400),
+      extractedHints: {
+        orderCodes: storeContext.extractedHints.orderCodes,
+        phones: storeContext.extractedHints.phones,
+      },
+      topRrfScore: Number(storeContext.topRrfScore.toFixed(4)),
+      topVectorSimilarity: Number(storeContext.topVectorSimilarity.toFixed(4)),
+      topLexicalScore: Number(storeContext.topLexicalScore.toFixed(4)),
+      hasStrongKnowledgeMatch: storeContext.hasStrongKnowledgeMatch,
+      hasVipOrder: storeContext.hasVipOrder,
+      highestOrderTotal: storeContext.highestOrderTotal,
+      phoneMismatchDetected: storeContext.phoneMismatchDetected,
+      phoneMismatchReason: storeContext.phoneMismatchReason || undefined,
+      customer360: {
+        totalOrders: storeContext.customer360.totalOrders,
+        totalSpend: storeContext.customer360.totalSpend,
+        deliveredOrders: storeContext.customer360.deliveredOrders,
+        rtoOrders: storeContext.customer360.rtoOrders,
+        codOrders: storeContext.customer360.codOrders,
+        prepaidOrders: storeContext.customer360.prepaidOrders,
+        pastTicketsCount: storeContext.customer360.pastTicketsCount,
+      },
+      compactionThreshold: compactedContext.compactionThreshold,
+      totalMessagesInThread: compactedContext.totalMessages,
+      summaryExcerpt: compactedContext.summaryText
+        ? compactedContext.summaryText.slice(0, 600)
+        : undefined,
+      confidenceThreshold: settings.autoReplyConfidenceThreshold,
+      operatingMode: settings.operatingMode,
+    },
     contextBreakdown: {
       systemPromptTokens,
       adminMemoryTokens,

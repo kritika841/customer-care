@@ -758,10 +758,11 @@ test("5. Token Spend observability, 1-click Order Tracking modal, and Customer 3
   await page.getByRole("button", { name: /Full Context & Thinking Breakdown/i }).click();
   const breakdownModal = page.getByTestId("token-breakdown-modal");
   await expect(breakdownModal).toBeVisible();
-  await expect(breakdownModal).toContainText(/Step 1.*What Information Was Fed to AI/i);
-  await expect(breakdownModal).toContainText(/Step 2.*How the AI Thought/i);
-  await expect(breakdownModal).toContainText(/Step 3.*Answer \/ Action AI Produced/i);
-  await expect(breakdownModal).toContainText(/Step 4.*Tokens Consumed/i);
+  await expect(breakdownModal).toContainText(/Stage 1.*Query Input.*Hybrid RAG Retrieval/i);
+  await expect(breakdownModal).toContainText(/Prompt Context Assembly & Token Allocation/i);
+  await expect(breakdownModal).toContainText(/LLM Reasoning, Guardrails & Decision Conclusion/i);
+  await expect(breakdownModal).toContainText(/Admin AI Memory Fed \(RAG/i);
+  await expect(breakdownModal).toContainText(/Store Knowledge Fed \(RAG/i);
   await breakdownModal.getByRole("button", { name: "Close token breakdown modal" }).first().click();
   await expect(breakdownModal).toHaveCount(0);
 
