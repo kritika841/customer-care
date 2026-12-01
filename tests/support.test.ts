@@ -28,6 +28,13 @@ const { verifyMetaSignature } = await import("../lib/operations/meta");
 const { estimateAiCostUsd } = await import("../lib/operations/ai-provider");
 const { formatTokensCompact, formatCostUsd, formatCostInr } = await import("../lib/support-ui");
 const {
+  deriveShippingAggregator,
+  normalizeCourierLabel,
+  sanitizeSpreadsheetCell,
+  buildDelayedOrdersCsv,
+  buildDelayedOrdersXlsx,
+} = await import("../lib/operations/delayed-orders");
+const {
   slaMinutesForPriority,
   computeSlaDueAt,
   expandOrderCodeVariants,
@@ -1561,6 +1568,90 @@ test("Paraphrase decline response polishes grammar/tone and evaluateQueryWithSto
     if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
     if (prevProvider !== undefined) process.env.AI_PROVIDER = prevProvider;
   }
+});
+
+test("Delayed orders aggregator detection, CSV formula neutralization, and multi-sheet XLSX export", () => {
+  assert.equal(
+    deriveShippingAggregator(
+      "xpressbees",
+      "153793960180506",
+      "https://www.velocityshipping.in/track/153793960180506",
+      "{}",
+    ),
+    "Velocity Shipping",
+  );
+  assert.equal(
+    deriveShippingAggregator("shadowfax", "SF4597304130VEY", "", "{}"),
+    "Velocity Shipping",
+  );
+  assert.equal(
+    deriveShippingAggregator("Delhivery DS 500gm", "39598626995812", "", "{}"),
+    "Shiprocket",
+  );
+
+  assert.equal(normalizeCourierLabel("Delhivery DS 500gm"), "Delhivery");
+  assert.equal(normalizeCourierLabel("Shadowfax DS 1kg"), "Shadowfax");
+  assert.equal(normalizeCourierLabel("xpressbees"), "Xpressbees");
+  assert.equal(normalizeCourierLabel("DTDC Surface"), "DTDC");
+  assert.equal(normalizeCourierLabel("ekart"), "Ekart");
+
+  // Formula-injection neutralization
+  assert.equal(sanitizeSpreadsheetCell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+  assert.equal(sanitizeSpreadsheetCell("+919876543210"), "'+919876543210");
+  assert.equal(sanitizeSpreadsheetCell("SI0731124"), "SI0731124");
+
+  const sampleRow = {
+    id: 1700001,
+    orderCode: "SI0731124",
+    awb: "153793960180506",
+    aggregator: "Velocity Shipping",
+    courier: "Xpressbees",
+    rawCourier: "xpressbees",
+    status: "IN TRANSIT",
+    shippedAt: "2026-11-20T09:27:06+05:30",
+    shippedDateSource: "shipped_at" as const,
+    orderDate: "2026-11-19T11:11:15+05:30",
+    lastUpdatedAt: "2026-11-27T14:28:51+05:30",
+    daysSinceShipped: 11,
+    customerName: "=EvilName",
+    customerPhone: "9876543210",
+    customerEmail: "buyer@example.com",
+    customerCity: "Pune",
+    customerState: "Maharashtra",
+    paymentMethod: "COD",
+    total: 1049,
+    ndrReason: "Address Incomplete",
+    ndrAttempts: 2,
+    delayReason: "",
+    trackingUrl: "https://www.velocityshipping.in/track/153793960180506",
+    itemsSummary: "Satmi Festive Kurta (M) ×2",
+    ticketCount: 1,
+    latestTicketId: "t_1",
+    latestTicketNumber: 42,
+    latestTicketStatus: "open",
+    latestTicketSubject: "Where is my order?",
+    escalationNote: "Shipped 11 days ago — still IN TRANSIT.",
+  };
+
+  const csv = buildDelayedOrdersCsv([sampleRow]);
+  assert.ok(csv.startsWith("\uFEFFOrder ID,AWB Number,Aggregator"), "CSV must start with UTF-8 BOM & headers");
+  assert.match(csv, /SI0731124,153793960180506,Velocity Shipping/);
+  assert.match(csv, /'=EvilName/, "CSV must neutralize leading '=' formula injection");
+
+  const xlsx = buildDelayedOrdersXlsx([sampleRow], {
+    minDays: 7,
+    aggregator: "Velocity Shipping",
+    exportedBy: "Kritika Singh",
+  });
+  assert.ok(Buffer.isBuffer(xlsx));
+  assert.equal(xlsx[0], 0x50); // 'P'
+  assert.equal(xlsx[1], 0x4b); // 'K'
+  assert.equal(xlsx[2], 0x03);
+  assert.equal(xlsx[3], 0x04);
+  const rawStr = xlsx.toString("latin1");
+  assert.ok(rawStr.includes("xl/workbook.xml"));
+  assert.ok(rawStr.includes("xl/worksheets/sheet1.xml"));
+  assert.ok(rawStr.includes("xl/worksheets/sheet2.xml"));
 });
 
 

@@ -48,10 +48,14 @@ const AGENT_USER = {
 const CSAT_TICKET_ID = `t_qae2e_csat_${SUFFIX}`;
 const CSAT_TOKEN = `qacsat${SUFFIX}${randomUUID().replace(/-/g, "").slice(0, 8)}`;
 const BULK_TICKET_ID = `t_qae2e_bulk_${SUFFIX}`;
+const DELAY_TICKET_ID = `t_qae2e_delay_${SUFFIX}`;
 const QA_ORDER_CODE = `SATMI-E2E-${SUFFIX.toUpperCase()}`;
 const QA_AWB = `AWBE2E${SUFFIX.toUpperCase()}`;
+const DELAY_ORDER_CODE = `DELAY-E2E-${SUFFIX.toUpperCase()}`;
+const DELAY_AWB = `15379396${SUFFIX.slice(0, 6).toUpperCase()}`;
 
 let seededOrderId: number | null = null;
+let seededDelayOrderId: number | null = null;
 let originalSettings: Record<string, unknown> | null = null;
 const cleanupEmails: string[] = [];
 
@@ -195,13 +199,71 @@ test.beforeAll(async () => {
       )
       .bind(randomUUID(), BULK_TICKET_ID)
       .run();
+
+    // Seed a 10-day-old undelivered Velocity Shipping order + linked delay customer query
+    const syntheticDelayOrderId = 992002;
+    const tenDaysAgoIso = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    await db
+      .prepare(
+        `INSERT INTO orders (
+           id, channel_order_id, channel_id, channel_name, customer_name,
+           customer_email, customer_phone, customer_city, customer_state,
+           order_date, created_at, updated_at, shipped_at, delivered_at,
+           status, payment_method, payment_status, total, awb, courier,
+           ndr_reason, ndr_attempts, products_json, raw_json, synced_at
+         ) VALUES (?, ?, 1, 'Shopify', 'Kavya Delay E2E', ?, '9876540000', 'Jaipur', 'Rajasthan',
+           ?, ?, ?, ?, '', 'ATTEMPTED DELIVERY', 'COD', 'pending', 1599.00, ?, 'xpressbees',
+           'Address not found', 2, '[{"name":"Satmi Anarkali Set","quantity":1}]', ?, ?)
+         ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, shipped_at = EXCLUDED.shipped_at, delivered_at = ''`,
+      )
+      .bind(
+        syntheticDelayOrderId,
+        DELAY_ORDER_CODE,
+        `kavya.delay.${SUFFIX}@example.com`,
+        tenDaysAgoIso,
+        tenDaysAgoIso,
+        nowIso,
+        tenDaysAgoIso,
+        DELAY_AWB,
+        JSON.stringify({
+          shopify_tracking_url: `https://www.velocityshipping.in/track/${DELAY_AWB}`,
+        }),
+        nowIso,
+      )
+      .run();
+    seededDelayOrderId = syntheticDelayOrderId;
+
+    await db
+      .prepare(
+        `INSERT INTO support_tickets (
+           id, mailbox, gmail_thread_id, subject, customer_email, customer_name,
+           channel, status, priority, version, order_id, assignee_id
+         ) VALUES (?, 'kritika@satmi.in', ?, ?, ?, 'Kavya Delay E2E', 'email', 'open', 'high', 1, ?, ?)`,
+      )
+      .bind(
+        DELAY_TICKET_ID,
+        `qae2e-delay-${SUFFIX}`,
+        `Order not received after 10 days ${SUFFIX}`,
+        `kavya.delay.${SUFFIX}@example.com`,
+        syntheticDelayOrderId,
+        AGENT_USER.id,
+      )
+      .run();
+
+    await db
+      .prepare(
+        `INSERT INTO support_messages (id, ticket_id, direction, sender, recipients, body, delivery_status, created_by)
+         VALUES (?, ?, 'inbound', 'Kavya Delay E2E', 'kritika@satmi.in', 'It has been 10 days since my order shipped and I still have not received it.', 'received', 'system')`,
+      )
+      .bind(randomUUID(), DELAY_TICKET_ID)
+      .run();
   });
 });
 
 test.afterAll(async () => {
   await withRequestDatabase(async () => {
     const db = await operationsDb();
-    for (const tid of [CSAT_TICKET_ID, BULK_TICKET_ID]) {
+    for (const tid of [CSAT_TICKET_ID, BULK_TICKET_ID, DELAY_TICKET_ID]) {
       await db.prepare("DELETE FROM support_events WHERE ticket_id = ?").bind(tid).run().catch(() => null);
       await db.prepare("DELETE FROM support_messages WHERE ticket_id = ?").bind(tid).run().catch(() => null);
       await db.prepare("DELETE FROM support_tickets WHERE id = ?").bind(tid).run().catch(() => null);
@@ -213,6 +275,9 @@ test.afterAll(async () => {
     await db.prepare("DELETE FROM support_reply_templates WHERE name LIKE ?").bind(`%${SUFFIX}%`).run().catch(() => null);
     if (seededOrderId) {
       await db.prepare("DELETE FROM orders WHERE id = ?").bind(seededOrderId).run().catch(() => null);
+    }
+    if (seededDelayOrderId) {
+      await db.prepare("DELETE FROM orders WHERE id = ?").bind(seededDelayOrderId).run().catch(() => null);
     }
     for (const em of cleanupEmails) {
       await db.prepare("DELETE FROM support_agents WHERE LOWER(email) = LOWER(?)").bind(em).run().catch(() => null);
@@ -619,6 +684,47 @@ test.describe("Full-Dashboard QA E2E Verification Suite", () => {
     await page.getByRole("button", { name: "Open navigation menu" }).click();
     await page.getByRole("button", { name: /^Insights$/i }).click();
     await expect(page.getByRole("heading", { name: "Support Insights" })).toBeVisible({ timeout: 15_000 });
+
+    guards.assertZeroErrors();
+  });
+
+  test("8. Delivery Delays view (?view=delays): 7+ day undelivered shipments, XLSX/CSV aggregator export & delay queries", async ({ page }) => {
+    const guards = attachStrictPageGuards(page);
+    await signIn(page, ADMIN_USER.email);
+
+    // Navigate via sidebar to Delivery Delays
+    await page.getByRole("navigation", { name: "Main navigation" }).getByRole("button", { name: /Delivery Delays/i }).click();
+    const view = page.getByTestId("delayed-orders-view");
+    await expect(view).toBeVisible({ timeout: 15_000 });
+    await expect(page).toHaveURL(/view=delays/);
+
+    // Filter search to our 10-day-old seeded order
+    await view.getByLabel("Search delayed orders and queries").fill(DELAY_ORDER_CODE);
+    await expect(view.getByText(DELAY_ORDER_CODE)).toBeVisible({ timeout: 15_000 });
+    await expect(view.getByText(DELAY_AWB)).toBeVisible();
+    await expect(view.getByText("Velocity Shipping").first()).toBeVisible();
+
+    // Select checkbox and download real .xlsx and .csv aggregator escalation sheets
+    await view.getByRole("checkbox", { name: `Select order ${DELAY_ORDER_CODE}` }).check();
+    await expect(view.getByText(/1 delayed order\(s\) selected/i)).toBeVisible();
+
+    const [xlsxDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      view.getByTestId("export-delayed-xlsx-btn").click(),
+    ]);
+    expect(xlsxDownload.suggestedFilename()).toMatch(/^satmi-delayed-orders-.*\.xlsx$/);
+
+    const [csvDownload] = await Promise.all([
+      page.waitForEvent("download"),
+      view.getByTestId("export-delayed-csv-btn").click(),
+    ]);
+    expect(csvDownload.suggestedFilename()).toMatch(/^satmi-delayed-orders-.*\.csv$/);
+
+    // Switch to Order Delay Queries (Tickets) tab and open linked ticket
+    await view.getByRole("tab", { name: /Order Delay Queries/i }).click();
+    await expect(view.getByText(`Order not received after 10 days ${SUFFIX}`)).toBeVisible({ timeout: 10_000 });
+    await view.getByRole("button", { name: /Open Ticket/i }).first().click();
+    await expect(page.getByText("Customer Information")).toBeVisible({ timeout: 15_000 });
 
     guards.assertZeroErrors();
   });

@@ -26,10 +26,12 @@ import {
   listKnowledgeDocuments,
   repairKnowledgeChunkEmbeddings,
   syncRecentShopifyFulfillmentsToOrders,
+  syncShopifyFulfillmentsWindow,
   syncStoreKnowledgeToRag,
   upsertKnowledgeDocument,
   type KnowledgeCategory,
 } from "../../../lib/operations/rag";
+import { getDelayedOrdersReport } from "../../../lib/operations/delayed-orders";
 import {
   autoDraftPendingInboundTickets,
   getAiSettings,
@@ -96,6 +98,25 @@ async function GETHandler(r: Request) {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
       const days = Number(url.searchParams.get("days") || 14);
       return Response.json(await supportInsights(days));
+    }
+    if (mode === "delayed_orders") {
+      const minDays = Number(url.searchParams.get("minDays") || 7);
+      const lookbackParam = url.searchParams.get("lookbackDays");
+      const lookbackDays =
+        lookbackParam === "0" || lookbackParam === "all"
+          ? 0
+          : Number(lookbackParam || 60);
+      const report = await getDelayedOrdersReport(u, {
+        minDays,
+        lookbackDays,
+        aggregator: url.searchParams.get("aggregator") || "all",
+        courier: url.searchParams.get("courier") || "all",
+        status: url.searchParams.get("status") || "all",
+        includeRtoAndLost: url.searchParams.get("includeRtoAndLost") === "1",
+        onlyWithTicket: url.searchParams.get("onlyWithTicket") === "1",
+        search: url.searchParams.get("q") || "",
+      });
+      return Response.json({ ok: true, ...report });
     }
     if (mode === "token_usage") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
@@ -705,6 +726,25 @@ async function POSTHandler(r: Request) {
       return Response.json({
         ok: true,
         notice: "AI escalation alert dismissed.",
+      });
+    }
+
+    if (b.action === "sync_delayed_orders") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const lookbackDays = Math.max(7, Math.min(180, Number(b.lookbackDays || 45)));
+      const maxPages = Math.max(1, Math.min(30, Number(b.maxPages || 20)));
+      const [shopifyRes, linked] = await Promise.all([
+        syncShopifyFulfillmentsWindow(lookbackDays, maxPages),
+        autoLinkTicketsToOrders(150).catch(() => ({ scanned: 0, linked: 0 })),
+      ]);
+      return Response.json({
+        ok: true,
+        ...shopifyRes,
+        ticketsLinked: linked.linked,
+        notice:
+          shopifyRes.fetched > 0
+            ? `Synced ${shopifyRes.fetched} Shopify fulfillments (${shopifyRes.updated} orders updated, ${shopifyRes.shippedDatesFilled} shipped dates filled, ${shopifyRes.deliveredMarked} marked delivered${linked.linked ? `, ${linked.linked} ticket(s) linked` : ""}).`
+            : "Shopify fulfillment sync completed (no new fulfillment updates found).",
       });
     }
 

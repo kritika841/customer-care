@@ -14,7 +14,7 @@ export default function SupportDashboard({
   userEmail: string;
   userRole: string;
   isAdmin: boolean;
-  initialView?: "tickets" | "queue" | "ai" | "insights" | "settings" | "logs";
+  initialView?: "tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs";
   initialQuery?: string;
 }) {
   return (

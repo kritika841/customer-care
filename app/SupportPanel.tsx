@@ -51,6 +51,7 @@ import TokenBreakdownModal, { type InspectableTokenLog } from "../components/Tok
 import SupportErrorBoundary from "../components/SupportErrorBoundary";
 import SupportLogsView from "../components/SupportLogsView";
 import SupportSettingsView from "../components/SupportSettingsView";
+import DelayedOrdersView from "../components/DelayedOrdersView";
 import { SupportModals } from "../components/SupportModals";
 import { Button } from "../components/ui/button";
 import { useEntryDialog } from "./Modal";
@@ -102,7 +103,7 @@ export default function SupportPanel({
   userLabel?: string;
   userEmail?: string;
   userRole?: string;
-  initialView?: "tickets" | "queue" | "ai" | "insights" | "settings" | "logs";
+  initialView?: "tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs";
   initialQuery?: string;
 }) {
   const [data, setData] = useState<Data>(empty);
@@ -159,7 +160,7 @@ export default function SupportPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "ai" | "insights" | "settings" | "logs">(initialView);
+  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs">(initialView);
   const [listLayout, setListLayout] = useState<"grid" | "list">("list");
   const [selectedTickets, setSelectedTickets] = useState<string[]>([]);
   const [bulkAssignee, setBulkAssignee] = useState("");
@@ -435,7 +436,7 @@ export default function SupportPanel({
   }
 
   const selectView = useCallback(
-    (next: "tickets" | "queue" | "ai" | "insights" | "settings" | "logs") => {
+    (next: "tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs") => {
       setViewMode(next);
       if (next === "tickets") {
         setQueue("all");
@@ -445,6 +446,8 @@ export default function SupportPanel({
         setQueue("human_queue");
         setChannelFilter("all");
         setPage(1);
+        setSelected("");
+      } else if (next === "delays") {
         setSelected("");
       }
       if (typeof window !== "undefined") {
@@ -818,6 +821,12 @@ export default function SupportPanel({
       key: "ai_human_action",
       label: "Human Action / Callbacks",
       count: Number(data.summary.ai_human_action) || undefined,
+      tone: "amber",
+    },
+    {
+      key: "delivery_delays",
+      label: "Delivery Delays",
+      count: Number(data.summary.delayed_shipments) || undefined,
       tone: "amber",
     },
     { key: "resolved", label: "Resolved", count: Number(data.summary.resolved) || undefined, tone: "" },
@@ -1239,6 +1248,7 @@ export default function SupportPanel({
         nomenclature={{ singular: ticketSingular, plural: ticketPlural }}
         openCount={Number(data.summary.open || 0)}
         humanQueueCount={Number(data.summary.human_queue ?? data.summary.ai_needs_admin ?? 0)}
+        delayedOrdersCount={Number(data.summary.delayed_shipments || 0)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectView={(next) => {
@@ -1410,6 +1420,18 @@ export default function SupportPanel({
                   )
                 }
                 onTrackOrder={(target) => setTrackingTarget(target)}
+              />
+            </SupportErrorBoundary>
+          ) : viewMode === "delays" ? (
+            <SupportErrorBoundary fallbackTitle="Delivery Delays view failed to render">
+              <DelayedOrdersView
+                canManage={canManage}
+                onOpenTicket={(ticketId) => {
+                  selectView("tickets");
+                  openTicket(ticketId);
+                }}
+                onTrackOrder={(target) => setTrackingTarget(target)}
+                onRefreshDashboard={() => void load()}
               />
             </SupportErrorBoundary>
           ) : viewMode === "ai" && canManage ? (

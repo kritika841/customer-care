@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Inbox,
   MessageSquareWarning,
+  PackageX,
   Settings,
   Sparkles,
   Users,
@@ -19,6 +20,7 @@ import {
 export type SidebarNavSection =
   | "tickets"
   | "queue"
+  | "delays"
   | "ai"
   | "insights"
   | "settings"
@@ -37,6 +39,7 @@ export default function SupportSidebar({
   nomenclature = { singular: "Ticket", plural: "Tickets" },
   openCount = 0,
   humanQueueCount = 0,
+  delayedOrdersCount = 0,
   mobileOpen = false,
   onCloseMobile,
   onSelectView,
@@ -47,9 +50,10 @@ export default function SupportSidebar({
   nomenclature?: TicketNomenclature;
   openCount?: number;
   humanQueueCount?: number;
+  delayedOrdersCount?: number;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
-  onSelectView?: (view: "tickets" | "queue" | "ai" | "insights" | "settings" | "logs") => void;
+  onSelectView?: (view: "tickets" | "queue" | "delays" | "ai" | "insights" | "settings" | "logs") => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const pluralLabel = nomenclature.plural.trim() || "Tickets";
@@ -78,6 +82,15 @@ export default function SupportSidebar({
       href: "/?view=queue",
       icon: <MessageSquareWarning size={17} className="shrink-0" />,
       badge: humanQueueCount > 0 ? humanQueueCount : undefined,
+      badgeTone: "amber",
+      show: true,
+    },
+    {
+      key: "delays",
+      label: "Delivery Delays",
+      href: "/?view=delays",
+      icon: <PackageX size={17} className="shrink-0" />,
+      badge: delayedOrdersCount > 0 ? delayedOrdersCount : undefined,
       badgeTone: "amber",
       show: true,
     },
@@ -259,7 +272,14 @@ export default function SupportSidebar({
                     title={isCollapsed ? item.label : undefined}
                     onClick={() => {
                       onSelectView(
-                        item.key as "tickets" | "queue" | "ai" | "insights" | "settings" | "logs",
+                        item.key as
+                          | "tickets"
+                          | "queue"
+                          | "delays"
+                          | "ai"
+                          | "insights"
+                          | "settings"
+                          | "logs",
                       );
                       onCloseMobile?.();
                     }}

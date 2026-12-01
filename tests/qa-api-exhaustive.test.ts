@@ -9,6 +9,7 @@ import {
   type DashboardUser,
 } from "../lib/auth/session";
 import { GET as supportGET, POST as supportPOST } from "../app/api/support/route";
+import { GET as delayedExportGET } from "../app/api/support/delayed-orders/export/route";
 import { GET as attachmentGET } from "../app/api/support/attachment/route";
 import { GET as csatGET, POST as csatPOST } from "../app/api/support/csat/route";
 import { GET as streamGET } from "../app/api/support/stream/route";
@@ -1618,6 +1619,214 @@ test("Exhaustive QA Suite: All 14 API Routes, All Modes/Actions, RBAC Matrix & R
         }),
       );
       assert.equal(okWebhook.status, 200);
+    });
+
+    await t.test("8. Delayed Orders 7+ day report, delivery_delays queue & XLSX/CSV aggregator export", async () => {
+      const delayedOrderId = 995101;
+      const freshOrderId = 995102;
+      const deliveredOrderId = 995103;
+      const delayTicketId = `t_qa_delay_${suffix}`;
+      createdTicketIds.push(delayTicketId);
+
+      const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000).toISOString();
+      const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000).toISOString();
+      const twelveDaysAgo = new Date(Date.now() - 12 * 86_400_000).toISOString();
+      const nowIso = new Date().toISOString();
+
+      await withRequestDatabase(async () => {
+        const db = await operationsDb();
+        // 1. 10-day-old undelivered Velocity Shipping order (MUST appear)
+        await db
+          .prepare(
+            `INSERT INTO orders (
+               id, channel_order_id, channel_id, channel_name, customer_name,
+               customer_email, customer_phone, customer_city, customer_state,
+               order_date, created_at, updated_at, shipped_at, delivered_at,
+               status, payment_method, payment_status, total, awb, courier,
+               ndr_reason, ndr_attempts, products_json, raw_json, synced_at
+             ) VALUES (?, ?, 1, 'Shopify', 'Rohan Delay QA', ?, '9876511111', 'Jaipur', 'Rajasthan',
+               ?, ?, ?, ?, '', 'ATTEMPTED DELIVERY', 'COD', 'pending', 1299.00, ?, 'xpressbees',
+               'Customer not reachable', 2, '[{"name":"Satmi Silk Kurta","quantity":1}]', ?, ?)
+             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, shipped_at = EXCLUDED.shipped_at, delivered_at = ''`,
+          )
+          .bind(
+            delayedOrderId,
+            `DELAY-QA-${suffix.toUpperCase()}`,
+            `rohan.delay.${suffix}@example.com`,
+            tenDaysAgo,
+            tenDaysAgo,
+            nowIso,
+            tenDaysAgo,
+            `15379396${suffix.slice(0, 6)}`,
+            JSON.stringify({
+              shopify_tracking_url: `https://www.velocityshipping.in/track/15379396${suffix.slice(0, 6)}`,
+            }),
+            nowIso,
+          )
+          .run();
+
+        // 2. 2-day-old in-transit order (MUST NOT appear under minDays=7)
+        await db
+          .prepare(
+            `INSERT INTO orders (
+               id, channel_order_id, channel_id, channel_name, customer_name,
+               customer_email, customer_phone, customer_city, customer_state,
+               order_date, created_at, updated_at, shipped_at, delivered_at,
+               status, payment_method, payment_status, total, awb, courier,
+               products_json, raw_json, synced_at
+             ) VALUES (?, ?, 1, 'Shopify', 'Fresh Order QA', ?, '9876522222', 'Delhi', 'Delhi',
+               ?, ?, ?, ?, '', 'IN TRANSIT', 'Prepaid', 'paid', 899.00, ?, 'delhivery', '[]', '{}', ?)
+             ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, shipped_at = EXCLUDED.shipped_at`,
+          )
+          .bind(
+            freshOrderId,
+            `FRESH-QA-${suffix.toUpperCase()}`,
+            `fresh.${suffix}@example.com`,
+            twoDaysAgo,
+            twoDaysAgo,
+            nowIso,
+            twoDaysAgo,
+            `53771613${suffix.slice(0, 6)}`,
+            nowIso,
+          )
+          .run();
+
+        // 3. 12-day-old DELIVERED order (MUST NOT appear)
+        await db
+          .prepare(
+            `INSERT INTO orders (
+               id, channel_order_id, channel_id, channel_name, customer_name,
+               customer_email, customer_phone, customer_city, customer_state,
+               order_date, created_at, updated_at, shipped_at, delivered_at,
+               status, payment_method, payment_status, total, awb, courier,
+               products_json, raw_json, synced_at
+             ) VALUES (?, ?, 1, 'Shopify', 'Delivered QA', ?, '9876533333', 'Mumbai', 'Maharashtra',
+               ?, ?, ?, ?, ?, 'DELIVERED', 'Prepaid', 'paid', 1499.00, ?, 'xpressbees', '[]', '{}', ?)
+             ON CONFLICT (id) DO UPDATE SET status = 'DELIVERED', delivered_at = EXCLUDED.delivered_at`,
+          )
+          .bind(
+            deliveredOrderId,
+            `DELIV-QA-${suffix.toUpperCase()}`,
+            `deliv.${suffix}@example.com`,
+            twelveDaysAgo,
+            twelveDaysAgo,
+            nowIso,
+            twelveDaysAgo,
+            twoDaysAgo,
+            `15379399${suffix.slice(0, 6)}`,
+            nowIso,
+          )
+          .run();
+
+        // 4. Linked delay-query customer ticket
+        await db
+          .prepare(
+            `INSERT INTO support_tickets (
+               id, mailbox, gmail_thread_id, subject, customer_email, customer_name,
+               channel, status, priority, version, order_id, assignee_id
+             ) VALUES (?, 'kritika@satmi.in', ?, ?, ?, 'Rohan Delay QA', 'email', 'open', 'high', 1, ?, ?)`,
+          )
+          .bind(
+            delayTicketId,
+            `qa-delay-${suffix}`,
+            `Order not received after 10 days ${suffix}`,
+            `rohan.delay.${suffix}@example.com`,
+            delayedOrderId,
+            agentUser.id,
+          )
+          .run();
+
+        await db
+          .prepare(
+            `INSERT INTO support_messages (id, ticket_id, direction, sender, recipients, body, delivery_status, created_by)
+             VALUES (?, ?, 'inbound', 'Rohan Delay QA', 'kritika@satmi.in', 'My order has still not been delivered after 10 days!', 'received', 'system')`,
+          )
+          .bind(randomUUID(), delayTicketId)
+          .run();
+      });
+
+      try {
+        // Unauthenticated export -> 401
+        const unauthExport = await delayedExportGET(
+          req("/api/support/delayed-orders/export?format=xlsx&minDays=7"),
+        );
+        assert.equal(unauthExport.status, 401);
+
+        // GET mode=delayed_orders returns 10d delayed order, excludes 2d fresh & 12d delivered
+        const reportRes = await supportGET(
+          req(`/api/support?mode=delayed_orders&minDays=7&q=${encodeURIComponent(suffix.toUpperCase())}`, {
+            cookie: adminCookie,
+          }),
+        );
+        assert.equal(reportRes.status, 200);
+        const reportJson = (await reportRes.json()) as {
+          ok: boolean;
+          orders: Array<{ orderCode: string; aggregator: string; daysSinceShipped: number; latestTicketId: string | null }>;
+          delayTickets: Array<{ id: string; orderCode: string }>;
+        };
+        assert.equal(reportJson.ok, true);
+        const orderCodes = reportJson.orders.map((o) => o.orderCode);
+        assert.ok(orderCodes.includes(`DELAY-QA-${suffix.toUpperCase()}`), "10d undelivered order must appear");
+        assert.equal(orderCodes.includes(`FRESH-QA-${suffix.toUpperCase()}`), false, "2d order must be excluded");
+        assert.equal(orderCodes.includes(`DELIV-QA-${suffix.toUpperCase()}`), false, "Delivered order must be excluded");
+        const matchedOrd = reportJson.orders.find((o) => o.orderCode === `DELAY-QA-${suffix.toUpperCase()}`)!;
+        assert.equal(matchedOrd.aggregator, "Velocity Shipping");
+        assert.ok(matchedOrd.daysSinceShipped >= 9);
+        assert.equal(matchedOrd.latestTicketId, delayTicketId);
+        assert.ok(reportJson.delayTickets.some((tk) => tk.id === delayTicketId), "Delay query ticket must appear");
+
+        // GET queue=delivery_delays includes the delay ticket
+        const queueRes = await supportGET(
+          req(`/api/support?queue=delivery_delays&q=${encodeURIComponent(suffix)}`, {
+            cookie: adminCookie,
+          }),
+        );
+        assert.equal(queueRes.status, 200);
+        const queueJson = (await queueRes.json()) as { tickets: Array<{ id: string }> };
+        assert.ok(queueJson.tickets.some((tk) => tk.id === delayTicketId));
+
+        // XLSX export returns valid OOXML zip
+        const xlsxRes = await delayedExportGET(
+          req(
+            `/api/support/delayed-orders/export?format=xlsx&minDays=7&q=${encodeURIComponent(suffix.toUpperCase())}`,
+            { cookie: adminCookie },
+          ),
+        );
+        assert.equal(xlsxRes.status, 200);
+        assert.match(
+          xlsxRes.headers.get("content-type") || "",
+          /spreadsheetml\.sheet/i,
+        );
+        assert.match(
+          xlsxRes.headers.get("content-disposition") || "",
+          /satmi-delayed-orders-.*\.xlsx/i,
+        );
+        const xlsxBytes = new Uint8Array(await xlsxRes.arrayBuffer());
+        assert.equal(xlsxBytes[0], 0x50);
+        assert.equal(xlsxBytes[1], 0x4b);
+
+        // CSV export contains delayed order & excludes fresh/delivered
+        const csvRes = await delayedExportGET(
+          req(
+            `/api/support/delayed-orders/export?format=csv&minDays=7&q=${encodeURIComponent(suffix.toUpperCase())}`,
+            { cookie: adminCookie },
+          ),
+        );
+        assert.equal(csvRes.status, 200);
+        const csvText = await csvRes.text();
+        assert.match(csvText, new RegExp(`DELAY-QA-${suffix.toUpperCase()}`));
+        assert.doesNotMatch(csvText, new RegExp(`FRESH-QA-${suffix.toUpperCase()}`));
+        assert.doesNotMatch(csvText, new RegExp(`DELIV-QA-${suffix.toUpperCase()}`));
+      } finally {
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          await db.prepare("DELETE FROM support_messages WHERE ticket_id = ?").bind(delayTicketId).run().catch(() => null);
+          await db.prepare("DELETE FROM support_tickets WHERE id = ?").bind(delayTicketId).run().catch(() => null);
+          for (const oid of [delayedOrderId, freshOrderId, deliveredOrderId]) {
+            await db.prepare("DELETE FROM orders WHERE id = ?").bind(oid).run().catch(() => null);
+          }
+        });
+      }
     });
   } finally {
     // Thorough cleanup so zero QA artifacts remain in the database

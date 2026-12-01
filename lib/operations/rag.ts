@@ -1830,7 +1830,13 @@ function parseShopifyFulfillment(o: Record<string, unknown>) {
   const fulfillments = Array.isArray(o.fulfillments)
     ? (o.fulfillments as Array<Record<string, unknown>>)
     : [];
-  const latestFul = fulfillments[fulfillments.length - 1] || {};
+  const activeFulfillments = fulfillments.filter(
+    (f) => String(f.status || "").toLowerCase() !== "cancelled",
+  );
+  const latestFul =
+    activeFulfillments[activeFulfillments.length - 1] ||
+    fulfillments[fulfillments.length - 1] ||
+    {};
   const customerObj = (o.customer || {}) as Record<string, unknown>;
   const shippingObj = (o.shipping_address || {}) as Record<string, unknown>;
   const awb = String(latestFul.tracking_number || "").trim();
@@ -1847,6 +1853,10 @@ function parseShopifyFulfillment(o: Record<string, unknown>) {
     .replaceAll("_", " ")
     .toUpperCase()
     .trim();
+  const shippedAt = String(latestFul.created_at || "").trim();
+  const fulfillmentUpdatedAt = String(latestFul.updated_at || "").trim();
+  const deliveredAt =
+    shipmentStatus === "DELIVERED" ? fulfillmentUpdatedAt || shippedAt : "";
   const phone = String(
     o.phone || shippingObj.phone || customerObj.phone || "",
   ).trim();
@@ -1857,9 +1867,62 @@ function parseShopifyFulfillment(o: Record<string, unknown>) {
     courier,
     trackingUrl,
     shipmentStatus,
+    shippedAt,
+    fulfillmentUpdatedAt,
+    deliveredAt,
     phone,
     email,
   };
+}
+
+function shouldAdvanceOrderStatusFromShopify(
+  existingStatusRaw: string,
+  shopifyStatusRaw: string,
+): boolean {
+  const existing = existingStatusRaw.trim().toUpperCase();
+  const next = shopifyStatusRaw.trim().toUpperCase();
+  if (!next || existing === next) return false;
+  if (["RTO DELIVERED", "DISPOSED OFF"].includes(existing)) return false;
+  if (existing === "DELIVERED" && next !== "CANCELED") return false;
+  if (existing === "CANCELED" || existing === "CANCELLED") return false;
+  // Never downgrade specific live courier milestone back to generic "FULFILLED"
+  if (
+    next === "FULFILLED" &&
+    [
+      "IN TRANSIT",
+      "OUT FOR DELIVERY",
+      "ATTEMPTED DELIVERY",
+      "DELIVERED",
+      "FAILURE",
+      "RTO INITIATED",
+      "RTO IN TRANSIT",
+      "RTO NDR",
+      "LOST",
+    ].includes(existing)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function extractShopifyNextPageUrl(
+  linkHeader: string | null,
+  expectedHost: string,
+): string | null {
+  if (!linkHeader) return null;
+  for (const part of linkHeader.split(",")) {
+    const match = part.match(/<([^>]+)>\s*;\s*rel="?next"?/i);
+    if (!match?.[1]) continue;
+    try {
+      const parsed = new URL(match[1]);
+      if (parsed.protocol === "https:" && parsed.host === expectedHost) {
+        return parsed.toString();
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 export async function fetchShopifyFulfillmentForOrder(
@@ -1870,6 +1933,8 @@ export async function fetchShopifyFulfillmentForOrder(
   courier: string;
   trackingUrl: string;
   status: string;
+  shippedAt: string;
+  deliveredAt: string;
   phone: string;
   email: string;
 } | null> {
@@ -1897,8 +1962,11 @@ export async function fetchShopifyFulfillmentForOrder(
       if (!matched) continue;
       const parsed = parseShopifyFulfillment(matched);
 
-      // Persist self-healed AWB / courier / tracking_url / phone onto local `orders` row if present
-      if (existingOrderRow?.id && (parsed.awb || parsed.trackingUrl || parsed.phone)) {
+      // Persist self-healed AWB / courier / shipped_at / delivered_at / status / tracking_url / phone onto local `orders` row if present
+      if (
+        existingOrderRow?.id &&
+        (parsed.awb || parsed.trackingUrl || parsed.phone || parsed.shippedAt || parsed.shipmentStatus)
+      ) {
         try {
           const db = await operationsDb();
           let existingRaw: Record<string, unknown> = {};
@@ -1914,13 +1982,24 @@ export async function fetchShopifyFulfillmentForOrder(
             ...existingRaw,
             ...(parsed.trackingUrl ? { shopify_tracking_url: parsed.trackingUrl } : {}),
             ...(parsed.shipmentStatus ? { shopify_shipment_status: parsed.shipmentStatus } : {}),
+            ...(parsed.fulfillmentUpdatedAt
+              ? { shopify_fulfillment_updated_at: parsed.fulfillmentUpdatedAt }
+              : {}),
           });
+          const nextStatus = shouldAdvanceOrderStatusFromShopify(
+            String(existingOrderRow.status || ""),
+            parsed.shipmentStatus,
+          )
+            ? parsed.shipmentStatus
+            : "";
           await db
             .prepare(
               `UPDATE orders
                SET awb = CASE WHEN COALESCE(awb, '') = '' AND ? <> '' THEN ? ELSE awb END,
                    courier = CASE WHEN COALESCE(courier, '') IN ('', 'OTHER') AND ? <> '' THEN ? ELSE courier END,
-                   status = CASE WHEN UPPER(COALESCE(status, '')) = 'SELF FULFILLED' AND ? <> '' THEN ? ELSE status END,
+                   status = CASE WHEN ? <> '' THEN ? ELSE status END,
+                   shipped_at = CASE WHEN COALESCE(shipped_at, '') = '' AND ? <> '' THEN ? ELSE shipped_at END,
+                   delivered_at = CASE WHEN COALESCE(delivered_at, '') = '' AND ? <> '' THEN ? ELSE delivered_at END,
                    customer_phone = CASE WHEN COALESCE(customer_phone, '') = '' AND ? <> '' THEN ? ELSE customer_phone END,
                    customer_email = CASE WHEN COALESCE(customer_email, '') = '' AND ? <> '' THEN ? ELSE customer_email END,
                    raw_json = ?,
@@ -1932,8 +2011,12 @@ export async function fetchShopifyFulfillmentForOrder(
               parsed.awb,
               parsed.courier,
               parsed.courier,
-              parsed.shipmentStatus,
-              parsed.shipmentStatus,
+              nextStatus,
+              nextStatus,
+              parsed.shippedAt,
+              parsed.shippedAt,
+              parsed.deliveredAt,
+              parsed.deliveredAt,
               parsed.phone,
               parsed.phone,
               parsed.email,
@@ -1953,6 +2036,8 @@ export async function fetchShopifyFulfillmentForOrder(
         courier: parsed.courier,
         trackingUrl: parsed.trackingUrl,
         status: parsed.shipmentStatus,
+        shippedAt: parsed.shippedAt,
+        deliveredAt: parsed.deliveredAt,
         phone: parsed.phone,
         email: parsed.email,
       };
@@ -1963,100 +2048,184 @@ export async function fetchShopifyFulfillmentForOrder(
   return null;
 }
 
-export async function syncRecentShopifyFulfillmentsToOrders(limit = 250): Promise<{
+export async function syncShopifyFulfillmentsWindow(
+  lookbackDays = 45,
+  maxPages = 20,
+): Promise<{
+  pages: number;
   fetched: number;
   updated: number;
+  deliveredMarked: number;
+  shippedDatesFilled: number;
 }> {
   const cfg = getShopifyAdminConfig();
-  if (!cfg) return { fetched: 0, updated: 0 };
+  if (!cfg) {
+    return { pages: 0, fetched: 0, updated: 0, deliveredMarked: 0, shippedDatesFilled: 0 };
+  }
+  const safeDays = Math.min(180, Math.max(1, Math.round(lookbackDays)));
+  const safeMaxPages = Math.min(40, Math.max(1, Math.round(maxPages)));
+  const sinceIso = new Date(Date.now() - safeDays * 86_400_000).toISOString();
+
+  let nextUrl: string | null =
+    `https://${cfg.host}/admin/api/${encodeURIComponent(
+      cfg.version,
+    )}/orders.json?status=any&fulfillment_status=shipped&created_at_min=${encodeURIComponent(
+      sinceIso,
+    )}&limit=250&fields=id,name,email,phone,fulfillment_status,fulfillments,shipping_address,customer,cancelled_at`;
+
+  const db = await operationsDb();
+  let pages = 0;
+  let fetched = 0;
+  let updated = 0;
+  let deliveredMarked = 0;
+  let shippedDatesFilled = 0;
+
   try {
-    const safeLimit = Math.min(250, Math.max(20, Math.round(limit)));
-    const res = await fetch(
-      `https://${cfg.host}/admin/api/${encodeURIComponent(
-        cfg.version,
-      )}/orders.json?status=any&fulfillment_status=shipped&limit=${safeLimit}&fields=id,name,email,phone,fulfillment_status,fulfillments,shipping_address,customer,cancelled_at`,
-      {
+    while (nextUrl && pages < safeMaxPages) {
+      const res = await fetch(nextUrl, {
         headers: {
           "X-Shopify-Access-Token": cfg.token,
           Accept: "application/json",
         },
-        signal: AbortSignal.timeout(15000),
-      },
-    );
-    if (!res.ok) return { fetched: 0, updated: 0 };
-    const payload = (await res.json()) as { orders?: Array<Record<string, unknown>> };
-    const shopOrders = payload.orders || [];
-    if (shopOrders.length === 0) return { fetched: 0, updated: 0 };
-
-    const db = await operationsDb();
-    let updated = 0;
-    for (const o of shopOrders) {
-      const parsed = parseShopifyFulfillment(o);
-      if (!parsed.name || (!parsed.awb && !parsed.trackingUrl && !parsed.phone)) continue;
-      const existing = await db
-        .prepare(
-          "SELECT id, awb, courier, status, customer_phone, customer_email, raw_json FROM orders WHERE UPPER(REPLACE(channel_order_id, '#', '')) = ? LIMIT 1",
-        )
-        .bind(parsed.name)
-        .first<Record<string, unknown>>()
-        .catch(() => null);
-      if (!existing?.id) continue;
-
-      const needsUpdate =
-        (!existing.awb && parsed.awb) ||
-        (!existing.customer_phone && parsed.phone) ||
-        !extractRawTrackingUrl(existing.raw_json);
-      if (!needsUpdate) continue;
-
-      let existingRaw: Record<string, unknown> = {};
-      try {
-        existingRaw =
-          typeof existing.raw_json === "string"
-            ? JSON.parse(existing.raw_json)
-            : ((existing.raw_json as Record<string, unknown>) || {});
-      } catch {
-        existingRaw = {};
-      }
-      const nextRaw = JSON.stringify({
-        ...existingRaw,
-        ...(parsed.trackingUrl ? { shopify_tracking_url: parsed.trackingUrl } : {}),
-        ...(parsed.shipmentStatus ? { shopify_shipment_status: parsed.shipmentStatus } : {}),
+        signal: AbortSignal.timeout(20000),
       });
+      if (!res.ok) break;
+      const payload = (await res.json()) as { orders?: Array<Record<string, unknown>> };
+      const shopOrders = payload.orders || [];
+      pages++;
+      fetched += shopOrders.length;
+      if (shopOrders.length === 0) break;
 
-      await db
-        .prepare(
-          `UPDATE orders
-           SET awb = CASE WHEN COALESCE(awb, '') = '' AND ? <> '' THEN ? ELSE awb END,
-               courier = CASE WHEN COALESCE(courier, '') IN ('', 'OTHER') AND ? <> '' THEN ? ELSE courier END,
-               status = CASE WHEN UPPER(COALESCE(status, '')) = 'SELF FULFILLED' AND ? <> '' THEN ? ELSE status END,
-               customer_phone = CASE WHEN COALESCE(customer_phone, '') = '' AND ? <> '' THEN ? ELSE customer_phone END,
-               customer_email = CASE WHEN COALESCE(customer_email, '') = '' AND ? <> '' THEN ? ELSE customer_email END,
-               raw_json = ?,
-               synced_at = now()
-           WHERE id = ?`,
-        )
-        .bind(
-          parsed.awb,
-          parsed.awb,
-          parsed.courier,
-          parsed.courier,
-          parsed.shipmentStatus,
-          parsed.shipmentStatus,
-          parsed.phone,
-          parsed.phone,
-          parsed.email,
-          parsed.email,
-          nextRaw,
-          existing.id,
-        )
-        .run()
-        .catch(() => null);
-      updated++;
+      const parsedItems = shopOrders
+        .map((o) => parseShopifyFulfillment(o))
+        .filter(
+          (p) =>
+            p.name &&
+            (p.awb || p.trackingUrl || p.phone || p.shippedAt || p.shipmentStatus),
+        );
+
+      if (parsedItems.length > 0) {
+        const names = Array.from(new Set(parsedItems.map((p) => p.name)));
+        const placeholders = names.map(() => "?").join(",");
+        const existingRows = await db
+          .prepare(
+            `SELECT id, UPPER(REPLACE(channel_order_id, '#', '')) AS norm_code,
+                    awb, courier, status, shipped_at, delivered_at,
+                    customer_phone, customer_email, raw_json
+             FROM orders
+             WHERE UPPER(REPLACE(channel_order_id, '#', '')) IN (${placeholders})`,
+          )
+          .bind(...names)
+          .all<Record<string, unknown>>()
+          .catch(() => ({ results: [] as Record<string, unknown>[] }));
+
+        const existingMap = new Map<string, Record<string, unknown>>();
+        for (const row of existingRows.results) {
+          existingMap.set(String(row.norm_code || ""), row);
+        }
+
+        for (const parsed of parsedItems) {
+          const existing = existingMap.get(parsed.name);
+          if (!existing?.id) continue;
+
+          const existingStatus = String(existing.status || "");
+          const nextStatus = shouldAdvanceOrderStatusFromShopify(
+            existingStatus,
+            parsed.shipmentStatus,
+          )
+            ? parsed.shipmentStatus
+            : "";
+          const fillShipped = !String(existing.shipped_at || "").trim() && Boolean(parsed.shippedAt);
+          const fillDelivered =
+            !String(existing.delivered_at || "").trim() && Boolean(parsed.deliveredAt);
+          const needsUpdate =
+            Boolean(nextStatus) ||
+            fillShipped ||
+            fillDelivered ||
+            (!String(existing.awb || "").trim() && Boolean(parsed.awb)) ||
+            (String(existing.courier || "").trim() === "" ||
+              String(existing.courier || "").trim().toUpperCase() === "OTHER") &&
+              Boolean(parsed.courier) ||
+            (!String(existing.customer_phone || "").trim() && Boolean(parsed.phone)) ||
+            (!extractRawTrackingUrl(existing.raw_json) && Boolean(parsed.trackingUrl));
+
+          if (!needsUpdate) continue;
+
+          let existingRaw: Record<string, unknown> = {};
+          try {
+            existingRaw =
+              typeof existing.raw_json === "string"
+                ? JSON.parse(existing.raw_json)
+                : ((existing.raw_json as Record<string, unknown>) || {});
+          } catch {
+            existingRaw = {};
+          }
+          const nextRaw = JSON.stringify({
+            ...existingRaw,
+            ...(parsed.trackingUrl ? { shopify_tracking_url: parsed.trackingUrl } : {}),
+            ...(parsed.shipmentStatus ? { shopify_shipment_status: parsed.shipmentStatus } : {}),
+            ...(parsed.fulfillmentUpdatedAt
+              ? { shopify_fulfillment_updated_at: parsed.fulfillmentUpdatedAt }
+              : {}),
+          });
+
+          await db
+            .prepare(
+              `UPDATE orders
+               SET awb = CASE WHEN COALESCE(awb, '') = '' AND ? <> '' THEN ? ELSE awb END,
+                   courier = CASE WHEN COALESCE(courier, '') IN ('', 'OTHER') AND ? <> '' THEN ? ELSE courier END,
+                   status = CASE WHEN ? <> '' THEN ? ELSE status END,
+                   shipped_at = CASE WHEN COALESCE(shipped_at, '') = '' AND ? <> '' THEN ? ELSE shipped_at END,
+                   delivered_at = CASE WHEN COALESCE(delivered_at, '') = '' AND ? <> '' THEN ? ELSE delivered_at END,
+                   customer_phone = CASE WHEN COALESCE(customer_phone, '') = '' AND ? <> '' THEN ? ELSE customer_phone END,
+                   customer_email = CASE WHEN COALESCE(customer_email, '') = '' AND ? <> '' THEN ? ELSE customer_email END,
+                   raw_json = ?,
+                   synced_at = now()
+               WHERE id = ?`,
+            )
+            .bind(
+              parsed.awb,
+              parsed.awb,
+              parsed.courier,
+              parsed.courier,
+              nextStatus,
+              nextStatus,
+              parsed.shippedAt,
+              parsed.shippedAt,
+              parsed.deliveredAt,
+              parsed.deliveredAt,
+              parsed.phone,
+              parsed.phone,
+              parsed.email,
+              parsed.email,
+              nextRaw,
+              existing.id,
+            )
+            .run()
+            .catch(() => null);
+
+          updated++;
+          if (fillShipped) shippedDatesFilled++;
+          if (fillDelivered || nextStatus === "DELIVERED") deliveredMarked++;
+        }
+      }
+
+      nextUrl = extractShopifyNextPageUrl(res.headers.get("link"), cfg.host);
     }
-    return { fetched: shopOrders.length, updated };
   } catch {
-    return { fetched: 0, updated: 0 };
+    // Non-fatal partial sync
   }
+
+  return { pages, fetched, updated, deliveredMarked, shippedDatesFilled };
+}
+
+export async function syncRecentShopifyFulfillmentsToOrders(limit = 250): Promise<{
+  fetched: number;
+  updated: number;
+}> {
+  const pages = limit > 250 ? Math.min(10, Math.ceil(limit / 250)) : 2;
+  const res = await syncShopifyFulfillmentsWindow(14, pages);
+  return { fetched: res.fetched, updated: res.updated };
 }
 
 export async function findAndLinkOrderForTicket(ticketId: string): Promise<number | null> {

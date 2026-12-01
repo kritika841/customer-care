@@ -15,17 +15,19 @@ export default async function Home({
   const initialView =
     params.view === "queue"
       ? "queue"
-      : canManage && params.view === "ai"
-        ? "ai"
-        : canManage && params.view === "insights"
-          ? "insights"
-          : canManage && params.view === "settings"
-            ? "settings"
-            : canManage && params.view === "logs"
-              ? "logs"
-              : canManage
-                ? "tickets"
-                : "queue";
+      : params.view === "delays"
+        ? "delays"
+        : canManage && params.view === "ai"
+          ? "ai"
+          : canManage && params.view === "insights"
+            ? "insights"
+            : canManage && params.view === "settings"
+              ? "settings"
+              : canManage && params.view === "logs"
+                ? "logs"
+                : canManage
+                  ? "tickets"
+                  : "queue";
 
   return (
     <SupportDashboard

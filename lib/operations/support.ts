@@ -20,6 +20,10 @@ import {
   extractRawTrackingUrl,
   fetchShopifyFulfillmentForOrder,
 } from "./rag";
+import {
+  DELAY_QUERY_REGEX_SQL,
+  getDelayedShipmentsQuickCount,
+} from "./delayed-orders";
 
 // Support records combine ticket, mailbox and user tables. Mutation inputs are
 // validated below; the workspace reads the selected row's dynamic columns.
@@ -445,6 +449,20 @@ export async function supportData(
     clauses.push(
       "support_tickets.status <> 'resolved' AND support_tickets.ai_status IN ('draft_ready', 'needs_admin_input', 'needs_human_action')",
     );
+  } else if (queue === "delivery_delays") {
+    clauses.push(
+      `(LOWER(COALESCE(support_tickets.subject, '') || ' ' || COALESCE(support_tickets.ai_summary, '')) ~* ?
+        OR EXISTS (
+          SELECT 1 FROM orders ord_d
+          WHERE ord_d.id = support_tickets.order_id
+            AND COALESCE(NULLIF(ord_d.delivered_at, ''), '') = ''
+            AND UPPER(TRIM(COALESCE(ord_d.status, ''))) IN (
+              'IN TRANSIT', 'OUT FOR DELIVERY', 'ATTEMPTED DELIVERY', 'FULFILLED',
+              'FAILURE', 'NDR', 'RTO INITIATED', 'RTO IN TRANSIT', 'RTO NDR', 'LOST'
+            )
+        ))`,
+    );
+    values.push(DELAY_QUERY_REGEX_SQL);
   } else if (queue !== "all") {
     clauses.push("support_tickets.status=?");
     values.push(queue);
@@ -1071,17 +1089,22 @@ export async function supportData(
     };
   }
 
-  const summary = summaryRow || {
-    open: 0,
-    unassigned: 0,
-    escalated: 0,
-    resolved: 0,
-    needs_reply: 0,
-    sla_breached: 0,
-    ai_needs_admin: 0,
-    human_queue: 0,
-    ai_human_action: 0,
-    ai_drafts: 0,
+  const delayedShipmentsCount = await getDelayedShipmentsQuickCount(7, 60).catch(() => 0);
+
+  const summary = {
+    ...(summaryRow || {
+      open: 0,
+      unassigned: 0,
+      escalated: 0,
+      resolved: 0,
+      needs_reply: 0,
+      sla_breached: 0,
+      ai_needs_admin: 0,
+      human_queue: 0,
+      ai_human_action: 0,
+      ai_drafts: 0,
+    }),
+    delayed_shipments: delayedShipmentsCount,
   };
 
   const [aiSettings, kbSummaryRow] = await Promise.all([
