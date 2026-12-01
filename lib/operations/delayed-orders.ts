@@ -184,7 +184,9 @@ export function deriveShippingAggregator(
   const courier = courierRaw.toLowerCase();
   const awb = awbRaw.toUpperCase();
 
+  const obj = parseJsonSafe(rawJson);
   if (
+    String(obj.fulfillment_provider || "").toLowerCase() === "velocity" ||
     url.includes("velocityshipping") ||
     url.includes("velocity.in") ||
     /VEY$/i.test(awb) ||
@@ -198,7 +200,6 @@ export function deriveShippingAggregator(
   if (url.includes("ithinklogistics")) return "iThink Logistics";
   if (url.includes("nimbuspost")) return "NimbusPost";
 
-  const obj = parseJsonSafe(rawJson);
   const shipments = Array.isArray(obj.shipments)
     ? (obj.shipments as Array<Record<string, unknown>>)
     : [];
@@ -465,13 +466,16 @@ export async function getDelayedOrdersReport(
     const courier = normalizeCourierLabel(rawCourier);
     const rawObj = parseJsonSafe(r.raw_json);
     const lastUpdatedAt =
+      String(rawObj.velocity_last_scan_at || "").trim() ||
       String(rawObj.shopify_fulfillment_updated_at || "").trim() ||
       String(r.updated_at || "").trim();
 
     const tkMeta = ticketsByOrderId.get(orderId);
     const ndrReason = String(r.ndr_reason || "").trim();
     const ndrAttempts = Number(r.ndr_attempts || 0);
-    const delayReason = String(rawObj.delay_reason || "").trim();
+    const delayReason =
+      String(rawObj.delay_reason || "").trim() ||
+      String(rawObj.velocity_last_activity || "").trim();
 
     baseEligibleOrders.push({
       id: orderId,

@@ -2083,4 +2083,97 @@ test("Hard order-status phone-match rule: attaches phone on first fetch, allows 
   }
 });
 
+test("Velocity Shipping status mapping, RTO Delivered parsing (SI0726473), and shipment detection", async () => {
+  const {
+    mapVelocityStatus,
+    parseVelocityTrackingEntry,
+    isVelocityShipment,
+    normalizeVelocityDate,
+  } = await import("../lib/operations/velocity");
+
+  assert.equal(mapVelocityStatus("rto_delivered"), "RTO DELIVERED");
+  assert.equal(mapVelocityStatus("rto_in_transit"), "RTO IN TRANSIT");
+  assert.equal(mapVelocityStatus("rto_out_for_delivery"), "RTO IN TRANSIT");
+  assert.equal(mapVelocityStatus("rto_initiated"), "RTO INITIATED");
+  assert.equal(mapVelocityStatus("ndr_raised"), "UNDELIVERED");
+  assert.equal(mapVelocityStatus("out_for_delivery"), "OUT FOR DELIVERY");
+  assert.equal(mapVelocityStatus("delivered"), "DELIVERED");
+  assert.equal(mapVelocityStatus("in_transit"), "IN TRANSIT");
+  assert.equal(mapVelocityStatus("lost"), "LOST");
+
+  assert.equal(isVelocityShipment({ awb: "SF4369809718VEY" }), true);
+  assert.equal(isVelocityShipment({ awb: "VETP123456" }), true);
+  assert.equal(
+    isVelocityShipment({ trackingUrl: "https://www.velocityshipping.in/track/12345" }),
+    true,
+  );
+  assert.equal(
+    isVelocityShipment({ rawJson: JSON.stringify({ fulfillment_provider: "velocity" }) }),
+    true,
+  );
+  assert.equal(isVelocityShipment({ awb: "153793960007782", courier: "Xpressbees" }), false);
+
+  assert.equal(normalizeVelocityDate("2026-11-14 16:37:19"), "2026-11-14T16:37:19+05:30");
+
+  // Exact live Velocity payload shape for SI0726473 / SF4369809718VEY (RTO Delivered)
+  const rtoParsed = parseVelocityTrackingEntry("SF4369809718VEY", {
+    tracking_data: {
+      shipment_status: "rto_delivered",
+      estimated_delivery_date: "2026-11-03T23:59:59+05:30",
+      shipment_track: [
+        {
+          awb_code: "SF4369809718VEY",
+          pickup_date: "2026-10-31 14:10:57",
+          delivered_date: null,
+          current_status: "rto_delivered",
+          destination: "Hisar",
+        },
+      ],
+      shipment_track_activities: [
+        // Deliberately out-of-order to verify newest-first chronological sorting
+        {
+          date: "2026-11-13 17:04:13",
+          activity: "Item Return to Seller Not Delivered at Noi_GaurCity2_FM",
+          location: "Noi_GaurCity2_FM",
+        },
+        {
+          date: "2026-11-14 16:37:19",
+          activity: "Item Return To Seller Delivered at Noi_GaurCity2_FM",
+          location: "Noi_GaurCity2_FM",
+        },
+      ],
+    },
+  });
+  assert.ok(rtoParsed);
+  assert.equal(rtoParsed.status, "RTO DELIVERED");
+  assert.equal(rtoParsed.deliveredDate, "", "RTO DELIVERED must NOT set customer delivered_at");
+  assert.equal(rtoParsed.rtoDeliveredDate, "2026-11-14T16:37:19+05:30");
+  assert.equal(rtoParsed.pickupDate, "2026-10-31T14:10:57+05:30");
+  assert.equal(rtoParsed.lastScanAt, "2026-11-14T16:37:19+05:30");
+  assert.equal(rtoParsed.currentLocation, "Noi_GaurCity2_FM");
+  assert.equal(rtoParsed.activities[0]?.date, "2026-11-14 16:37:19");
+
+  // Customer Delivered DOES set deliveredDate
+  const delivParsed = parseVelocityTrackingEntry("SF999999VEY", {
+    tracking_data: {
+      shipment_status: "delivered",
+      shipment_track: [
+        {
+          awb_code: "SF999999VEY",
+          pickup_date: "2026-11-10 10:00:00",
+          delivered_date: "2026-11-15 15:20:00",
+          current_status: "delivered",
+        },
+      ],
+      shipment_track_activities: [
+        { date: "2026-11-15 15:20:00", activity: "Delivered to consignee", location: "Delhi" },
+      ],
+    },
+  });
+  assert.ok(delivParsed);
+  assert.equal(delivParsed.status, "DELIVERED");
+  assert.equal(delivParsed.deliveredDate, "2026-11-15T15:20:00+05:30");
+});
+
+
 

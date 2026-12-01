@@ -4,6 +4,7 @@ import { timingSafeEqual } from "node:crypto";
 import { runSupport } from "../../../../lib/operations/gmail";
 import { syncMetaInboxes, flushMetaOutbox } from "../../../../lib/operations/meta";
 import { autoLinkTicketsToOrders, syncRecentShopifyFulfillmentsToOrders } from "../../../../lib/operations/rag";
+import { syncVelocityStatusesForOpenOrders } from "../../../../lib/operations/velocity";
 import { autoDraftPendingInboundTickets } from "../../../../lib/operations/ai-agent";
 import { errorResponse } from "../../../../lib/http";
 export const maxDuration = 300;
@@ -27,9 +28,15 @@ async function GETHandler(r: Request) {
     }));
     await flushMetaOutbox().catch(() => null);
     const shopify = await syncRecentShopifyFulfillmentsToOrders(150).catch(() => null);
+    const velocity = await syncVelocityStatusesForOpenOrders({
+      limit: 250,
+      lookbackDays: 60,
+      staleMinutes: 30,
+      batchDelayMs: 650,
+    }).catch(() => null);
     const linked = await autoLinkTicketsToOrders(80).catch(() => null);
     const ai = await autoDraftPendingInboundTickets(15).catch(() => null);
-    return Response.json({ ok: true, gmail, meta, shopify, linked, ai });
+    return Response.json({ ok: true, gmail, meta, shopify, velocity, linked, ai });
   } catch (e) {
     return errorResponse(e);
   }

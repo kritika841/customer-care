@@ -15,6 +15,11 @@ import {
   getConfiguredAiProviderInfo,
   type AiTokenUsage,
 } from "./ai-provider";
+import {
+  fetchVelocityLiveTracking,
+  isVelocityConfigured,
+  isVelocityShipment,
+} from "./velocity";
 
 export type KnowledgeCategory = "policy" | "product" | "faq" | "admin_memory" | "template";
 
@@ -1808,7 +1813,7 @@ export type OrderTrackingDetails = {
   currentLocation: string;
   ndrReason: string;
   activities: Array<{ date: string; status: string; activity: string; location: string }>;
-  source: "shiprocket_live" | "shopify_live" | "local_db";
+  source: "velocity_live" | "shiprocket_live" | "shopify_live" | "local_db";
 };
 
 function getShopifyAdminConfig(): { host: string; token: string; version: string } | null {
@@ -1880,13 +1885,42 @@ function parseShopifyFulfillment(o: Record<string, unknown>) {
 function shouldAdvanceOrderStatusFromShopify(
   existingStatusRaw: string,
   shopifyStatusRaw: string,
+  existingRawJson?: unknown,
 ): boolean {
   const existing = existingStatusRaw.trim().toUpperCase();
   const next = shopifyStatusRaw.trim().toUpperCase();
   if (!next || existing === next) return false;
-  if (["RTO DELIVERED", "DISPOSED OFF"].includes(existing)) return false;
+  // Never let Shopify overwrite authoritative terminal/RTO/NDR courier statuses (Shopify has no RTO enum)
+  if (
+    [
+      "RTO INITIATED",
+      "RTO IN TRANSIT",
+      "RTO NDR",
+      "RTO DELIVERED",
+      "DISPOSED OFF",
+      "LOST",
+      "UNDELIVERED",
+      "CANCELED",
+      "CANCELLED",
+    ].includes(existing)
+  ) {
+    return false;
+  }
   if (existing === "DELIVERED" && next !== "CANCELED") return false;
-  if (existing === "CANCELED" || existing === "CANCELLED") return false;
+  // If Velocity API has already synced this order, keep Velocity's live courier status authoritative
+  if (existingRawJson) {
+    try {
+      const obj =
+        typeof existingRawJson === "string"
+          ? JSON.parse(existingRawJson)
+          : (existingRawJson as Record<string, unknown>);
+      if (obj && typeof obj === "object" && obj.velocity_synced_at && next !== "CANCELED") {
+        return false;
+      }
+    } catch {
+      // Ignore malformed raw_json
+    }
+  }
   // Never downgrade specific live courier milestone back to generic "FULFILLED"
   if (
     next === "FULFILLED" &&
@@ -1896,10 +1930,6 @@ function shouldAdvanceOrderStatusFromShopify(
       "ATTEMPTED DELIVERY",
       "DELIVERED",
       "FAILURE",
-      "RTO INITIATED",
-      "RTO IN TRANSIT",
-      "RTO NDR",
-      "LOST",
     ].includes(existing)
   ) {
     return false;
@@ -1991,6 +2021,7 @@ export async function fetchShopifyFulfillmentForOrder(
           const nextStatus = shouldAdvanceOrderStatusFromShopify(
             String(existingOrderRow.status || ""),
             parsed.shipmentStatus,
+            existingRaw,
           )
             ? parsed.shipmentStatus
             : "";
@@ -2134,6 +2165,7 @@ export async function syncShopifyFulfillmentsWindow(
           const nextStatus = shouldAdvanceOrderStatusFromShopify(
             existingStatus,
             parsed.shipmentStatus,
+            existing.raw_json,
           )
             ? parsed.shipmentStatus
             : "";
@@ -2502,7 +2534,27 @@ export async function fetchLiveOrderTrackingInfo(params: {
   }
 
   const trackingUrl = buildCourierTrackingUrl(courier, awb, preferredUrl);
+  const looksVelocity = isVelocityShipment({
+    awb,
+    trackingUrl: preferredUrl || trackingUrl,
+    rawJson: orderRow?.raw_json,
+    courier,
+  });
 
+  // 1. Velocity Shipping live tracking (authoritative for Velocity AWBs — includes real RTO/NDR scans)
+  if (isVelocityConfigured() && looksVelocity && (awb || orderCode)) {
+    const velLive = await fetchVelocityLiveTracking({
+      orderId: Number(orderRow?.id || params.orderId || 0) || null,
+      awb,
+      orderCode,
+      courier,
+      preferredUrl: preferredUrl || trackingUrl,
+      existingOrderRow: orderRow,
+    }).catch(() => null);
+    if (velLive) return velLive;
+  }
+
+  // 2. Shiprocket live tracking
   if (awb) {
     const srToken = await getShiprocketToken();
     if (srToken) {
@@ -2561,9 +2613,22 @@ export async function fetchLiveOrderTrackingInfo(params: {
           }
         }
       } catch {
-        // Fall back to Shopify / local DB order snapshot
+        // Fall back to Velocity / Shopify / local DB order snapshot
       }
     }
+  }
+
+  // 3. Secondary Velocity fallback (catches Velocity orders whose courier AWB doesn't end in VEY)
+  if (isVelocityConfigured() && !looksVelocity && (awb || orderCode)) {
+    const velFallback = await fetchVelocityLiveTracking({
+      orderId: Number(orderRow?.id || params.orderId || 0) || null,
+      awb,
+      orderCode,
+      courier,
+      preferredUrl: preferredUrl || trackingUrl,
+      existingOrderRow: orderRow,
+    }).catch(() => null);
+    if (velFallback) return velFallback;
   }
 
   if (!awb && !orderRow && !shopifyEnriched) return null;
@@ -3125,6 +3190,60 @@ export async function retrieveStoreContext(params: {
         if (sf.trackingUrl) ord.trackingUrl = sf.trackingUrl;
         if (!ord.customerPhone && sf.phone) ord.customerPhone = sf.phone;
         if (!ord.customerEmail && sf.email) ord.customerEmail = sf.email;
+      }
+    }
+  }
+
+  // Self-heal non-terminal Velocity orders with live Velocity API tracking (catches RTO DELIVERED / NDR / Delivered)
+  if (isVelocityConfigured()) {
+    let velocityEnrichedCount = 0;
+    const nowMs = Date.now();
+    for (let idx = 0; idx < orders.length && velocityEnrichedCount < 3; idx++) {
+      const ord = orders[idx];
+      const normStatus = ord.status.trim().toUpperCase();
+      if (["DELIVERED", "RTO DELIVERED", "CANCELED", "CANCELLED", "DISPOSED OFF"].includes(normStatus)) {
+        continue;
+      }
+      const rawRow = rawOrders[idx];
+      if (
+        !isVelocityShipment({
+          awb: ord.awb,
+          trackingUrl: ord.trackingUrl,
+          rawJson: rawRow?.raw_json,
+          courier: ord.courier,
+        })
+      ) {
+        continue;
+      }
+      let velocitySyncedMs = 0;
+      try {
+        const parsedRaw =
+          typeof rawRow?.raw_json === "string"
+            ? JSON.parse(rawRow.raw_json)
+            : (rawRow?.raw_json as Record<string, unknown> | undefined);
+        velocitySyncedMs = Date.parse(String(parsedRaw?.velocity_synced_at || "")) || 0;
+      } catch {
+        velocitySyncedMs = 0;
+      }
+      if (velocitySyncedMs > 0 && nowMs - velocitySyncedMs < 3 * 3600_000) continue;
+
+      velocityEnrichedCount++;
+      const velLive = await fetchVelocityLiveTracking({
+        orderId: ord.id || null,
+        awb: ord.awb,
+        orderCode: ord.channelOrderId,
+        courier: ord.courier,
+        preferredUrl: ord.trackingUrl,
+        existingOrderRow: rawRow,
+      }).catch(() => null);
+      if (velLive) {
+        ord.status = velLive.status;
+        if (!ord.awb && velLive.awb) ord.awb = velLive.awb;
+        if ((!ord.courier || /^other$/i.test(ord.courier)) && velLive.courier) {
+          ord.courier = velLive.courier;
+        }
+        if (velLive.ndrReason) ord.ndrReason = velLive.ndrReason;
+        if (velLive.trackingUrl) ord.trackingUrl = velLive.trackingUrl;
       }
     }
   }

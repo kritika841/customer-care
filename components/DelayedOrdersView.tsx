@@ -292,10 +292,10 @@ export default function DelayedOrdersView({
               onClick={() => void handleSyncShopify()}
               className="h-8 px-3 text-xs"
               data-testid="sync-delayed-orders-btn"
-              title="Pull live shipped dates, AWBs, and delivery statuses from Shopify fulfillments"
+              title="Pull live shipped dates, AWBs, RTO, and delivery statuses from Shopify & Velocity Shipping API"
             >
               <RefreshCw size={13} className={syncing ? "animate-spin" : ""} />
-              {syncing ? "Syncing Shopify…" : "Sync Live Statuses"}
+              {syncing ? "Syncing Shopify & Velocity…" : "Sync Live Statuses"}
             </Button>
           )}
 

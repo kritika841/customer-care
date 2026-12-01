@@ -32,6 +32,7 @@ import {
   type KnowledgeCategory,
 } from "../../../lib/operations/rag";
 import { getDelayedOrdersReport } from "../../../lib/operations/delayed-orders";
+import { syncVelocityStatusesForOpenOrders } from "../../../lib/operations/velocity";
 import {
   autoDraftPendingInboundTickets,
   getAiSettings,
@@ -733,18 +734,51 @@ async function POSTHandler(r: Request) {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
       const lookbackDays = Math.max(7, Math.min(180, Number(b.lookbackDays || 45)));
       const maxPages = Math.max(1, Math.min(30, Number(b.maxPages || 20)));
-      const [shopifyRes, linked] = await Promise.all([
+      const velocityLimit = Math.max(50, Math.min(1000, Number(b.velocityLimit || 500)));
+      const [shopifyRes, velocityRes, linked] = await Promise.all([
         syncShopifyFulfillmentsWindow(lookbackDays, maxPages),
+        syncVelocityStatusesForOpenOrders({
+          limit: velocityLimit,
+          lookbackDays,
+          staleMinutes: 15,
+          batchDelayMs: 550,
+        }).catch(() => ({
+          configured: false,
+          scanned: 0,
+          batches: 0,
+          matched: 0,
+          updated: 0,
+          deliveredMarked: 0,
+          rtoDeliveredMarked: 0,
+          rtoActiveMarked: 0,
+          undeliveredMarked: 0,
+          canceledOrLostMarked: 0,
+        })),
         autoLinkTicketsToOrders(150).catch(() => ({ scanned: 0, linked: 0 })),
       ]);
+      const parts: string[] = [];
+      if (shopifyRes.fetched > 0) {
+        parts.push(
+          `Shopify: ${shopifyRes.fetched} checked (${shopifyRes.updated} updated, ${shopifyRes.deliveredMarked} delivered)`,
+        );
+      }
+      if (velocityRes.configured) {
+        parts.push(
+          `Velocity: ${velocityRes.scanned} checked (${velocityRes.updated} updated · ${velocityRes.rtoDeliveredMarked} RTO delivered, ${velocityRes.rtoActiveMarked} RTO active, ${velocityRes.deliveredMarked} delivered)`,
+        );
+      }
+      if (linked.linked > 0) {
+        parts.push(`${linked.linked} ticket(s) linked`);
+      }
       return Response.json({
         ok: true,
         ...shopifyRes,
+        velocity: velocityRes,
         ticketsLinked: linked.linked,
         notice:
-          shopifyRes.fetched > 0
-            ? `Synced ${shopifyRes.fetched} Shopify fulfillments (${shopifyRes.updated} orders updated, ${shopifyRes.shippedDatesFilled} shipped dates filled, ${shopifyRes.deliveredMarked} marked delivered${linked.linked ? `, ${linked.linked} ticket(s) linked` : ""}).`
-            : "Shopify fulfillment sync completed (no new fulfillment updates found).",
+          parts.length > 0
+            ? `Synced live shipment statuses — ${parts.join(" | ")}.`
+            : "Live shipment sync completed (all open orders are up to date).",
       });
     }
 
@@ -961,8 +995,14 @@ async function POSTHandler(r: Request) {
       }));
       await flushMetaOutbox().catch(() => null);
 
-      // Enrich recent SELF FULFILLED / Velocity orders via Shopify Admin API and link unlinked tickets
+      // Enrich recent SELF FULFILLED / Velocity orders via Shopify Admin API + Velocity Tracking API and link unlinked tickets
       const shopifyFulfillments = await syncRecentShopifyFulfillmentsToOrders(120).catch(() => null);
+      const velocitySync = await syncVelocityStatusesForOpenOrders({
+        limit: 150,
+        lookbackDays: 60,
+        staleMinutes: 30,
+        batchDelayMs: 500,
+      }).catch(() => null);
       const linkedTickets = await autoLinkTicketsToOrders(60).catch(() => null);
 
       // Interactive Sync Now caps synchronous AI auto-drafts at 3 tickets to stay well under Nginx proxy timeouts;
@@ -970,6 +1010,7 @@ async function POSTHandler(r: Request) {
       await autoDraftPendingInboundTickets(3).catch(() => null);
       await Promise.allSettled([flushOutbox(), flushMetaOutbox()]);
       void shopifyFulfillments;
+      void velocitySync;
       void linkedTickets;
 
       const channelNotes = Object.entries(metaResult.channels || {})

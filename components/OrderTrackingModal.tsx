@@ -137,11 +137,13 @@ export default function OrderTrackingModal({
                 )}
                 <p className="text-[10px] text-muted-foreground">
                   Source:{" "}
-                  {tracking.source === "shiprocket_live"
-                    ? "Live Shiprocket Tracking"
-                    : tracking.source === "shopify_live"
-                      ? "Live Shopify / Courier Fulfillment"
-                      : "Order Database Snapshot"}
+                  {tracking.source === "velocity_live"
+                    ? "Live Velocity Shipping API"
+                    : tracking.source === "shiprocket_live"
+                      ? "Live Shiprocket Tracking"
+                      : tracking.source === "shopify_live"
+                        ? "Live Shopify / Courier Fulfillment"
+                        : "Order Database Snapshot"}
                 </p>
               </div>
 
