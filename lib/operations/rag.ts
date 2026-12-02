@@ -3724,6 +3724,12 @@ export async function listKnowledgeDocuments(filters?: {
   return rows.results;
 }
 
+export type TicketSecurityState =
+  | "VERIFIED"
+  | "UNVERIFIED"
+  | "PHONE_MISMATCH"
+  | "SECURITY_HOLD";
+
 export type TicketOrderSecuritySnapshot = {
   ticketId: string;
   ticketNumber: number | null;
@@ -3735,6 +3741,9 @@ export type TicketOrderSecuritySnapshot = {
   recentMessages: Array<{ direction: string; body: string }>;
   ticketTags: string[];
   hasPendingPhoneMismatchEscalation: boolean;
+  securityFlagStatus: string;
+  securityState: TicketSecurityState;
+  hasOrderInContext: boolean;
   customerVerified: boolean;
   verificationReason: string;
   phoneMismatchDetected: boolean;
@@ -3775,7 +3784,7 @@ export async function inspectTicketOrderSecurity(
     .prepare(
       `SELECT id, ticket_number, channel, customer_name, customer_email, reply_to_email,
               external_user_id, external_username, subject, order_id, associated_phone,
-              tags, inbound_auth_verified
+              tags, inbound_auth_verified, security_flag_status
        FROM support_tickets
        WHERE id = ?
        LIMIT 1`,
@@ -3974,6 +3983,8 @@ export async function inspectTicketOrderSecurity(
   const hasPendingPhoneMismatchEscalation = Boolean(pendingEsc?.id);
   const tagPhoneMismatch = lowerTags.has("phone mismatch");
   const tagUnverified = lowerTags.has("unverified customer");
+  const tagSecurityHold = lowerTags.has("security hold");
+  const securityFlagStatus = String(ticket.security_flag_status || "").trim();
 
   const phoneMismatchDetected =
     verification.phoneMismatchDetected ||
@@ -3981,8 +3992,19 @@ export async function inspectTicketOrderSecurity(
     hasPendingPhoneMismatchEscalation ||
     tagPhoneMismatch;
 
+  const hasOrderInContext =
+    candidateOrders.length > 0 || requestedOrderCodes.length > 0 || Boolean(linkedOrderId);
+
   const customerVerified =
     !phoneMismatchDetected && !tagUnverified && verification.customerVerified;
+
+  const securityState: TicketSecurityState = phoneMismatchDetected
+    ? "PHONE_MISMATCH"
+    : securityFlagStatus === "pending_admin_approval" || tagSecurityHold
+      ? "SECURITY_HOLD"
+      : tagUnverified || (!customerVerified && hasOrderInContext)
+        ? "UNVERIFIED"
+        : "VERIFIED";
 
   const phoneMismatchReason =
     verification.phoneMismatchReason ||
@@ -4009,6 +4031,9 @@ export async function inspectTicketOrderSecurity(
     recentMessages,
     ticketTags,
     hasPendingPhoneMismatchEscalation,
+    securityFlagStatus,
+    securityState,
+    hasOrderInContext,
     customerVerified,
     verificationReason: phoneMismatchDetected
       ? phoneMismatchReason

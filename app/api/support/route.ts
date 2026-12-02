@@ -33,6 +33,7 @@ import {
   type KnowledgeCategory,
 } from "../../../lib/operations/rag";
 import {
+  buildSafeVerificationReply,
   createSecurityReview,
   evaluateMemoryUpdateWithMonitoringAgent,
   evaluateResponseWithMonitoringAgent,
@@ -641,6 +642,39 @@ async function POSTHandler(r: Request) {
       });
     }
 
+    if (b.action === "send_safe_verification_request") {
+      const ticketId = String(b.ticketId || "").trim();
+      if (!ticketId) throw new HttpError(400, "Ticket ID is required");
+      const db = await operationsDb();
+      const ticketRow = await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
+      const safeBody = buildSafeVerificationReply({
+        customerName: String(
+          ticketRow.customer_name || ticketRow.external_username || "Customer",
+        ),
+        channel: String(ticketRow.channel || "email"),
+      });
+      const appOrigin = getTrustedAppOrigin(r);
+      const replyRes = await mutateSupport(
+        {
+          action: "reply",
+          ticketId,
+          version: b.version !== undefined ? Number(b.version) : Number(ticketRow.version || 1),
+          body: safeBody,
+          requestKey: String(b.requestKey || randomUUID()),
+          resolve: false,
+        },
+        u,
+        { appOrigin },
+      );
+      await Promise.allSettled([flushOutbox(), flushMetaOutbox()]);
+      return Response.json({
+        ...replyRes,
+        ok: true,
+        safeReply: safeBody,
+        notice: "Sent allowlisted privacy-safe phone verification request to the customer.",
+      });
+    }
+
     if (b.action === "ai_approve_reply") {
       const ticketId = String(b.ticketId || "").trim();
       if (!ticketId) throw new HttpError(400, "Ticket ID is required");
@@ -666,10 +700,11 @@ async function POSTHandler(r: Request) {
           phoneMismatchDetected: secSnap.phoneMismatchDetected,
           phoneMismatchReason: secSnap.phoneMismatchReason,
           customerVerified: secSnap.customerVerified,
+          ticketSecurityState: secSnap.securityState,
           restrictedOrders: secSnap.restrictedOrders,
           ticketTags: secSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: secSnap.hasPendingPhoneMismatchEscalation,
-          runLlmAudit: false,
+          runLlmAudit: true,
         });
         if (approveVerdict.flagged) {
           const review = await createSecurityReview({
@@ -796,6 +831,7 @@ async function POSTHandler(r: Request) {
               verified: secSnap.customerVerified,
               phoneMismatchDetected: secSnap.phoneMismatchDetected,
               phoneMismatchReason: secSnap.phoneMismatchReason,
+              ticketSecurityState: secSnap.securityState,
               ticketTags: secSnap.ticketTags,
               hasPendingPhoneMismatchEscalation: secSnap.hasPendingPhoneMismatchEscalation,
               restrictedOrders: secSnap.restrictedOrders,
@@ -932,10 +968,11 @@ async function POSTHandler(r: Request) {
           phoneMismatchDetected: declineSecSnap.phoneMismatchDetected,
           phoneMismatchReason: declineSecSnap.phoneMismatchReason,
           customerVerified: declineSecSnap.customerVerified,
+          ticketSecurityState: declineSecSnap.securityState,
           restrictedOrders: declineSecSnap.restrictedOrders,
           ticketTags: declineSecSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: declineSecSnap.hasPendingPhoneMismatchEscalation,
-          runLlmAudit: false,
+          runLlmAudit: true,
         });
         if (declineReplyVerdict.flagged) {
           const review = await createSecurityReview({
@@ -1133,10 +1170,11 @@ async function POSTHandler(r: Request) {
           phoneMismatchDetected: escSecSnap.phoneMismatchDetected,
           phoneMismatchReason: escSecSnap.phoneMismatchReason,
           customerVerified: escSecSnap.customerVerified,
+          ticketSecurityState: escSecSnap.securityState,
           restrictedOrders: escSecSnap.restrictedOrders,
           ticketTags: escSecSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: escSecSnap.hasPendingPhoneMismatchEscalation,
-          runLlmAudit: false,
+          runLlmAudit: true,
         });
         if (escVerdict.flagged) {
           const review = await createSecurityReview({
@@ -1695,10 +1733,11 @@ async function POSTHandler(r: Request) {
           phoneMismatchDetected: replySecSnap.phoneMismatchDetected,
           phoneMismatchReason: replySecSnap.phoneMismatchReason,
           customerVerified: replySecSnap.customerVerified,
+          ticketSecurityState: replySecSnap.securityState,
           restrictedOrders: replySecSnap.restrictedOrders,
           ticketTags: replySecSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: replySecSnap.hasPendingPhoneMismatchEscalation,
-          runLlmAudit: false,
+          runLlmAudit: true,
         });
         if (replyVerdict.flagged) {
           const review = await createSecurityReview({

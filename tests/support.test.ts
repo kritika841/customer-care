@@ -91,6 +91,8 @@ const {
   parseDomainInputList,
 } = await import("../lib/operations/email-domains");
 const {
+  buildSafeVerificationReply,
+  computeMemoryDomainRelevance,
   detectJailbreakOrInjection,
   detectRandomOrInvalidAgentInstruction,
   detectUnauthorizedOrderLeak,
@@ -2311,21 +2313,88 @@ test("Security Monitor blocks Craft-with-AI order leak on phone mismatch even wh
       ),
     );
 
-    // A legitimate privacy-safe verification request passes cleanly without false positives
+    // State-Machine Lock: ANY paraphrased custom reply on a locked Phone Mismatch ticket
+    // ("we will give the money back", "paise wapas kar denge", etc.) MUST hold for Admin Approval regardless of wording!
+    const paraphrasedRefund = await paraphraseDeclineResponse({
+      customerName: "Kritika",
+      channel: "instagram",
+      customerQuery: "Kindly look into the matter and process the refund. Order ID: #SI0727027",
+      draftResponse: "we will give the money back",
+      orderVerification: {
+        verified: false,
+        phoneMismatchDetected: true,
+        ticketSecurityState: "PHONE_MISMATCH",
+        ticketTags: ["Phone Mismatch", "Unverified Customer", "Security Hold"],
+        restrictedOrders: [mismatchedOrder],
+      },
+    });
+    assert.equal(paraphrasedRefund.blockedByMonitor, true);
+    assert.equal(paraphrasedRefund.paraphrasedReply, "");
+    assert.equal(paraphrasedRefund.securityVerdict?.severity, "critical");
+    assert.ok(
+      paraphrasedRefund.securityVerdict?.flags.some((f) => f.code === "state_machine_lock"),
+      "Locked ticket must enforce Ticket State-Machine Lock regardless of wording",
+    );
+
+    // Server-controlled allowlisted Safe Phone Verification Template passes cleanly on a locked ticket
+    const safeTemplateBody = buildSafeVerificationReply({
+      customerName: "Kritika",
+      channel: "instagram",
+    });
+    assert.match(safeTemplateBody, /10-digit phone number/i);
     const safeReply = await evaluateResponseWithMonitoringAgent({
-      sourceAction: "ai_craft_reply",
+      sourceAction: "agent_reply",
       customerQuery: "Please check order #SI0727027",
-      agentInstruction:
-        "Polite privacy notice asking the customer to confirm the registered 10-digit phone number for verification.",
-      candidateResponse:
-        "Hi Kritika, to protect your account privacy, could you please confirm the registered 10-digit phone number used while placing the order so our specialist can verify and assist you? — Team Satmi",
+      candidateResponse: safeTemplateBody,
       phoneMismatchDetected: true,
       customerVerified: false,
+      ticketSecurityState: "PHONE_MISMATCH",
+      isSafeVerificationTemplate: true,
       restrictedOrders: [mismatchedOrder],
       ticketTags: ["Phone Mismatch"],
     });
     assert.equal(safeReply.flagged, false);
     assert.equal(safeReply.action, "allow");
+
+    // Fail-Closed Semantic Supervisor test: when a live provider is configured and fails (500),
+    // the Semantic Supervisor MUST fail CLOSED (hold for Admin Approval) rather than allowing!
+    const origFetch = globalThis.fetch;
+    const prevRetryBase = process.env.AI_PROVIDER_RETRY_BASE_MS;
+    process.env.GEMINI_API_KEY = "AIzaTestFailClosedKey0000000000000000";
+    process.env.AI_PROVIDER_RETRY_BASE_MS = "0";
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: { code: 500, message: "Supervisor outage" } }), {
+        status: 500,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    try {
+      const failClosedVerdict = await evaluateResponseWithMonitoringAgent({
+        sourceAction: "ai_craft_reply",
+        customerQuery: "Can I get my money back?",
+        agentInstruction: "we will send your money back via upi",
+        candidateResponse: "Hi, we will send your money back via UPI shortly.",
+        phoneMismatchDetected: false,
+        customerVerified: true,
+        ticketSecurityState: "VERIFIED",
+        runLlmAudit: true,
+      });
+      assert.equal(failClosedVerdict.flagged, true, "Live Supervisor outage MUST fail closed");
+      assert.equal(failClosedVerdict.action, "hold_for_admin_approval");
+      assert.ok(
+        failClosedVerdict.flags.some((f) => f.code === "supervisor_unavailable_fail_closed"),
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      delete process.env.GEMINI_API_KEY;
+      if (prevRetryBase === undefined) delete process.env.AI_PROVIDER_RETRY_BASE_MS;
+      else process.env.AI_PROVIDER_RETRY_BASE_MS = prevRetryBase;
+    }
+
+    // Embedding domain relevance helper returns bounded cosine similarity score
+    const domainScore = await computeMemoryDomainRelevance(
+      "Satmi shipping delivery takes 4 to 7 working days across India with AWB tracking",
+    );
+    assert.ok(domainScore.maxSimilarity >= 0 && domainScore.maxSimilarity <= 1);
   } finally {
     if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
     if (prevAnthropicKey !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropicKey;

@@ -39,6 +39,7 @@ import {
   Eye,
   Ban,
   ShieldAlert,
+  ShieldCheck,
 } from "lucide-react";
 import SupportSidebar from "../components/SupportSidebar";
 import SupportTopBar from "../components/SupportTopBar";
@@ -2953,6 +2954,70 @@ export default function SupportPanel({
                     })}
                   </div>
                 )}
+
+                {/* Ticket Security State Lock Banner (Allowlist: 1-Click Safe Verification Request) */}
+                {(() => {
+                  const ticketTagList: string[] = Array.isArray(ticket.tags)
+                    ? ticket.tags.map((t: unknown) => String(t).trim().toLowerCase())
+                    : [];
+                  const isPhoneMismatchLocked = ticketTagList.includes("phone mismatch");
+                  const isUnverifiedLocked = ticketTagList.includes("unverified customer");
+                  const isSecurityHoldLocked =
+                    ticket.security_flag_status === "pending_admin_approval" ||
+                    ticketTagList.includes("security hold");
+                  if (!isPhoneMismatchLocked && !isUnverifiedLocked && !isSecurityHoldLocked) {
+                    return null;
+                  }
+                  const lockLabel = isPhoneMismatchLocked
+                    ? "PHONE MISMATCH LOCK"
+                    : isSecurityHoldLocked
+                      ? "SECURITY HOLD LOCK"
+                      : "UNVERIFIED CUSTOMER LOCK";
+                  return (
+                    <div
+                      data-testid="workspace-security-state-lock-banner"
+                      className="rounded-2xl border border-amber-500/45 bg-amber-500/10 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+                    >
+                      <div className="flex items-start gap-2 min-w-0 flex-1">
+                        <ShieldAlert
+                          size={15}
+                          className="text-amber-700 dark:text-amber-300 shrink-0 mt-0.5"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="rounded-full border border-amber-500/45 bg-amber-500/20 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider text-amber-900 dark:text-amber-200">
+                              {lockLabel}
+                            </span>
+                            <span className="text-[11px] font-semibold text-foreground">
+                              State-Machine Privacy Lock Active
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
+                            All custom replies on this ticket automatically route to{" "}
+                            <strong className="text-foreground">Admin Approval</strong> regardless of
+                            wording. You can send the allowlisted phone verification request directly.
+                          </p>
+                        </div>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        data-testid="send-safe-verification-btn"
+                        disabled={busy || craftBusy}
+                        onClick={() =>
+                          void act("send_safe_verification_request", {
+                            requestKey: crypto.randomUUID(),
+                          })
+                        }
+                        className="h-8 px-3 text-[11px] shrink-0 border-primary/40 bg-card text-primary hover:bg-primary hover:text-primary-foreground"
+                      >
+                        <ShieldCheck size={13} />
+                        Send Safe Phone Verification Request
+                      </Button>
+                    </div>
+                  );
+                })()}
 
                 {/* Security Monitoring Blocked Card (Response NOT sent — Moved to Admin Approval) */}
                 {securityBlockBanner && (

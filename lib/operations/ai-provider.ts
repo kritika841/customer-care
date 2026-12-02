@@ -384,6 +384,7 @@ async function syncDbSpendBaselineIfConfigured(ticketId?: string): Promise<numbe
 
 export async function checkPaidAiBudgetGuard(params?: {
   ticketId?: string;
+  bypassPerTicketCap?: boolean;
 }): Promise<{
   allowed: boolean;
   reason: string;
@@ -397,7 +398,9 @@ export async function checkPaidAiBudgetGuard(params?: {
     return { allowed: true, reason: "", daySpendUsd: 0, monthSpendUsd: 0, hourlyRequests: 0 };
   }
 
-  const dbTicketCalls = await syncDbSpendBaselineIfConfigured(params?.ticketId);
+  const dbTicketCalls = await syncDbSpendBaselineIfConfigured(
+    params?.bypassPerTicketCap ? undefined : params?.ticketId,
+  );
   const daySpendUsd = Math.max(spendState.dbDaySpendUsd, spendState.daySpendUsd);
   const monthSpendUsd = Math.max(spendState.dbMonthSpendUsd, spendState.monthSpendUsd);
   const hourlyRequests = Math.max(spendState.dbHourlyCount, spendState.hourlyTimestamps.length);
@@ -429,7 +432,7 @@ export async function checkPaidAiBudgetGuard(params?: {
       hourlyRequests,
     };
   }
-  if (params?.ticketId) {
+  if (params?.ticketId && !params?.bypassPerTicketCap) {
     const inMemCount = spendState.ticketDayCounts.get(params.ticketId) || 0;
     const ticketCalls = Math.max(inMemCount, dbTicketCalls ?? 0);
     if (ticketCalls >= caps.maxCallsPerTicketDay) {
@@ -757,6 +760,7 @@ export async function generateStructuredJson<T>(params: {
   ticketId?: string;
   maxTokens?: number;
   skipBudgetGuard?: boolean;
+  bypassPerTicketCap?: boolean;
   fallback: () => T | Promise<T>;
 }): Promise<{
   data: T;
@@ -782,7 +786,10 @@ export async function generateStructuredJson<T>(params: {
 
   // Pre-flight Paid API Budget & Rate Circuit Breaker
   if (chatPref !== "local_heuristic" && !params.skipBudgetGuard) {
-    const budgetCheck = await checkPaidAiBudgetGuard({ ticketId: params.ticketId });
+    const budgetCheck = await checkPaidAiBudgetGuard({
+      ticketId: params.ticketId,
+      bypassPerTicketCap: params.bypassPerTicketCap,
+    });
     if (!budgetCheck.allowed) {
       logAiProviderWarning("budget_guard", {
         provider: chatPref,
@@ -885,7 +892,7 @@ export async function generateStructuredJson<T>(params: {
               cacheReadTokens,
               cacheWriteTokens,
             });
-            recordPaidUsageInCircuitBreaker(costUsd, params.ticketId);
+            recordPaidUsageInCircuitBreaker(costUsd, params.bypassPerTicketCap ? undefined : params.ticketId);
             return {
               data: parsed,
               provider: "anthropic",
@@ -1068,7 +1075,7 @@ export async function generateStructuredJson<T>(params: {
                 um?.totalTokenCount ?? inputTokens + outputTokens,
               );
               const costUsd = estimateAiCostUsd(model, inputTokens, outputTokens);
-              recordPaidUsageInCircuitBreaker(costUsd, params.ticketId);
+              recordPaidUsageInCircuitBreaker(costUsd, params.bypassPerTicketCap ? undefined : params.ticketId);
               return {
                 data: parsed,
                 provider: "gemini",
@@ -1193,7 +1200,7 @@ export async function generateStructuredJson<T>(params: {
             payload?.usage?.total_tokens ?? inputTokens + outputTokens,
           );
           const costUsd = estimateAiCostUsd(model, inputTokens, outputTokens);
-          recordPaidUsageInCircuitBreaker(costUsd, params.ticketId);
+          recordPaidUsageInCircuitBreaker(costUsd, params.bypassPerTicketCap ? undefined : params.ticketId);
           return {
             data: parsed,
             provider: "openai",

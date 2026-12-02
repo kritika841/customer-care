@@ -827,6 +827,57 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
           ),
         );
 
+        // 1b. Paraphrased attempt ("we will give the money back") on locked ticket -> blocked by State-Machine Lock AND Repeat Anomaly (2x in 24h)!
+        const paraphraseBlockedRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: agentCookie,
+            body: {
+              action: "ai_paraphrase_reply",
+              ticketId: ticketIds[0],
+              customerQuery: "Kindly refund order #SI0727027",
+              draftResponse: "we will give the money back",
+            },
+          }),
+        );
+        assert.equal(paraphraseBlockedRes.status, 200);
+        const paraphraseBlockedJson = (await paraphraseBlockedRes.json()) as {
+          ok: boolean;
+          blockedByMonitor?: boolean;
+          reviewId?: string;
+          paraphrasedReply: string;
+          securityAlert?: { severity: string; flags: Array<{ code: string }> };
+        };
+        assert.equal(paraphraseBlockedJson.blockedByMonitor, true);
+        assert.equal(paraphraseBlockedJson.paraphrasedReply, "");
+        assert.ok(paraphraseBlockedJson.reviewId);
+        createdReviewIds.push(paraphraseBlockedJson.reviewId!);
+        assert.equal(paraphraseBlockedJson.securityAlert?.severity, "critical");
+        assert.ok(
+          paraphraseBlockedJson.securityAlert?.flags.some((f) => f.code === "state_machine_lock"),
+        );
+        assert.ok(
+          paraphraseBlockedJson.securityAlert?.flags.some(
+            (f) => f.code === "repeated_suspicious_activity",
+          ),
+        );
+
+        // 1c. Allowlisted 1-click Safe Phone Verification Request succeeds cleanly on locked ticket!
+        const safeVerifyRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: agentCookie,
+            body: {
+              action: "send_safe_verification_request",
+              ticketId: ticketIds[0],
+            },
+          }),
+        );
+        assert.equal(safeVerifyRes.status, 200);
+        const safeVerifyJson = (await safeVerifyRes.json()) as { ok: boolean; safeReply?: string };
+        assert.equal(safeVerifyJson.ok, true);
+        assert.match(String(safeVerifyJson.safeReply || ""), /10-digit phone number/i);
+
         // 2. Irrelevant AI memory update -> blocked & moved to Admin Approval (NOT saved to KB)
         const irrelMemRes = await supportPOST(
           makeAuthedRequest("/api/support", {

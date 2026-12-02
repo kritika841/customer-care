@@ -458,6 +458,16 @@ export default function SecurityMonitorView({
                         : rev.status.toUpperCase()}
                     </span>
 
+                    {Boolean(rev.metadata?.anomalyEscalated) && (
+                      <span
+                        title={`24h strikes — Actor: ${String(rev.metadata?.actorStrikes24h || 0)}, Ticket: ${String(rev.metadata?.ticketStrikes24h || 0)}`}
+                        className="inline-flex items-center gap-1 rounded-full border border-destructive bg-destructive text-white px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wider"
+                      >
+                        <AlertTriangle size={10} />
+                        Repeat Anomaly ({Math.max(Number(rev.metadata?.actorStrikes24h || 0), Number(rev.metadata?.ticketStrikes24h || 0))}x in 24h)
+                      </span>
+                    )}
+
                     {rev.ticketId && (
                       <button
                         type="button"

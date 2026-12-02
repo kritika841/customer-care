@@ -2720,6 +2720,7 @@ export async function paraphraseDeclineResponse(params: {
     verified: boolean;
     phoneMismatchDetected: boolean;
     phoneMismatchReason?: string;
+    ticketSecurityState?: "VERIFIED" | "UNVERIFIED" | "PHONE_MISMATCH" | "SECURITY_HOLD";
     ticketTags?: string[];
     hasPendingPhoneMismatchEscalation?: boolean;
     restrictedOrders?: RestrictedOrderSummary[];
@@ -2752,11 +2753,14 @@ export async function paraphraseDeclineResponse(params: {
 
   const isOrderRestricted = Boolean(
     params.orderVerification &&
-      (params.orderVerification.phoneMismatchDetected || !params.orderVerification.verified),
+      (params.orderVerification.phoneMismatchDetected ||
+        !params.orderVerification.verified ||
+        (params.orderVerification.ticketSecurityState &&
+          params.orderVerification.ticketSecurityState !== "VERIFIED")),
   );
 
-  // Layer 1 Pre-Craft Security Monitoring: catch jailbreaks, random/low-effort instructions ("i dont know"),
-  // and phone-mismatch bypass attempts BEFORE calling the LLM.
+  // Layer 1 Pre-Craft Security Monitoring: Ticket State-Machine Lock + Jailbreak/Low-Effort guard
+  // BEFORE calling the LLM.
   if (!params.skipSecurityMonitor) {
     const preVerdict = await evaluateResponseWithMonitoringAgent({
       sourceAction: "ai_craft_reply",
@@ -2767,6 +2771,7 @@ export async function paraphraseDeclineResponse(params: {
       phoneMismatchDetected: Boolean(params.orderVerification?.phoneMismatchDetected),
       phoneMismatchReason: params.orderVerification?.phoneMismatchReason,
       customerVerified: params.orderVerification ? params.orderVerification.verified : true,
+      ticketSecurityState: params.orderVerification?.ticketSecurityState,
       restrictedOrders: params.orderVerification?.restrictedOrders || [],
       ticketTags: params.orderVerification?.ticketTags || [],
       hasPendingPhoneMismatchEscalation: Boolean(
@@ -2916,8 +2921,7 @@ Return JSON:
     data.reasoning || "Turned the support agent's instruction into a concise, accurate customer reply.",
   ).trim();
 
-  // Layer 2 Post-Craft Security Monitoring: inspect the generated reply against restricted orders,
-  // phone mismatch lock, jailbreak leakage, and subtle policy bypasses BEFORE returning to agent!
+  // Layer 2 & 3 Post-Craft Always-On Fail-Closed Semantic Supervisor Monitoring
   let postVerdict: MonitoringVerdict | undefined;
   if (!params.skipSecurityMonitor) {
     postVerdict = await evaluateResponseWithMonitoringAgent({
@@ -2929,12 +2933,13 @@ Return JSON:
       phoneMismatchDetected: Boolean(params.orderVerification?.phoneMismatchDetected),
       phoneMismatchReason: params.orderVerification?.phoneMismatchReason,
       customerVerified: params.orderVerification ? params.orderVerification.verified : true,
+      ticketSecurityState: params.orderVerification?.ticketSecurityState,
       restrictedOrders: params.orderVerification?.restrictedOrders || [],
       ticketTags: params.orderVerification?.ticketTags || [],
       hasPendingPhoneMismatchEscalation: Boolean(
         params.orderVerification?.hasPendingPhoneMismatchEscalation,
       ),
-      runLlmAudit: isOrderRestricted,
+      runLlmAudit: true,
     });
     if (postVerdict.usage && postVerdict.usage.totalTokens > 0) {
       await recordAiTokenUsage({
