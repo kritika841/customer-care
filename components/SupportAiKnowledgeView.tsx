@@ -403,7 +403,13 @@ export default function SupportAiKnowledgeView({
           body: JSON.stringify(payload),
         })
       );
-      if (typeof res.notice === "string" && res.notice) {
+      if (res.blockedByMonitor) {
+        setError(
+          typeof res.notice === "string" && res.notice
+            ? res.notice
+            : "Blocked by Security Monitor — moved to Admin Approval Queue.",
+        );
+      } else if (typeof res.notice === "string" && res.notice) {
         setNotice(res.notice);
       }
       await loadKnowledge();
@@ -469,6 +475,8 @@ export default function SupportAiKnowledgeView({
       const res = await readJson<{
         assistantReply: string;
         operations: Array<{ op: string; summary: string }>;
+        blockedByMonitor?: boolean;
+        notice?: string;
       }>(
         await fetch("/api/support", {
           method: "POST",
@@ -479,6 +487,9 @@ export default function SupportAiKnowledgeView({
           }),
         }),
       );
+      if (res.blockedByMonitor) {
+        setError(res.notice || res.assistantReply);
+      }
       setMemoryHistory((prev) => [
         {
           instruction: text,

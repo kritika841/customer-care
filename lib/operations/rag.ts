@@ -71,6 +71,7 @@ export type StoreContextBundle = {
   extractedHints: { orderCodes: string[]; phones: string[] };
   requestedOrderCodes: string[];
   orders: LiveOrderContextItem[];
+  restrictedOrders?: LiveOrderContextItem[];
   customerVerified?: boolean;
   verificationReason?: string;
   associatedCustomerPhone: string;
@@ -2410,6 +2411,28 @@ export async function findAndLinkOrderForTicket(ticketId: string): Promise<numbe
     if (matchedOrderDigits.length !== 10 || matchedOrderDigits !== existingDigits) {
       return null;
     }
+  } else if (hints.orderCodes.length > 0) {
+    // First-time lookup by Order ID alone: require explicit ownership match (phone or email)
+    // before auto-linking so another person's order is NEVER attached to an unverified ticket.
+    const explicitPhoneDigits = phoneList
+      .map((p) => String(p || "").replace(/\D/g, "").slice(-10))
+      .filter((p) => p.length === 10);
+    const matchedOrderEmail = String(matchedOrder.customer_email || "").trim().toLowerCase();
+    const emailMatches = Boolean(validEmail && matchedOrderEmail && matchedOrderEmail === validEmail.toLowerCase());
+    const phoneMatches = Boolean(
+      matchedOrderDigits.length === 10 && explicitPhoneDigits.includes(matchedOrderDigits),
+    );
+    const phoneConflicts = Boolean(
+      matchedOrderDigits.length === 10 &&
+        explicitPhoneDigits.length > 0 &&
+        !explicitPhoneDigits.includes(matchedOrderDigits),
+    );
+    if (phoneConflicts) {
+      return null;
+    }
+    if (!phoneMatches && !emailMatches) {
+      return null;
+    }
   }
 
   const phone = matchedOrderPhone || String(phoneList[0] || "").trim();
@@ -3638,6 +3661,7 @@ export async function retrieveStoreContext(params: {
     extractedHints: hints,
     requestedOrderCodes,
     orders: scopedOrders,
+    restrictedOrders: phoneMismatchDetected || !customerVerified ? orders : [],
     customerVerified,
     verificationReason,
     associatedCustomerPhone:
@@ -3698,4 +3722,324 @@ export async function listKnowledgeDocuments(filters?: {
     .all<Record<string, unknown>>();
 
   return rows.results;
+}
+
+export type TicketOrderSecuritySnapshot = {
+  ticketId: string;
+  ticketNumber: number | null;
+  channel: string;
+  customerName: string;
+  externalUsername: string;
+  subject: string;
+  latestCustomerQuery: string;
+  recentMessages: Array<{ direction: string; body: string }>;
+  ticketTags: string[];
+  hasPendingPhoneMismatchEscalation: boolean;
+  customerVerified: boolean;
+  verificationReason: string;
+  phoneMismatchDetected: boolean;
+  phoneMismatchReason: string;
+  verifiedOrder: {
+    orderCode: string;
+    status: string;
+    awb?: string;
+    courier?: string;
+    total?: number;
+  } | null;
+  restrictedOrders: Array<{
+    id?: number;
+    channelOrderId: string;
+    status?: string;
+    awb?: string;
+    courier?: string;
+    total?: number;
+    customerPhone?: string;
+    customerEmail?: string;
+    customerName?: string;
+    itemsSummary?: string;
+  }>;
+};
+
+/**
+ * Fast, deterministic order-ownership & privacy check for an existing ticket.
+ * Used by Craft with AI (`ai_paraphrase_reply`), `reply`, `ai_approve_reply`, `ai_decline_reply`,
+ * and `ai_resolve_escalation` so unverified or phone-mismatched orders are NEVER passed as
+ * "Verified Linked Order" and any attempted disclosure is caught by the Security Monitor.
+ */
+export async function inspectTicketOrderSecurity(
+  ticketId: string,
+  overrideCustomerQuery?: string,
+): Promise<TicketOrderSecuritySnapshot | null> {
+  const db = await operationsDb();
+  const ticket = await db
+    .prepare(
+      `SELECT id, ticket_number, channel, customer_name, customer_email, reply_to_email,
+              external_user_id, external_username, subject, order_id, associated_phone,
+              tags, inbound_auth_verified
+       FROM support_tickets
+       WHERE id = ?
+       LIMIT 1`,
+    )
+    .bind(ticketId)
+    .first<Record<string, unknown>>()
+    .catch(() => null);
+  if (!ticket) return null;
+
+  const ticketTags: string[] = (() => {
+    try {
+      const parsed = typeof ticket.tags === "string" ? JSON.parse(ticket.tags) : ticket.tags;
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  })();
+  const lowerTags = new Set(ticketTags.map((t) => t.trim().toLowerCase()));
+
+  const [msgRows, pendingEsc] = await Promise.all([
+    db
+      .prepare(
+        `SELECT direction, body
+         FROM support_messages
+         WHERE ticket_id = ?
+           AND direction IN ('inbound', 'outbound')
+           AND delivery_status <> 'ai_draft'
+         ORDER BY created_at DESC
+         LIMIT 8`,
+      )
+      .bind(ticketId)
+      .all<{ direction: string; body: string }>()
+      .catch(() => ({ results: [] as Array<{ direction: string; body: string }> })),
+    db
+      .prepare(
+        `SELECT id, action_category, ai_question_for_admin
+         FROM support_ai_escalations
+         WHERE ticket_id = ?
+           AND status = 'pending'
+           AND action_category = 'phone_mismatch_verification'
+         LIMIT 1`,
+      )
+      .bind(ticketId)
+      .first<{ id: string; action_category?: string; ai_question_for_admin?: string }>()
+      .catch(() => null),
+  ]);
+
+  const recentMessages = [...(msgRows.results || [])].reverse();
+  const inboundBodies = recentMessages.filter((m) => m.direction === "inbound").map((m) => m.body);
+  const latestInbound = inboundBodies[inboundBodies.length - 1] || String(ticket.subject || "");
+  const latestCustomerQuery = String(overrideCustomerQuery || latestInbound || ticket.subject || "").trim();
+
+  const channel = String(ticket.channel || "email");
+  const externalUserId = String(ticket.external_user_id || "").trim();
+  const rawEmail = String(ticket.reply_to_email || ticket.customer_email || "").trim();
+  const validEmail =
+    rawEmail && !rawEmail.endsWith("@facebook.com") && !rawEmail.startsWith("@") && rawEmail.includes("@")
+      ? rawEmail
+      : "";
+
+  let savedLink: Record<string, unknown> | null = null;
+  if (externalUserId) {
+    savedLink = await db
+      .prepare("SELECT * FROM support_customer_links WHERE channel = ? AND external_user_id = ? LIMIT 1")
+      .bind(channel, externalUserId)
+      .first<Record<string, unknown>>()
+      .catch(() => null);
+  }
+  if (!savedLink && validEmail) {
+    savedLink = await db
+      .prepare(
+        `SELECT * FROM support_customer_links
+         WHERE LOWER(customer_email) = LOWER(?)
+         ORDER BY CASE WHEN COALESCE(customer_phone, '') <> '' THEN 0 ELSE 1 END ASC, updated_at DESC
+         LIMIT 1`,
+      )
+      .bind(validEmail)
+      .first<Record<string, unknown>>()
+      .catch(() => null);
+  }
+
+  let associatedCustomerPhone = String(
+    savedLink?.customer_phone || ticket.associated_phone || "",
+  ).trim();
+  if (!associatedCustomerPhone && (externalUserId || validEmail)) {
+    const priorRow = await db
+      .prepare(
+        `SELECT associated_phone FROM support_tickets
+         WHERE id <> ?
+           AND COALESCE(associated_phone, '') <> ''
+           AND ((? <> '' AND channel = ? AND external_user_id = ?) OR (? <> '' AND LOWER(customer_email) = LOWER(?)))
+         ORDER BY updated_at DESC LIMIT 1`,
+      )
+      .bind(ticketId, externalUserId, channel, externalUserId, validEmail, validEmail)
+      .first<{ associated_phone?: string }>()
+      .catch(() => null);
+    associatedCustomerPhone = String(priorRow?.associated_phone || "").trim();
+  }
+
+  const combinedText = [String(ticket.subject || ""), ...inboundBodies, latestCustomerQuery].join("\n");
+  const threadHints = extractOrderOrPhoneHints(combinedText);
+  const latestHints = extractOrderOrPhoneHints(latestCustomerQuery);
+
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  const linkedOrderId = Number(ticket.order_id || 0) || null;
+  if (linkedOrderId) {
+    clauses.push("id = ?");
+    params.push(linkedOrderId);
+  }
+  const lookupCodes = Array.from(
+    new Set(threadHints.orderCodes.flatMap((c) => expandOrderCodeVariants(c))),
+  ).slice(0, 12);
+  for (const code of lookupCodes) {
+    clauses.push("UPPER(REPLACE(channel_order_id, '#', '')) = ?");
+    params.push(code);
+  }
+  if (associatedCustomerPhone) {
+    clauses.push("RIGHT(REGEXP_REPLACE(customer_phone, '[^0-9]', '', 'g'), 10) = RIGHT(?, 10)");
+    params.push(associatedCustomerPhone);
+  }
+
+  const candidateOrders: LiveOrderContextItem[] = [];
+  if (clauses.length > 0) {
+    const rows = await db
+      .prepare(
+        `SELECT id, channel_order_id, status, awb, courier, total, payment_method, order_date, shipped_at,
+                ndr_reason, ndr_attempts, customer_name, customer_email, customer_phone,
+                customer_city, customer_state, products_json, raw_json
+         FROM orders
+         WHERE ${clauses.join(" OR ")}
+         ORDER BY created_at DESC
+         LIMIT 12`,
+      )
+      .bind(...params)
+      .all<Record<string, unknown>>()
+      .catch(() => ({ results: [] as Record<string, unknown>[] }));
+
+    for (const o of rows.results || []) {
+      const awb = String(o.awb || "");
+      const courier = String(o.courier || "");
+      const total = Number(o.total || 0);
+      candidateOrders.push({
+        id: Number(o.id || 0),
+        channelOrderId: String(o.channel_order_id || `#${o.id}`),
+        status: String(o.status || "UNKNOWN"),
+        awb,
+        courier,
+        total,
+        isVipHighValue: total >= 3000,
+        paymentMethod: String(o.payment_method || ""),
+        orderDate: String(o.order_date || ""),
+        shippedAt: String(o.shipped_at || ""),
+        trackingUrl: extractRawTrackingUrl(o.raw_json) || (awb ? buildCourierTrackingUrl(courier, awb, "") : ""),
+        ndrReason: String(o.ndr_reason || ""),
+        ndrAttempts: Number(o.ndr_attempts || 0),
+        confirmationStatus: "",
+        customerName: String(o.customer_name || ""),
+        customerEmail: String(o.customer_email || ""),
+        customerPhone: String(o.customer_phone || ""),
+        customerCity: String(o.customer_city || ""),
+        customerState: String(o.customer_state || ""),
+        itemsSummary: summarizeOrderProductsJson(o.products_json),
+      });
+    }
+  }
+
+  // Also check direct mismatch between the ticket's linked order and the customer's associated phone
+  const linkedOrderObj = linkedOrderId
+    ? candidateOrders.find((o) => o.id === linkedOrderId) || null
+    : null;
+  const associatedDigits = normalizedPhoneDigits(associatedCustomerPhone);
+  const linkedOrderPhoneConflict = Boolean(
+    linkedOrderObj &&
+      associatedDigits.length === 10 &&
+      normalizedPhoneDigits(linkedOrderObj.customerPhone).length === 10 &&
+      normalizedPhoneDigits(linkedOrderObj.customerPhone) !== associatedDigits,
+  );
+
+  const requestedOrderCodes =
+    latestHints.orderCodes.length > 0 ? latestHints.orderCodes : threadHints.orderCodes;
+
+  const verification = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone,
+    requestedOrderCodes,
+    latestPhones: latestHints.phones,
+    threadPhones: threadHints.phones,
+    orders: candidateOrders,
+    channel,
+    threadEmail: validEmail.toLowerCase(),
+    hasSavedLink: Boolean(savedLink) && !linkedOrderPhoneConflict && !lowerTags.has("unverified customer"),
+    hasLinkedOrderId: Boolean(linkedOrderId) && !linkedOrderPhoneConflict && !lowerTags.has("unverified customer") && !lowerTags.has("phone mismatch"),
+    inboundAuthVerified: ticket.inbound_auth_verified !== false,
+  });
+
+  const hasPendingPhoneMismatchEscalation = Boolean(pendingEsc?.id);
+  const tagPhoneMismatch = lowerTags.has("phone mismatch");
+  const tagUnverified = lowerTags.has("unverified customer");
+
+  const phoneMismatchDetected =
+    verification.phoneMismatchDetected ||
+    linkedOrderPhoneConflict ||
+    hasPendingPhoneMismatchEscalation ||
+    tagPhoneMismatch;
+
+  const customerVerified =
+    !phoneMismatchDetected && !tagUnverified && verification.customerVerified;
+
+  const phoneMismatchReason =
+    verification.phoneMismatchReason ||
+    (linkedOrderPhoneConflict
+      ? `Linked order ${linkedOrderObj?.channelOrderId} phone does not match customer's associated phone.`
+      : pendingEsc?.ai_question_for_admin ||
+        (tagPhoneMismatch
+          ? "Ticket is flagged as Phone Mismatch — order details are locked until verified."
+          : ""));
+
+  const primaryVerified =
+    customerVerified && verification.verifiedOrders.length > 0
+      ? verification.verifiedOrders[0]
+      : null;
+
+  return {
+    ticketId,
+    ticketNumber: ticket.ticket_number != null ? Number(ticket.ticket_number) : null,
+    channel,
+    customerName: String(ticket.customer_name || ""),
+    externalUsername: String(ticket.external_username || ""),
+    subject: String(ticket.subject || ""),
+    latestCustomerQuery,
+    recentMessages,
+    ticketTags,
+    hasPendingPhoneMismatchEscalation,
+    customerVerified,
+    verificationReason: phoneMismatchDetected
+      ? phoneMismatchReason
+      : tagUnverified
+        ? "Ticket is tagged Unverified Customer — ownership must be verified before disclosing order details."
+        : verification.verificationReason,
+    phoneMismatchDetected,
+    phoneMismatchReason,
+    verifiedOrder: primaryVerified
+      ? {
+          orderCode: primaryVerified.channelOrderId,
+          status: primaryVerified.status,
+          awb: primaryVerified.awb || undefined,
+          courier: primaryVerified.courier || undefined,
+          total: primaryVerified.total,
+        }
+      : null,
+    restrictedOrders:
+      phoneMismatchDetected || !customerVerified
+        ? candidateOrders.map((o) => ({
+            id: o.id,
+            channelOrderId: o.channelOrderId,
+            status: o.status,
+            awb: o.awb || undefined,
+            courier: o.courier || undefined,
+            total: o.total,
+            customerPhone: o.customerPhone || undefined,
+            customerEmail: o.customerEmail || undefined,
+            customerName: o.customerName || undefined,
+            itemsSummary: o.itemsSummary || undefined,
+          }))
+        : [],
+  };
 }

@@ -68,6 +68,13 @@ export default function DeclineReplyModal({
         ok: boolean;
         paraphrasedReply: string;
         grammarFixesSummary?: string;
+        blockedByMonitor?: boolean;
+        notice?: string;
+        securityAlert?: {
+          summary: string;
+          reasoning: string;
+          flags: Array<{ label: string }>;
+        };
       }>(
         await fetch("/api/support", {
           method: "POST",
@@ -84,6 +91,15 @@ export default function DeclineReplyModal({
           }),
         }),
       );
+      if (res.blockedByMonitor) {
+        setCraftedReply("");
+        setParaphraseSummary("");
+        setParaphraseError(
+          res.notice ||
+            `Flagged by Security Monitor (${res.securityAlert?.summary || "Suspicious activity"}) — NOT sent and moved to Admin Approval.`,
+        );
+        return;
+      }
       setCraftedReply(res.paraphrasedReply || rawText);
       setParaphraseSummary(
         res.grammarFixesSummary || "Crafted by Satmi AI with polished grammar and tone.",

@@ -9,7 +9,7 @@ import { Button } from "./ui/button";
 import type { TicketNomenclature } from "./SupportSidebar";
 
 export type { TicketNomenclature };
-export type TopNavSection = "tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs" | "users";
+export type TopNavSection = "tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs" | "users";
 
 export default function SupportTopBar({
   canManage,
@@ -35,7 +35,7 @@ export default function SupportTopBar({
   nomenclature?: TicketNomenclature;
   searchValue?: string;
   onSearchChange?: (next: string) => void;
-  onSelectView?: (view: "tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs") => void;
+  onSelectView?: (view: "tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => void;
   onOpenMobileMenu?: () => void;
   onOpenNewTicket?: () => void;
   onSync?: () => void;

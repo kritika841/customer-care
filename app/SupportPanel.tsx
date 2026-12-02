@@ -38,11 +38,13 @@ import {
   Coins,
   Eye,
   Ban,
+  ShieldAlert,
 } from "lucide-react";
 import SupportSidebar from "../components/SupportSidebar";
 import SupportTopBar from "../components/SupportTopBar";
 import SupportInsightsView, { type InsightsData } from "../components/SupportInsightsView";
 import SupportAiKnowledgeView from "../components/SupportAiKnowledgeView";
+import SecurityMonitorView from "../components/SecurityMonitorView";
 import TicketAiAssistantCard, { type AiEscalationItem } from "../components/TicketAiAssistantCard";
 import CustomerProfileSidebar from "../components/CustomerProfileSidebar";
 import ExcelReviewTable, { type ExcelColumnDef } from "../components/ExcelReviewTable";
@@ -108,7 +110,7 @@ export default function SupportPanel({
   userLabel?: string;
   userEmail?: string;
   userRole?: string;
-  initialView?: "tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs";
+  initialView?: "tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs";
   initialQuery?: string;
 }) {
   const [data, setData] = useState<Data>(empty);
@@ -130,6 +132,13 @@ export default function SupportPanel({
     source: "ai_crafted" | "ai_draft";
   } | null>(null);
   const [craftBusy, setCraftBusy] = useState(false);
+  const [securityBlockBanner, setSecurityBlockBanner] = useState<{
+    reviewId: string;
+    severity: string;
+    summary: string;
+    reasoning: string;
+    flags: Array<{ code: string; label: string; severity: string; detail: string }>;
+  } | null>(null);
   const [noteBody, setNoteBody] = useState("");
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
   const [notesPanelOpen, setNotesPanelOpen] = useState(true);
@@ -166,7 +175,7 @@ export default function SupportPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs">(initialView);
+  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs">(initialView);
   const [listLayout, setListLayout] = useState<"grid" | "list">("list");
   const [selectedTickets, setSelectedTickets] = useState<string[]>([]);
   const [bulkAssignee, setBulkAssignee] = useState("");
@@ -470,7 +479,7 @@ export default function SupportPanel({
   }
 
   const selectView = useCallback(
-    (next: "tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs") => {
+    (next: "tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => {
       setViewMode(next);
       if (next === "tickets") {
         setQueue("all");
@@ -481,7 +490,7 @@ export default function SupportPanel({
         setChannelFilter("all");
         setPage(1);
         setSelected("");
-      } else if (next === "delays" || next === "calls") {
+      } else if (next === "delays" || next === "calls" || next === "security") {
         setSelected("");
       }
       if (typeof window !== "undefined") {
@@ -523,6 +532,7 @@ export default function SupportPanel({
     setSelected(ticketId);
     setBody("");
     setCraftedReply(null);
+    setSecurityBlockBanner(null);
     setNoteBody("");
     setPendingAttachments([]);
     setActiveMacro(null);
@@ -665,6 +675,15 @@ export default function SupportPanel({
         deliveryStatus?: string;
         deliveryError?: string;
         deleted?: boolean;
+        blockedByMonitor?: boolean;
+        reviewId?: string;
+        securityAlert?: {
+          reviewId: string;
+          severity: string;
+          summary: string;
+          reasoning: string;
+          flags: Array<{ code: string; label: string; severity: string; detail: string }>;
+        };
       }>(
         await fetch("/api/support", {
           method: "POST",
@@ -682,6 +701,16 @@ export default function SupportPanel({
           ),
         })
       );
+      if (result.blockedByMonitor && result.securityAlert) {
+        setCraftedReply(null);
+        setSecurityBlockBanner(result.securityAlert);
+        await load(true);
+        setError(
+          result.notice ||
+            `Blocked by Security Monitor (${result.securityAlert.summary}) — moved to Admin Approval.`,
+        );
+        return false;
+      }
       if (result.deleted) {
         deletedTicketIdRef.current = targetTicketId ?? selected;
         setSelected("");
@@ -730,6 +759,16 @@ export default function SupportPanel({
         grammarFixesSummary?: string;
         reasoning?: string;
         usage?: { totalTokens?: number; estimatedCostUsd?: number };
+        blockedByMonitor?: boolean;
+        reviewId?: string;
+        notice?: string;
+        securityAlert?: {
+          reviewId: string;
+          severity: string;
+          summary: string;
+          reasoning: string;
+          flags: Array<{ code: string; label: string; severity: string; detail: string }>;
+        };
       }>(
         await fetch("/api/support", {
           method: "POST",
@@ -752,6 +791,17 @@ export default function SupportPanel({
           signal: AbortSignal.timeout(60000),
         }),
       );
+      if (res.blockedByMonitor && res.securityAlert) {
+        setCraftedReply(null);
+        setSecurityBlockBanner(res.securityAlert);
+        setError(
+          res.notice ||
+            `Blocked by Security Monitor (${res.securityAlert.summary}) — moved to Admin Approval.`,
+        );
+        void load(true);
+        return;
+      }
+      setSecurityBlockBanner(null);
       setCraftedReply({
         reply: String(res.paraphrasedReply || "").trim(),
         summary:
@@ -1308,6 +1358,7 @@ export default function SupportPanel({
         delayedOrdersCount={Number(data.summary.delayed_shipments || 0)}
         scheduledCallsCount={Number(data.summary.scheduled_calls || 0)}
         overdueCallsCount={Number(data.summary.overdue_calls || 0)}
+        securityPendingCount={Number(data.summary.security_pending || 0)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
         onSelectView={(next) => {
@@ -1497,6 +1548,17 @@ export default function SupportPanel({
             <SupportErrorBoundary fallbackTitle="Call Schedule view failed to render">
               <ScheduledCallsView
                 canManage={canManage}
+                onOpenTicket={(ticketId) => {
+                  selectView("tickets");
+                  openTicket(ticketId);
+                }}
+                onRefreshDashboard={() => void load()}
+              />
+            </SupportErrorBoundary>
+          ) : viewMode === "security" && canManage ? (
+            <SupportErrorBoundary fallbackTitle="Security Monitor view failed to render">
+              <SecurityMonitorView
+                isAdmin={hasAdminRole}
                 onOpenTicket={(ticketId) => {
                   selectView("tickets");
                   openTicket(ticketId);
@@ -2884,6 +2946,70 @@ export default function SupportPanel({
                         </span>
                       );
                     })}
+                  </div>
+                )}
+
+                {/* Security Monitoring Blocked Card (Response NOT sent — Moved to Admin Approval) */}
+                {securityBlockBanner && (
+                  <div
+                    data-testid="workspace-security-blocked-card"
+                    className="rounded-2xl border border-destructive/50 bg-destructive/10 p-3.5 space-y-2.5 shadow-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 rounded-full bg-destructive/20 border border-destructive/40 px-2.5 py-0.5 text-[11px] font-bold text-destructive">
+                          <ShieldAlert size={12} />
+                          Flagged by Security Monitor — Response NOT Sent
+                        </span>
+                        <span className="rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-bold uppercase text-amber-800 dark:text-amber-300">
+                          Moved to Admin Approval Queue
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSecurityBlockBanner(null)}
+                        className="text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+
+                    {securityBlockBanner.flags.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {securityBlockBanner.flags.map((f, idx) => (
+                          <span
+                            key={`${f.code}-${idx}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-destructive/35 bg-background/80 px-2 py-0.5 text-[10px] font-semibold text-destructive"
+                          >
+                            <AlertTriangle size={10} />
+                            {f.label}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <p className="text-xs text-foreground leading-relaxed">
+                      {securityBlockBanner.reasoning || securityBlockBanner.summary}
+                    </p>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-muted-foreground">
+                      <span>
+                        This query and attempted response are held for Administrator review (ID:{" "}
+                        <code className="font-mono text-foreground">{securityBlockBanner.reviewId}</code>).
+                      </span>
+                      {canManage && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelected("");
+                            selectView("security");
+                          }}
+                          className="inline-flex items-center gap-1 font-semibold text-primary hover:underline cursor-pointer"
+                        >
+                          Open Security Monitor <ArrowUpRight size={12} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 

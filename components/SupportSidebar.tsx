@@ -13,6 +13,7 @@ import {
   PackageX,
   PhoneCall,
   Settings,
+  ShieldAlert,
   Sparkles,
   Users,
   X,
@@ -23,6 +24,7 @@ export type SidebarNavSection =
   | "queue"
   | "delays"
   | "calls"
+  | "security"
   | "ai"
   | "insights"
   | "settings"
@@ -44,6 +46,7 @@ export default function SupportSidebar({
   delayedOrdersCount = 0,
   scheduledCallsCount = 0,
   overdueCallsCount = 0,
+  securityPendingCount = 0,
   mobileOpen = false,
   onCloseMobile,
   onSelectView,
@@ -57,9 +60,10 @@ export default function SupportSidebar({
   delayedOrdersCount?: number;
   scheduledCallsCount?: number;
   overdueCallsCount?: number;
+  securityPendingCount?: number;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
-  onSelectView?: (view: "tickets" | "queue" | "delays" | "calls" | "ai" | "insights" | "settings" | "logs") => void;
+  onSelectView?: (view: "tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const pluralLabel = nomenclature.plural.trim() || "Tickets";
@@ -108,6 +112,15 @@ export default function SupportSidebar({
       badge: scheduledCallsCount > 0 ? scheduledCallsCount : undefined,
       badgeTone: overdueCallsCount > 0 ? "red" : "amber",
       show: true,
+    },
+    {
+      key: "security",
+      label: "Security Monitor",
+      href: "/?view=security",
+      icon: <ShieldAlert size={17} className="shrink-0" />,
+      badge: securityPendingCount > 0 ? securityPendingCount : undefined,
+      badgeTone: "red",
+      show: canManage,
     },
     {
       key: "ai",
@@ -294,6 +307,7 @@ export default function SupportSidebar({
                           | "queue"
                           | "delays"
                           | "calls"
+                          | "security"
                           | "ai"
                           | "insights"
                           | "settings"

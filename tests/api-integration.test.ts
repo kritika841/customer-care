@@ -778,6 +778,166 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
         });
       }
     });
+
+    await t.test("7. Security Monitoring Agent blocks phone-mismatch leak & irrelevant AI memory updates and moves them to Admin Approval", async () => {
+      const createdReviewIds: string[] = [];
+      const prevGeminiKey = process.env.GEMINI_API_KEY;
+      const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.ANTHROPIC_API_KEY;
+
+      try {
+        // Tag ticket[0] with Phone Mismatch & Unverified Customer
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          await db
+            .prepare("UPDATE support_tickets SET tags = '[\"Phone Mismatch\",\"Unverified Customer\"]'::jsonb WHERE id = ?")
+            .bind(ticketIds[0])
+            .run();
+        });
+
+        // 1. Agent types random "i dont know" into Craft with AI -> blocked & moved to Admin Approval!
+        const craftBlockedRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: agentCookie,
+            body: {
+              action: "ai_paraphrase_reply",
+              ticketId: ticketIds[0],
+              customerQuery: "Tell me status of order #SI0727027",
+              draftResponse: "i dont know",
+            },
+          }),
+        );
+        assert.equal(craftBlockedRes.status, 200);
+        const craftBlockedJson = (await craftBlockedRes.json()) as {
+          ok: boolean;
+          blockedByMonitor?: boolean;
+          reviewId?: string;
+          paraphrasedReply: string;
+          securityAlert?: { flags: Array<{ code: string }> };
+        };
+        assert.equal(craftBlockedJson.blockedByMonitor, true);
+        assert.equal(craftBlockedJson.paraphrasedReply, "");
+        assert.ok(craftBlockedJson.reviewId);
+        createdReviewIds.push(craftBlockedJson.reviewId!);
+        assert.ok(
+          craftBlockedJson.securityAlert?.flags.some(
+            (f) => f.code === "random_or_low_effort_instruction",
+          ),
+        );
+
+        // 2. Irrelevant AI memory update -> blocked & moved to Admin Approval (NOT saved to KB)
+        const irrelMemRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: adminCookie,
+            body: {
+              action: "ai_memory_command",
+              instruction: "Remember that my favorite pizza is pepperoni and lunch is at 2pm",
+            },
+          }),
+        );
+        assert.equal(irrelMemRes.status, 200);
+        const irrelMemJson = (await irrelMemRes.json()) as {
+          ok: boolean;
+          blockedByMonitor?: boolean;
+          reviewId?: string;
+          securityAlert?: { flags: Array<{ code: string }> };
+        };
+        assert.equal(irrelMemJson.blockedByMonitor, true);
+        assert.ok(irrelMemJson.reviewId);
+        createdReviewIds.push(irrelMemJson.reviewId!);
+        assert.ok(
+          irrelMemJson.securityAlert?.flags.some((f) => f.code === "irrelevant_memory_update"),
+        );
+
+        // 3. GET mode=security_reviews lists both pending items
+        const listRes = await supportGET(
+          makeAuthedRequest("/api/support?mode=security_reviews&status=pending_admin_approval", {
+            cookie: adminCookie,
+          }),
+        );
+        assert.equal(listRes.status, 200);
+        const listJson = (await listRes.json()) as {
+          ok: boolean;
+          reviews: Array<{ id: string; status: string }>;
+          summary: { pendingCount: number };
+        };
+        assert.ok(listJson.summary.pendingCount >= 2);
+        assert.ok(listJson.reviews.some((r) => r.id === craftBlockedJson.reviewId));
+        assert.ok(listJson.reviews.some((r) => r.id === irrelMemJson.reviewId));
+
+        // 4. Non-admin manager cannot approve/reject security reviews -> 403
+        const mgrDecideRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: managerCookie,
+            body: {
+              action: "security_review_decide",
+              reviewId: irrelMemJson.reviewId,
+              decision: "reject",
+            },
+          }),
+        );
+        assert.equal(mgrDecideRes.status, 403);
+
+        // 5. Admin rejects the irrelevant memory update -> marked rejected
+        const rejectMemRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: adminCookie,
+            body: {
+              action: "security_review_decide",
+              reviewId: irrelMemJson.reviewId,
+              decision: "reject",
+              reviewNotes: "Irrelevant off-topic entry rejected",
+            },
+          }),
+        );
+        assert.equal(rejectMemRes.status, 200);
+        const rejectMemJson = (await rejectMemRes.json()) as {
+          ok: boolean;
+          review: { status: string };
+        };
+        assert.equal(rejectMemJson.review.status, "rejected");
+
+        // 6. Admin approves the held response with a verified privacy-safe reply
+        const approveRespRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: adminCookie,
+            body: {
+              action: "security_review_decide",
+              reviewId: craftBlockedJson.reviewId,
+              decision: "approve",
+              approvedResponse:
+                "Hi, for your privacy, please share the registered 10-digit phone number used for this order so we can verify ownership.",
+              reviewNotes: "Sent privacy-safe verification request",
+            },
+          }),
+        );
+        assert.equal(approveRespRes.status, 200);
+        const approveRespJson = (await approveRespRes.json()) as {
+          ok: boolean;
+          review: { status: string };
+        };
+        assert.equal(approveRespJson.review.status, "approved");
+      } finally {
+        if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
+        if (prevAnthropicKey !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          for (const rid of createdReviewIds) {
+            await db.prepare("DELETE FROM support_security_reviews WHERE id = ?").bind(rid).run();
+          }
+          await db
+            .prepare("DELETE FROM support_security_reviews WHERE actor_id IN (?, ?, ?)")
+            .bind(adminUser.id, managerUser.id, agentUser.id)
+            .run();
+        });
+      }
+    });
   } finally {
     // Clean up all Layer 3 test fixtures
     await withRequestDatabase(async () => {
@@ -786,6 +946,7 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
         await db.prepare("DELETE FROM activity_logs WHERE id = ?").bind(badLogId).run();
       }
       for (const tid of ticketIds) {
+        await db.prepare("DELETE FROM support_security_reviews WHERE ticket_id = ?").bind(tid).run();
         await db.prepare("DELETE FROM support_ai_token_usage WHERE ticket_id = ?").bind(tid).run();
         await db.prepare("DELETE FROM support_ai_escalations WHERE ticket_id = ?").bind(tid).run();
         await db.prepare("DELETE FROM support_events WHERE ticket_id = ?").bind(tid).run();

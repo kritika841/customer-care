@@ -494,6 +494,9 @@ export default function AgentQueueView({
                       ok: boolean;
                       paraphrasedReply: string;
                       grammarFixesSummary?: string;
+                      blockedByMonitor?: boolean;
+                      notice?: string;
+                      securityAlert?: { summary: string; reasoning: string };
                     }>(
                       await fetch("/api/support", {
                         method: "POST",
@@ -511,6 +514,14 @@ export default function AgentQueueView({
                         }),
                       }),
                     );
+                    if (res.blockedByMonitor) {
+                      setCraftedOutput("", "");
+                      setParaphraseErr(
+                        res.notice ||
+                          `Flagged by Security Monitor (${res.securityAlert?.summary || "Suspicious activity"}) — NOT sent and moved to Admin Approval.`,
+                      );
+                      return;
+                    }
                     setCraftedOutput(
                       res.paraphrasedReply || instruction,
                       res.grammarFixesSummary || "Crafted by Satmi AI from your instruction.",

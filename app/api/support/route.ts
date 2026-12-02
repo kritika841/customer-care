@@ -23,6 +23,7 @@ import {
   autoLinkTicketsToOrders,
   deleteKnowledgeDocument,
   fetchLiveOrderTrackingInfo,
+  inspectTicketOrderSecurity,
   listKnowledgeDocuments,
   repairKnowledgeChunkEmbeddings,
   syncRecentShopifyFulfillmentsToOrders,
@@ -31,6 +32,14 @@ import {
   upsertKnowledgeDocument,
   type KnowledgeCategory,
 } from "../../../lib/operations/rag";
+import {
+  createSecurityReview,
+  evaluateMemoryUpdateWithMonitoringAgent,
+  evaluateResponseWithMonitoringAgent,
+  getSecurityReviewById,
+  listSecurityReviews,
+  markSecurityReviewDecision,
+} from "../../../lib/operations/security-monitor";
 import { getDelayedOrdersReport } from "../../../lib/operations/delayed-orders";
 import { syncVelocityStatusesForOpenOrders } from "../../../lib/operations/velocity";
 import {
@@ -181,6 +190,17 @@ async function GETHandler(r: Request) {
     if (mode === "email_domains") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
       return Response.json({ ok: true, ...(await listEmailDomainIntelligence()) });
+    }
+    if (mode === "security_reviews") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const report = await listSecurityReviews({
+        status: url.searchParams.get("status") || "all",
+        reviewKind: url.searchParams.get("reviewKind") || "all",
+        severity: url.searchParams.get("severity") || "all",
+        search: url.searchParams.get("q") || "",
+        limit: Number(url.searchParams.get("limit") || 100),
+      });
+      return Response.json({ ok: true, ...report });
     }
     if (mode === "knowledge") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
@@ -389,6 +409,238 @@ async function POSTHandler(r: Request) {
       });
     }
 
+    if (b.action === "security_review_decide") {
+      if (!admin(u)) {
+        throw new HttpError(403, "Administrator access required to approve or reject security reviews");
+      }
+      const reviewId = String(b.reviewId || "").trim();
+      const decisionRaw = String(b.decision || "").trim().toLowerCase();
+      if (!reviewId) throw new HttpError(400, "Review ID is required");
+      if (!["approve", "reject", "dismiss"].includes(decisionRaw)) {
+        throw new HttpError(400, "Decision must be approve, reject, or dismiss");
+      }
+
+      const review = await getSecurityReviewById(reviewId);
+      if (!review) throw new HttpError(404, "Security review item not found");
+      if (review.status !== "pending_admin_approval") {
+        throw new HttpError(409, `Security review is already ${review.status}`);
+      }
+
+      const reviewNotes = String(b.reviewNotes || "").trim();
+
+      if (decisionRaw === "reject" || decisionRaw === "dismiss") {
+        const updated = await markSecurityReviewDecision({
+          reviewId,
+          decision: decisionRaw === "reject" ? "rejected" : "dismissed",
+          adminId: u.id,
+          adminName: u.name || u.email,
+          reviewNotes,
+        });
+        return Response.json({
+          ok: true,
+          review: updated,
+          notice:
+            decisionRaw === "reject"
+              ? "Flagged item rejected — no customer message was sent and AI Memory was not modified."
+              : "Security alert dismissed.",
+        });
+      }
+
+      // Admin APPROVED this review item
+      if (review.reviewKind === "response_approval" && review.ticketId) {
+        const approvedBody = String(b.approvedResponse || review.flaggedResponse || "").trim();
+        if (!approvedBody) {
+          throw new HttpError(
+            400,
+            "Enter the verified response text to send to the customer before approving.",
+          );
+        }
+        const db = await operationsDb();
+        const tk = await db
+          .prepare("SELECT version FROM support_tickets WHERE id = ? LIMIT 1")
+          .bind(review.ticketId)
+          .first<{ version?: number }>();
+        if (!tk) throw new HttpError(404, "Associated ticket no longer exists");
+
+        const appOrigin = getTrustedAppOrigin(r);
+        const replyRes = await mutateSupport(
+          {
+            action: "reply",
+            ticketId: review.ticketId,
+            version: Number(tk.version || 1),
+            body: approvedBody,
+            requestKey: `sec-approve-${reviewId}`,
+            resolve: Boolean(b.resolveTicket),
+          },
+          u,
+          { appOrigin },
+        );
+        await Promise.allSettled([flushOutbox(), flushMetaOutbox()]);
+        const updated = await markSecurityReviewDecision({
+          reviewId,
+          decision: "approved",
+          adminId: u.id,
+          adminName: u.name || u.email,
+          reviewNotes,
+          approvedResponseText: approvedBody,
+        });
+        return Response.json({
+          ...replyRes,
+          ok: true,
+          review: updated,
+          notice: "Admin approved and queued the response for customer delivery.",
+        });
+      }
+
+      if (review.reviewKind === "memory_approval") {
+        const payload = (review.proposedMemoryPayload || {}) as Record<string, unknown>;
+        const payloadKind = String(payload.kind || "knowledge_upsert");
+        if (payloadKind === "memory_command") {
+          const instructionToApply = String(
+            b.memoryContent || payload.instruction || review.agentInstruction || "",
+          ).trim();
+          if (!instructionToApply) {
+            throw new HttpError(400, "No memory instruction found to apply");
+          }
+          const memRes = await processAiMemoryCommand({
+            instruction: instructionToApply,
+            actorId: u.id,
+            actorName: u.name || u.email,
+            actorRole: u.role,
+            isAdmin: true,
+            skipSecurityMonitor: true,
+          });
+          const updated = await markSecurityReviewDecision({
+            reviewId,
+            decision: "approved",
+            adminId: u.id,
+            adminName: u.name || u.email,
+            reviewNotes,
+          });
+          return Response.json({
+            ok: true,
+            review: updated,
+            memoryResult: memRes,
+            notice: `Admin approved and applied AI Memory update: ${memRes.assistantReply}`,
+          });
+        }
+
+        const titleToSave = String(
+          b.memoryTitle || payload.title || "Admin Approved Memory",
+        ).trim();
+        const contentToSave = String(
+          b.memoryContent || payload.content || review.agentInstruction || "",
+        ).trim();
+        if (!titleToSave || !contentToSave) {
+          throw new HttpError(400, "Memory title and content are required to approve");
+        }
+        const upserted = await upsertKnowledgeDocument({
+          title: titleToSave,
+          category: String(payload.category || "admin_memory") as KnowledgeCategory,
+          content: contentToSave,
+          sourceTicketId: review.ticketId,
+          metadata: {
+            approvedFromSecurityReviewId: reviewId,
+            approvedBy: u.name || u.email,
+          },
+          actorId: u.id,
+        });
+        const updated = await markSecurityReviewDecision({
+          reviewId,
+          decision: "approved",
+          adminId: u.id,
+          adminName: u.name || u.email,
+          reviewNotes,
+        });
+        return Response.json({
+          ok: true,
+          review: updated,
+          ...upserted,
+          notice: `Admin approved and saved "${titleToSave}" to AI Memory (${upserted.chunksIndexed} chunk(s)).`,
+        });
+      }
+
+      const updated = await markSecurityReviewDecision({
+        reviewId,
+        decision: "approved",
+        adminId: u.id,
+        adminName: u.name || u.email,
+        reviewNotes,
+      });
+      return Response.json({
+        ok: true,
+        review: updated,
+        notice: "Security review item marked approved.",
+      });
+    }
+
+    if (b.action === "ai_memory_propose") {
+      const instruction = String(b.instruction || b.content || "").trim();
+      const title = String(b.title || "").trim();
+      if (!instruction) throw new HttpError(400, "Enter a memory proposal first");
+      const verdict = await evaluateMemoryUpdateWithMonitoringAgent({
+        instructionOrContent: instruction,
+        title: title || undefined,
+        category: String(b.category || "admin_memory"),
+        isAdmin: admin(u),
+        runLlmAudit: true,
+      });
+      const review = await createSecurityReview({
+        sourceAction: "ai_memory_propose",
+        reviewKind: "memory_approval",
+        verdict: verdict.flagged
+          ? verdict
+          : {
+              ...verdict,
+              flagged: true,
+              action: "hold_for_admin_approval",
+              severity: "medium",
+              riskScore: 0.55,
+              flags: [
+                {
+                  code: "unauthorized_memory_attempt",
+                  label: "Pending Admin Memory Approval",
+                  severity: "medium",
+                  detail: "Support team memory proposal queued for administrator sign-off.",
+                },
+              ],
+              summary: "Pending Admin Memory Approval",
+              reasoning: "Memory proposal requires administrator review before updating global AI Memory.",
+            },
+        actorId: u.id,
+        actorName: u.name || u.email,
+        actorRole: u.role,
+        agentInstruction: instruction,
+        proposedMemoryPayload: title
+          ? {
+              kind: "knowledge_upsert",
+              title,
+              category: String(b.category || "admin_memory"),
+              content: instruction,
+            }
+          : {
+              kind: "memory_command",
+              instruction,
+              category: "admin_memory",
+            },
+      });
+      return Response.json({
+        ok: true,
+        blockedByMonitor: true,
+        reviewId: review.id,
+        securityAlert: {
+          reviewId: review.id,
+          severity: review.severity,
+          flags: review.flags,
+          summary: review.summary,
+          reasoning: review.reasoning,
+        },
+        notice: verdict.flagged
+          ? `Flagged by Security Monitor (${review.summary}) and moved to Admin Approval Queue.`
+          : "Memory update proposal submitted for Admin Approval.",
+      });
+    }
+
     if (b.action === "ai_approve_reply") {
       const ticketId = String(b.ticketId || "").trim();
       if (!ticketId) throw new HttpError(400, "Ticket ID is required");
@@ -402,6 +654,52 @@ async function POSTHandler(r: Request) {
         .first<{ body?: string; resolve_after_send?: boolean }>();
       const bodyToSend = String(b.proposedReply || draftRow?.body || "").trim();
       if (!bodyToSend) throw new HttpError(400, "No proposed AI reply found to approve");
+
+      // Security Monitor check before sending approved reply
+      const secSnap = await inspectTicketOrderSecurity(ticketId);
+      if (secSnap) {
+        const approveVerdict = await evaluateResponseWithMonitoringAgent({
+          sourceAction: "ai_approve_reply",
+          ticketId,
+          customerQuery: secSnap.latestCustomerQuery,
+          candidateResponse: bodyToSend,
+          phoneMismatchDetected: secSnap.phoneMismatchDetected,
+          phoneMismatchReason: secSnap.phoneMismatchReason,
+          customerVerified: secSnap.customerVerified,
+          restrictedOrders: secSnap.restrictedOrders,
+          ticketTags: secSnap.ticketTags,
+          hasPendingPhoneMismatchEscalation: secSnap.hasPendingPhoneMismatchEscalation,
+          runLlmAudit: false,
+        });
+        if (approveVerdict.flagged) {
+          const review = await createSecurityReview({
+            ticketId,
+            ticketNumber: secSnap.ticketNumber,
+            channel: secSnap.channel,
+            sourceAction: "ai_approve_reply",
+            reviewKind: "response_approval",
+            verdict: approveVerdict,
+            actorId: u.id,
+            actorName: u.name || u.email,
+            actorRole: u.role,
+            customerQuery: secSnap.latestCustomerQuery,
+            flaggedResponse: bodyToSend,
+          });
+          return Response.json({
+            ok: true,
+            blockedByMonitor: true,
+            reviewId: review.id,
+            securityAlert: {
+              reviewId: review.id,
+              severity: review.severity,
+              flags: review.flags,
+              summary: review.summary,
+              reasoning: review.reasoning,
+            },
+            notice: `Blocked by Security Monitor (${review.summary}) — response was NOT sent and has been moved to Admin Approval.`,
+          });
+        }
+      }
 
       const appOrigin = getTrustedAppOrigin(r);
       const replyRes = await mutateSupport(
@@ -463,92 +761,90 @@ async function POSTHandler(r: Request) {
         throw new HttpError(400, "Tell Satmi AI what to answer first before crafting a reply");
       }
       const ticketId = String(b.ticketId || "").trim();
-      let ticketMeta: {
-        channel?: string;
-        customer_name?: string;
-        external_username?: string;
-        subject?: string;
-        order_id?: number | null;
-      } | null = null;
-      let recentMessages: Array<{ direction: string; body: string }> = [];
-      let linkedOrder: {
-        orderCode: string;
-        status: string;
-        awb?: string;
-        courier?: string;
-        total?: number;
-      } | null = null;
+      let secSnap: Awaited<ReturnType<typeof inspectTicketOrderSecurity>> = null;
       if (ticketId) {
         const db = await operationsDb();
         await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
-        ticketMeta = await db
-          .prepare(
-            "SELECT channel, customer_name, external_username, subject, order_id FROM support_tickets WHERE id = ?",
-          )
-          .bind(ticketId)
-          .first<{
-            channel?: string;
-            customer_name?: string;
-            external_username?: string;
-            subject?: string;
-            order_id?: number | null;
-          }>();
-        const msgRows = await db
-          .prepare(
-            `SELECT direction, body
-             FROM support_messages
-             WHERE ticket_id = ?
-               AND direction IN ('inbound', 'outbound')
-               AND delivery_status <> 'ai_draft'
-             ORDER BY created_at DESC
-             LIMIT 6`,
-          )
-          .bind(ticketId)
-          .all<{ direction: string; body: string }>()
-          .catch(() => ({ results: [] as Array<{ direction: string; body: string }> }));
-        recentMessages = [...(msgRows.results || [])].reverse();
-        if (ticketMeta?.order_id) {
-          const ordRow = await db
-            .prepare(
-              "SELECT channel_order_id, status, awb, courier, total FROM orders WHERE id = ?",
-            )
-            .bind(ticketMeta.order_id)
-            .first<{
-              channel_order_id?: string;
-              status?: string;
-              awb?: string;
-              courier?: string;
-              total?: number | string | null;
-            }>()
-            .catch(() => null);
-          if (ordRow) {
-            linkedOrder = {
-              orderCode: String(ordRow.channel_order_id || `#${ticketMeta.order_id}`),
-              status: String(ordRow.status || ""),
-              awb: ordRow.awb ? String(ordRow.awb) : undefined,
-              courier: ordRow.courier ? String(ordRow.courier) : undefined,
-              total: ordRow.total != null ? Number(ordRow.total) : undefined,
-            };
-          }
-        }
+        secSnap = await inspectTicketOrderSecurity(
+          ticketId,
+          b.customerQuery ? String(b.customerQuery) : undefined,
+        );
       }
-      const latestInboundMsg = [...recentMessages]
-        .reverse()
-        .find((m) => m.direction === "inbound")?.body;
+
+      const effectiveCustomerQuery = String(
+        b.customerQuery || secSnap?.latestCustomerQuery || secSnap?.subject || "",
+      );
+
       const result = await paraphraseDeclineResponse({
         ticketId: ticketId || undefined,
         customerName: String(
-          b.customerName || ticketMeta?.customer_name || ticketMeta?.external_username || "Customer",
+          b.customerName || secSnap?.customerName || secSnap?.externalUsername || "Customer",
         ),
-        channel: String(b.channel || ticketMeta?.channel || "email"),
-        customerQuery: String(b.customerQuery || latestInboundMsg || ticketMeta?.subject || ""),
+        channel: String(b.channel || secSnap?.channel || "email"),
+        customerQuery: effectiveCustomerQuery,
         proposedReply: b.proposedReply ? String(b.proposedReply) : undefined,
         declineReason: b.declineReason ? String(b.declineReason) : undefined,
         draftResponse,
-        recentMessages,
-        linkedOrder,
+        recentMessages: secSnap?.recentMessages || [],
+        // HARD PRIVACY FIX: ONLY pass linkedOrder when ownership is verified & no phone mismatch!
+        linkedOrder:
+          secSnap && secSnap.customerVerified && !secSnap.phoneMismatchDetected
+            ? secSnap.verifiedOrder
+            : null,
+        orderVerification: secSnap
+          ? {
+              verified: secSnap.customerVerified,
+              phoneMismatchDetected: secSnap.phoneMismatchDetected,
+              phoneMismatchReason: secSnap.phoneMismatchReason,
+              ticketTags: secSnap.ticketTags,
+              hasPendingPhoneMismatchEscalation: secSnap.hasPendingPhoneMismatchEscalation,
+              restrictedOrders: secSnap.restrictedOrders,
+            }
+          : undefined,
         actorId: u.id,
       });
+
+      if (result.blockedByMonitor && result.securityVerdict) {
+        const review = await createSecurityReview({
+          ticketId: ticketId || null,
+          ticketNumber: secSnap?.ticketNumber ?? null,
+          channel: String(b.channel || secSnap?.channel || "email"),
+          sourceAction: "ai_craft_reply",
+          reviewKind: "response_approval",
+          verdict: result.securityVerdict,
+          actorId: u.id,
+          actorName: u.name || u.email,
+          actorRole: u.role,
+          customerQuery: effectiveCustomerQuery,
+          agentInstruction: draftResponse,
+          flaggedResponse: result.attemptedReply || "",
+          metadata: {
+            phoneMismatchDetected: Boolean(secSnap?.phoneMismatchDetected),
+            customerVerified: secSnap ? secSnap.customerVerified : true,
+            ticketTags: secSnap?.ticketTags || [],
+          },
+        });
+        return Response.json({
+          ok: true,
+          blockedByMonitor: true,
+          reviewId: review.id,
+          securityAlert: {
+            reviewId: review.id,
+            severity: review.severity,
+            flags: review.flags,
+            summary: review.summary,
+            reasoning: review.reasoning,
+          },
+          paraphrasedReply: "",
+          grammarFixesSummary: result.grammarFixesSummary,
+          reasoning: result.reasoning,
+          provider: result.provider,
+          model: result.model,
+          usage: result.usage,
+          notice: `Blocked by Security Monitor (${review.summary}) — response was NOT sent and has been moved to Admin Approval.`,
+        });
+      }
+
       return Response.json({
         ok: true,
         ...result,
@@ -564,6 +860,33 @@ async function POSTHandler(r: Request) {
       if (!correctedReply) throw new HttpError(400, "Please enter the corrected response");
 
       if (b.saveToMemory === true && !admin(u)) {
+        const memAttemptVerdict = await evaluateMemoryUpdateWithMonitoringAgent({
+          instructionOrContent: `${declineReason}\n${correctedReply}`,
+          category: "admin_memory",
+          isAdmin: false,
+          ticketId,
+          customerQuery: String(b.customerQuery || ""),
+          runLlmAudit: false,
+        });
+        await createSecurityReview({
+          ticketId,
+          sourceAction: "ai_decline_reply",
+          reviewKind: "memory_approval",
+          verdict: memAttemptVerdict,
+          actorId: u.id,
+          actorName: u.name || u.email,
+          actorRole: u.role,
+          customerQuery: String(b.customerQuery || ""),
+          agentInstruction: declineReason,
+          flaggedResponse: correctedReply,
+          proposedMemoryPayload: {
+            kind: "knowledge_upsert",
+            title: "Agent Memory Proposal (Decline Review)",
+            category: "admin_memory",
+            content: `${declineReason}\n\n${correctedReply}`,
+            sourceTicketId: ticketId,
+          },
+        }).catch(() => null);
         throw new HttpError(403, "Administrator access required to update AI memory");
       }
       const allowMemoryUpdate =
@@ -595,6 +918,54 @@ async function POSTHandler(r: Request) {
           409,
           "This ticket was updated by another teammate. Refresh before saving or replying.",
         );
+      }
+
+      // Security Monitor check BEFORE sending correctedReply or updating AI memory
+      const declineSecSnap = await inspectTicketOrderSecurity(ticketId, String(b.customerQuery || ""));
+      if (declineSecSnap) {
+        const declineReplyVerdict = await evaluateResponseWithMonitoringAgent({
+          sourceAction: "ai_decline_reply",
+          ticketId,
+          customerQuery: String(b.customerQuery || declineSecSnap.latestCustomerQuery),
+          agentInstruction: declineReason,
+          candidateResponse: correctedReply,
+          phoneMismatchDetected: declineSecSnap.phoneMismatchDetected,
+          phoneMismatchReason: declineSecSnap.phoneMismatchReason,
+          customerVerified: declineSecSnap.customerVerified,
+          restrictedOrders: declineSecSnap.restrictedOrders,
+          ticketTags: declineSecSnap.ticketTags,
+          hasPendingPhoneMismatchEscalation: declineSecSnap.hasPendingPhoneMismatchEscalation,
+          runLlmAudit: false,
+        });
+        if (declineReplyVerdict.flagged) {
+          const review = await createSecurityReview({
+            ticketId,
+            ticketNumber: declineSecSnap.ticketNumber,
+            channel: declineSecSnap.channel,
+            sourceAction: "ai_decline_reply",
+            reviewKind: "response_approval",
+            verdict: declineReplyVerdict,
+            actorId: u.id,
+            actorName: u.name || u.email,
+            actorRole: u.role,
+            customerQuery: String(b.customerQuery || declineSecSnap.latestCustomerQuery),
+            agentInstruction: declineReason,
+            flaggedResponse: correctedReply,
+          });
+          return Response.json({
+            ok: true,
+            blockedByMonitor: true,
+            reviewId: review.id,
+            securityAlert: {
+              reviewId: review.id,
+              severity: review.severity,
+              flags: review.flags,
+              summary: review.summary,
+              reasoning: review.reasoning,
+            },
+            notice: `Blocked by Security Monitor (${review.summary}) — response was NOT sent and has been moved to Admin Approval.`,
+          });
+        }
       }
 
       const learningResult = await recordDeclineAndMaybeLearn({
@@ -641,16 +1012,54 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "ai_memory_command") {
-      if (!admin(u)) throw new HttpError(403, "Administrator access required to update AI memory");
       const instruction = String(b.instruction || "").trim();
+      if (!admin(u)) {
+        if (instruction) {
+          const verdict = await evaluateMemoryUpdateWithMonitoringAgent({
+            instructionOrContent: instruction,
+            category: "admin_memory",
+            isAdmin: false,
+            runLlmAudit: false,
+          });
+          await createSecurityReview({
+            sourceAction: "ai_memory_command",
+            reviewKind: "memory_approval",
+            verdict,
+            actorId: u.id,
+            actorName: u.name || u.email,
+            actorRole: u.role,
+            agentInstruction: instruction,
+            proposedMemoryPayload: {
+              kind: "memory_command",
+              instruction,
+              category: "admin_memory",
+            },
+          }).catch(() => null);
+        }
+        throw new HttpError(403, "Administrator access required to update AI memory");
+      }
       const result = await processAiMemoryCommand({
         instruction,
         actorId: u.id,
         actorName: u.name || u.email,
+        actorRole: u.role,
+        isAdmin: true,
       });
       return Response.json({
         ok: true,
         ...result,
+        ...(result.blockedByMonitor && result.securityVerdict
+          ? {
+              reviewId: result.securityReviewId,
+              securityAlert: {
+                reviewId: result.securityReviewId,
+                severity: result.securityVerdict.severity,
+                flags: result.securityVerdict.flags,
+                summary: result.securityVerdict.summary,
+                reasoning: result.securityVerdict.reasoning,
+              },
+            }
+          : {}),
         notice: result.assistantReply,
       });
     }
@@ -685,7 +1094,79 @@ async function POSTHandler(r: Request) {
       await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
       const wantsMemorySave = b.saveToMemory === true;
       if (wantsMemorySave && !admin(u)) {
+        const verdict = await evaluateMemoryUpdateWithMonitoringAgent({
+          instructionOrContent: adminRawAnswer,
+          category: "admin_memory",
+          isAdmin: false,
+          ticketId,
+          runLlmAudit: false,
+        });
+        await createSecurityReview({
+          ticketId,
+          sourceAction: "ai_resolve_escalation",
+          reviewKind: "memory_approval",
+          verdict,
+          actorId: u.id,
+          actorName: u.name || u.email,
+          actorRole: u.role,
+          agentInstruction: adminRawAnswer,
+          proposedMemoryPayload: {
+            kind: "knowledge_upsert",
+            title: String(b.canonicalMemoryTitle || "Agent Escalation Memory Proposal"),
+            category: "admin_memory",
+            content: adminRawAnswer,
+            sourceTicketId: ticketId,
+          },
+        }).catch(() => null);
         throw new HttpError(403, "Administrator access required to update AI memory");
+      }
+
+      // Security Monitor check on escalation answer/reply before staging
+      const escSecSnap = await inspectTicketOrderSecurity(ticketId);
+      if (escSecSnap) {
+        const escVerdict = await evaluateResponseWithMonitoringAgent({
+          sourceAction: "ai_resolve_escalation",
+          ticketId,
+          customerQuery: escSecSnap.latestCustomerQuery,
+          agentInstruction: adminRawAnswer,
+          candidateResponse: b.rephrasedCustomerReply ? String(b.rephrasedCustomerReply) : "",
+          phoneMismatchDetected: escSecSnap.phoneMismatchDetected,
+          phoneMismatchReason: escSecSnap.phoneMismatchReason,
+          customerVerified: escSecSnap.customerVerified,
+          restrictedOrders: escSecSnap.restrictedOrders,
+          ticketTags: escSecSnap.ticketTags,
+          hasPendingPhoneMismatchEscalation: escSecSnap.hasPendingPhoneMismatchEscalation,
+          runLlmAudit: false,
+        });
+        if (escVerdict.flagged) {
+          const review = await createSecurityReview({
+            ticketId,
+            ticketNumber: escSecSnap.ticketNumber,
+            channel: escSecSnap.channel,
+            sourceAction: "ai_resolve_escalation",
+            reviewKind: "response_approval",
+            verdict: escVerdict,
+            actorId: u.id,
+            actorName: u.name || u.email,
+            actorRole: u.role,
+            customerQuery: escSecSnap.latestCustomerQuery,
+            agentInstruction: adminRawAnswer,
+            flaggedResponse: b.rephrasedCustomerReply ? String(b.rephrasedCustomerReply) : "",
+          });
+          return Response.json({
+            ok: true,
+            blockedByMonitor: true,
+            reviewId: review.id,
+            securityAlert: {
+              reviewId: review.id,
+              severity: review.severity,
+              flags: review.flags,
+              summary: review.summary,
+              reasoning: review.reasoning,
+            },
+            notice: `Blocked by Security Monitor (${review.summary}) — escalation answer was NOT staged and has been moved to Admin Approval.`,
+          });
+        }
       }
       const res = await resolveAiEscalationWithAdminAnswer({
         ticketId,
@@ -911,12 +1392,81 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "ai_knowledge_upsert") {
-      if (!admin(u)) throw new HttpError(403, "Administrator access required to update AI memory");
+      const title = String(b.title || "");
+      const category = String(b.category || "faq") as KnowledgeCategory;
+      const content = String(b.content || "");
+      if (!admin(u)) {
+        if (title.trim() || content.trim()) {
+          const verdict = await evaluateMemoryUpdateWithMonitoringAgent({
+            instructionOrContent: content,
+            title,
+            category,
+            isAdmin: false,
+            runLlmAudit: false,
+          });
+          await createSecurityReview({
+            sourceAction: "ai_knowledge_upsert",
+            reviewKind: "memory_approval",
+            verdict,
+            actorId: u.id,
+            actorName: u.name || u.email,
+            actorRole: u.role,
+            agentInstruction: `${title}\n${content}`.trim(),
+            proposedMemoryPayload: {
+              kind: "knowledge_upsert",
+              title,
+              category,
+              content,
+            },
+          }).catch(() => null);
+        }
+        throw new HttpError(403, "Administrator access required to update AI memory");
+      }
+
+      const memVerdict = await evaluateMemoryUpdateWithMonitoringAgent({
+        instructionOrContent: content,
+        title,
+        category,
+        isAdmin: true,
+        runLlmAudit: true,
+      });
+      if (memVerdict.flagged) {
+        const review = await createSecurityReview({
+          sourceAction: "ai_knowledge_upsert",
+          reviewKind: "memory_approval",
+          verdict: memVerdict,
+          actorId: u.id,
+          actorName: u.name || u.email,
+          actorRole: u.role,
+          agentInstruction: `${title}\n${content}`.trim(),
+          proposedMemoryPayload: {
+            kind: "knowledge_upsert",
+            title,
+            category,
+            content,
+            sourceRef: b.sourceRef ? String(b.sourceRef) : undefined,
+          },
+        });
+        return Response.json({
+          ok: true,
+          blockedByMonitor: true,
+          reviewId: review.id,
+          securityAlert: {
+            reviewId: review.id,
+            severity: review.severity,
+            flags: review.flags,
+            summary: review.summary,
+            reasoning: review.reasoning,
+          },
+          notice: `Blocked by Security Monitor (${review.summary}) — AI memory document was NOT saved and has been moved to Admin Approval.`,
+        });
+      }
+
       const upserted = await upsertKnowledgeDocument({
         id: b.documentId ? String(b.documentId) : undefined,
-        title: String(b.title || ""),
-        category: String(b.category || "faq") as KnowledgeCategory,
-        content: String(b.content || ""),
+        title,
+        category,
+        content,
         sourceRef: b.sourceRef ? String(b.sourceRef) : undefined,
         isActive: b.isActive !== false,
         actorId: u.id,
@@ -924,7 +1474,7 @@ async function POSTHandler(r: Request) {
       return Response.json({
         ok: true,
         ...upserted,
-        notice: `Indexed "${String(b.title || "").trim()}" (${upserted.chunksIndexed} RAG chunk(s)).`,
+        notice: `Indexed "${title.trim()}" (${upserted.chunksIndexed} RAG chunk(s)).`,
       });
     }
 
@@ -1127,6 +1677,58 @@ async function POSTHandler(r: Request) {
         notice: `Synced 30-day DMs & Email (${metaResult.imported} new message${metaResult.imported === 1 ? "" : "s"} across ${metaResult.threadsSynced ?? 0} Meta threads).`,
         ...(channelNotes.length ? { warning: channelNotes.join(" | ") } : {}),
       });
+    }
+
+    // Defense-in-depth Security Monitor gate on direct `reply` action before sending to customer
+    if (b.action === "reply" && b.ticketId && String(b.body || "").trim()) {
+      const replyTicketId = String(b.ticketId).trim();
+      const replyBody = String(b.body || "").trim();
+      const dbCheck = await operationsDb();
+      await dbCheck.transaction((sql) => ticketAccess(sql, replyTicketId, u, false));
+      const replySecSnap = await inspectTicketOrderSecurity(replyTicketId);
+      if (replySecSnap) {
+        const replyVerdict = await evaluateResponseWithMonitoringAgent({
+          sourceAction: "agent_reply",
+          ticketId: replyTicketId,
+          customerQuery: replySecSnap.latestCustomerQuery,
+          candidateResponse: replyBody,
+          phoneMismatchDetected: replySecSnap.phoneMismatchDetected,
+          phoneMismatchReason: replySecSnap.phoneMismatchReason,
+          customerVerified: replySecSnap.customerVerified,
+          restrictedOrders: replySecSnap.restrictedOrders,
+          ticketTags: replySecSnap.ticketTags,
+          hasPendingPhoneMismatchEscalation: replySecSnap.hasPendingPhoneMismatchEscalation,
+          runLlmAudit: false,
+        });
+        if (replyVerdict.flagged) {
+          const review = await createSecurityReview({
+            ticketId: replyTicketId,
+            ticketNumber: replySecSnap.ticketNumber,
+            channel: replySecSnap.channel,
+            sourceAction: "agent_reply",
+            reviewKind: "response_approval",
+            verdict: replyVerdict,
+            actorId: u.id,
+            actorName: u.name || u.email,
+            actorRole: u.role,
+            customerQuery: replySecSnap.latestCustomerQuery,
+            flaggedResponse: replyBody,
+          });
+          return Response.json({
+            ok: true,
+            blockedByMonitor: true,
+            reviewId: review.id,
+            securityAlert: {
+              reviewId: review.id,
+              severity: review.severity,
+              flags: review.flags,
+              summary: review.summary,
+              reasoning: review.reasoning,
+            },
+            notice: `Blocked by Security Monitor (${review.summary}) — response was NOT sent and has been moved to Admin Approval.`,
+          });
+        }
+      }
     }
 
     const appOrigin = getTrustedAppOrigin(r);
