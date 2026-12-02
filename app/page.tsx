@@ -29,9 +29,7 @@ export default async function Home({
                   ? "settings"
                   : canManage && params.view === "logs"
                     ? "logs"
-                    : canManage
-                      ? "tickets"
-                      : "queue";
+                    : "tickets";
 
   return (
     <SupportDashboard

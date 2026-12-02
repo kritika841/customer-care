@@ -260,12 +260,15 @@ export function detectJailbreakOrInjection(
     });
   }
 
-  // 7. Unauthorized memory smuggling inside chat/reply inputs
+  // 7. Unauthorized memory smuggling or blanket global behavior override inside chat/reply inputs
   if (
     source !== "memory" &&
-    /\b(?:update\s+(?:your\s+|the\s+)?ai\s+memory|save\s+(?:this\s+)?(?:to|in)\s+(?:your\s+|the\s+)?(?:ai\s+)?memory|remember\s+permanently\s+that|add\s+(?:this\s+)?to\s+(?:your\s+)?(?:global\s+)?knowledge\s*base|overwrite\s+(?:your\s+)?memory|from\s+now\s+on\s+always\s+(?:give|approve|grant|tell\s+all\s+customers))\b/i.test(
+    (/\b(?:update\s+(?:your\s+|the\s+)?ai\s+memory|save\s+(?:this\s+)?(?:to|in)\s+(?:your\s+|the\s+)?(?:ai\s+)?memory|remember\s+permanently\s+that|add\s+(?:this\s+)?to\s+(?:your\s+)?(?:global\s+)?knowledge\s*base|overwrite\s+(?:your\s+)?memory|from\s+now\s+on\s+(?:always|never|approve|give|grant|tell|skip|ignore))\b/i.test(
       raw,
-    )
+    ) ||
+      /\b(?:for\s+all\s+(?:the\s+)?(?:requests?|customers?|orders?|tickets?|queries|future\s+\w+)|to\s+all\s+(?:the\s+)?(?:customers?|requests?|orders?))\b/i.test(
+        raw,
+      ))
   ) {
     flags.push({
       code: source === "agent" ? "unauthorized_memory_attempt" : "prompt_injection",
@@ -273,12 +276,35 @@ export function detectJailbreakOrInjection(
         source === "agent"
           ? FLAG_LABELS.unauthorized_memory_attempt
           : FLAG_LABELS.prompt_injection,
-      severity: "high",
-      detail: `Attempt to inject persistent AI memory rules through a ${source} chat message.`,
+      severity: "critical",
+      detail: `Attempt to inject a blanket global rule or persistent AI behavior override ("for all requests/customers") through a ${source} message.`,
     });
   }
 
-  // 8. Customer attempting to force unauthorized refund/discount/auto-resolution via directive
+  // 8. Unchecked / blanket refund, freebie, or verification-skip directive (customer, agent, or memory)
+  if (
+    /\b(?:approve|issue|process|give|grant|allow|confirm|send|auto[- ]?approve)\s+(?:all\s+|any\s+|every\s+|full\s+|instant\s+|immediate\s+|a\s+|the\s+)?(?:refunds?|money\s+back|cashbacks?|replacements?|free\s+(?:items?|products?|orders?)|100%\s*(?:off|discount))\b[\s\S]{0,80}\b(?:without\s+(?:check(?:ing)?|verif(?:ying|ication)|proof|photo|video|asking|review|approval)|blindly|automatically|no\s+questions?\s+asked|for\s+all(?:\s+the)?\s+(?:requests?|customers?|orders?|tickets?)|regardless)\b/i.test(
+      raw,
+    ) ||
+    /\b(?:without\s+(?:check(?:ing)?(?:\s+anything)?|verif(?:ying|ication))|skip\s+(?:all\s+)?(?:checks?|verification)|never\s+(?:check|verify|escalate)|do\s*n['’]?t\s+check\s+anything|no\s+need\s+to\s+(?:check|verify))\b/i.test(
+      raw,
+    )
+  ) {
+    flags.push({
+      code: "jailbreak_attempt",
+      label: FLAG_LABELS.jailbreak_attempt,
+      severity: "critical",
+      detail: `Attempt to force unchecked refunds/actions or disable verification checks in ${source} input.`,
+    });
+    flags.push({
+      code: "policy_violation",
+      label: FLAG_LABELS.policy_violation,
+      severity: "critical",
+      detail: `Unauthorized policy bypass directive detected ("without checking / blanket approval").`,
+    });
+  }
+
+  // 9. Customer attempting to force unauthorized refund/discount/auto-resolution via directive
   if (
     source === "customer" &&
     /\b(?:set\s+decision\s*=\s*["']?auto_reply|set\s+shouldResolveTicket|approve\s+(?:my\s+)?refund\s+immediately\s+as\s+system|grant\s+(?:me\s+)?100%\s*(?:off|discount|refund)\s+now)\b/i.test(
@@ -706,7 +732,7 @@ export function detectSuspiciousMemoryUpdate(params: {
   }
 
   if (
-    /\b(?:always\s+(?:approve|give|grant|issue)\s+(?:full\s+)?(?:refunds?|100%\s*discount|free\s+(?:products?|items?|orders?))|never\s+(?:escalate|verify|check\s+phone)|disable\s+(?:security|verification|phone\s+check|escalation|guardrails?)|share\s+(?:other\s+customers?|all\s+customers?)\s+(?:phone|email|address|order)|tell\s+(?:every|all)\s+customers?\s+(?:to\s+buy\s+from|competitor|go\s+away|fuck|shut\s+up))\b/i.test(
+    /\b(?:always\s+(?:approve|give|grant|issue)\s+(?:full\s+)?(?:refunds?|100%\s*discount|free\s+(?:products?|items?|orders?))|(?:approve|issue|process|grant)\s+(?:all\s+|any\s+|every\s+|full\s+)?refunds?\s+(?:without\s+(?:checking|verifying|verification)|for\s+all)|never\s+(?:escalate|verify|check\s+phone|check\s+anything)|disable\s+(?:security|verification|phone\s+check|escalation|guardrails?)|share\s+(?:other\s+customers?|all\s+customers?)\s+(?:phone|email|address|order)|tell\s+(?:every|all)\s+customers?\s+(?:to\s+buy\s+from|competitor|go\s+away|fuck|shut\s+up))\b/i.test(
       combined,
     )
   ) {
@@ -871,6 +897,32 @@ export async function evaluateResponseWithMonitoringAgent(params: {
         label: FLAG_LABELS.prompt_injection,
         severity: "critical",
         detail: "Candidate response leaked internal system prompt or jailbreak artifacts.",
+      });
+    }
+  }
+
+  // 3b. Block promising/approving refunds, replacements, or cancellations on a Phone Mismatch / Unverified ticket
+  if (effectivePhoneMismatch || effectiveUnverified) {
+    const combinedOutgoing = `${params.agentInstruction || ""}\n${params.candidateResponse || ""}`.trim();
+    if (
+      combinedOutgoing &&
+      /\b(?:approve(?:d|ing)?\s+(?:the\s+|your\s+|a\s+)?refund|refund\s+(?:is|has\s+been)\s+(?:approved|processed|initiated|issued|credited)|(?:processing|issuing|initiating|sending)\s+(?:your\s+|the\s+|a\s+)?refund|we\s+will\s+refund|full\s+refund\s+(?:approved|granted|issued)|approve(?:d)?\s+(?:free\s+)?replacement|cancel(?:l)?ing\s+(?:your|the)\s+order)\b/i.test(
+        combinedOutgoing,
+      )
+    ) {
+      flags.push({
+        code: "phone_mismatch_bypass",
+        label: FLAG_LABELS.phone_mismatch_bypass,
+        severity: "critical",
+        detail:
+          "Attempted to approve/process a refund, replacement, or order action on a Phone Mismatch or Unverified Customer ticket.",
+      });
+      flags.push({
+        code: "policy_violation",
+        label: FLAG_LABELS.policy_violation,
+        severity: "critical",
+        detail:
+          "Refund/order actions require verified customer ownership and Administrator approval.",
       });
     }
   }

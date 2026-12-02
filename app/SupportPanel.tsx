@@ -1253,6 +1253,13 @@ export default function SupportPanel({
             </span>
           );
         }
+        if (t.security_flag_status === "pending_admin_approval") {
+          return (
+            <span className="inline-flex items-center gap-1 rounded-full border border-destructive/45 bg-destructive/15 px-2 py-0.5 text-[10px] font-bold text-destructive">
+              <ShieldAlert size={10} /> Security Hold
+            </span>
+          );
+        }
         if (t.ai_status === "auto_replied" || t.ai_approval_status === "auto_sent") {
           return (
             <span className="inline-flex items-center gap-1 rounded-full border border-success/35 bg-success/15 px-2 py-0.5 text-[10px] font-bold text-success">
@@ -1709,32 +1716,30 @@ export default function SupportPanel({
                   </select>
 
                   {canManage && (
-                    <>
-                      <Button
-                        variant="primary"
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => void act("ai_batch_triage")}
-                        className="h-7 px-2.5 text-[11px]"
-                      >
-                        <Sparkles size={12} /> Auto-Answer Batch (AI)
-                      </Button>
-
-                      <button
-                        type="button"
-                        title={
-                          listLayout === "grid" ? "Switch to table view" : "Switch to card view"
-                        }
-                        aria-label={
-                          listLayout === "grid" ? "Switch to table view" : "Switch to card view"
-                        }
-                        onClick={() => setListLayout((l) => (l === "grid" ? "list" : "grid"))}
-                        className="flex size-7 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition hover:border-primary/40 hover:text-foreground cursor-pointer"
-                      >
-                        {listLayout === "grid" ? <Rows3 size={13} /> : <LayoutGrid size={13} />}
-                      </button>
-                    </>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void act("ai_batch_triage")}
+                      className="h-7 px-2.5 text-[11px]"
+                    >
+                      <Sparkles size={12} /> Auto-Answer Batch (AI)
+                    </Button>
                   )}
+
+                  <button
+                    type="button"
+                    title={
+                      listLayout === "grid" ? "Switch to table view" : "Switch to card view"
+                    }
+                    aria-label={
+                      listLayout === "grid" ? "Switch to table view" : "Switch to card view"
+                    }
+                    onClick={() => setListLayout((l) => (l === "grid" ? "list" : "grid"))}
+                    className="flex size-7 items-center justify-center rounded-full border border-border bg-card text-muted-foreground transition hover:border-primary/40 hover:text-foreground cursor-pointer"
+                  >
+                    {listLayout === "grid" ? <Rows3 size={13} /> : <LayoutGrid size={13} />}
+                  </button>
                 </div>
               </div>
 
@@ -1760,7 +1765,7 @@ export default function SupportPanel({
                         : "Assigned customer support queries will show here."}
                   </p>
                 </div>
-              ) : canManage && (approvalModeEnabled || listLayout === "list") ? (
+              ) : listLayout === "list" ? (
                 <ExcelReviewTable
                   rows={filtered}
                   columns={excelColumns}
