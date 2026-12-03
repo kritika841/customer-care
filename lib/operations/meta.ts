@@ -1791,6 +1791,7 @@ type GraphIgComment = {
       timestamp?: string;
       hidden?: boolean;
     }>;
+    paging?: { next?: string };
   };
 };
 
@@ -1810,12 +1811,37 @@ type GraphFbComment = {
       is_hidden?: boolean;
       user_likes?: boolean;
     }>;
+    paging?: { next?: string };
   };
 };
 
+async function collectAllGraphPages<T>(
+  initialItems: T[],
+  nextUrl: string | undefined,
+  accessToken: string,
+  maxExtraPages = 20
+): Promise<T[]> {
+  const all = [...initialItems];
+  let cursor = nextUrl;
+  for (let p = 0; p < maxExtraPages && cursor; p++) {
+    try {
+      const page = await graphGetUrl<{ data?: T[]; paging?: { next?: string } }>(
+        cursor,
+        accessToken,
+        25000
+      );
+      if (page.data?.length) all.push(...page.data);
+      cursor = page.paging?.next;
+    } catch {
+      break;
+    }
+  }
+  return all;
+}
+
 /**
- * Syncs Instagram media comments and Facebook Page post comments (from the latest 50 posts/reels,
- * optionally constrained by `lookbackDays` when > 0; 0 imports all comments on those latest posts)
+ * Syncs ALL-TIME Instagram media comments and Facebook Page post comments across all paginated posts/reels
+ * (optionally constrained by `lookbackDays` when > 0; 0 imports all-time comments across all posts)
  * directly into the separated `support_social_posts` and `support_social_comments` tables
  * (never touching `support_tickets`).
  */
@@ -1869,25 +1895,33 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
           };
           continue;
         }
-        const mediaRes = await graphGet<{
-          data?: Array<{
-            id: string;
-            caption?: string;
-            media_type?: string;
-            media_url?: string;
-            thumbnail_url?: string;
-            permalink?: string;
-            timestamp?: string;
-            comments?: { data?: GraphIgComment[] };
-          }>;
+        type GraphIgMedia = {
+          id: string;
+          caption?: string;
+          media_type?: string;
+          media_url?: string;
+          thumbnail_url?: string;
+          permalink?: string;
+          timestamp?: string;
+          comments?: { data?: GraphIgComment[]; paging?: { next?: string } };
+        };
+        const firstMediaPage = await graphGet<{
+          data?: GraphIgMedia[];
+          paging?: { next?: string };
         }>(
-          `/${mediaOwner}/media?limit=50&fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,comments.limit(50){id,text,username,from,timestamp,hidden,replies.limit(20){id,text,username,from,timestamp,hidden}}`,
+          `/${mediaOwner}/media?limit=50&fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,comments.limit(100){id,text,username,from,timestamp,hidden,replies.limit(50){id,text,username,from,timestamp,hidden}}`,
           accessToken,
           base,
           25000
         );
+        const allIgMedia = await collectAllGraphPages<GraphIgMedia>(
+          firstMediaPage.data || [],
+          firstMediaPage.paging?.next,
+          accessToken,
+          30
+        );
 
-        for (const media of mediaRes.data || []) {
+        for (const media of allIgMedia) {
           if (!media.id) continue;
           const postDbId = `ig_post:${media.id}`;
           const postedAt = media.timestamp ? new Date(media.timestamp).toISOString() : null;
@@ -1927,13 +1961,23 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
             );
           };
 
+          const allPostComments = await collectAllGraphPages<GraphIgComment>(
+            media.comments?.data || [],
+            media.comments?.paging?.next,
+            accessToken,
+            20
+          );
+
           const flatComments: Array<{
             item: GraphIgComment;
             parentId: string;
             pageReply?: { id: string; text: string; timestamp?: string };
           }> = [];
-          for (const c of media.comments?.data || []) {
-            const selfRep = (c.replies?.data || []).find((rep) => isIgSelf(rep));
+          for (const c of allPostComments) {
+            const allReplies = await collectAllGraphPages<
+              NonNullable<NonNullable<GraphIgComment["replies"]>["data"]>[number]
+            >(c.replies?.data || [], c.replies?.paging?.next, accessToken, 10);
+            const selfRep = allReplies.find((rep) => isIgSelf(rep));
             flatComments.push({
               item: c,
               parentId: "",
@@ -1947,7 +1991,7 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                   }
                 : {}),
             });
-            for (const rep of c.replies?.data || []) {
+            for (const rep of allReplies) {
               flatComments.push({ item: rep, parentId: c.id });
             }
           }
@@ -2019,24 +2063,32 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
           }
         }
       } else {
-        const postsRes = await graphGet<{
-          data?: Array<{
-            id: string;
-            message?: string;
-            story?: string;
-            permalink_url?: string;
-            full_picture?: string;
-            created_time?: string;
-            comments?: { data?: GraphFbComment[] };
-          }>;
+        type GraphFbPost = {
+          id: string;
+          message?: string;
+          story?: string;
+          permalink_url?: string;
+          full_picture?: string;
+          created_time?: string;
+          comments?: { data?: GraphFbComment[]; paging?: { next?: string } };
+        };
+        const firstPostsPage = await graphGet<{
+          data?: GraphFbPost[];
+          paging?: { next?: string };
         }>(
-          `/${encodeURIComponent(pageId)}/posts?limit=50&fields=id,message,story,permalink_url,full_picture,created_time,comments.limit(50){id,message,from,created_time,is_hidden,user_likes,comments.limit(20){id,message,from,created_time,is_hidden,user_likes}}`,
+          `/${encodeURIComponent(pageId)}/posts?limit=50&fields=id,message,story,permalink_url,full_picture,created_time,comments.limit(100){id,message,from,created_time,is_hidden,user_likes,comments.limit(50){id,message,from,created_time,is_hidden,user_likes}}`,
           accessToken,
           GRAPH_BASE,
           25000
         );
+        const allFbPosts = await collectAllGraphPages<GraphFbPost>(
+          firstPostsPage.data || [],
+          firstPostsPage.paging?.next,
+          accessToken,
+          30
+        );
 
-        for (const post of postsRes.data || []) {
+        for (const post of allFbPosts) {
           if (!post.id) continue;
           const postDbId = `fb_post:${post.id}`;
           const postedAt = post.created_time ? new Date(post.created_time).toISOString() : null;
@@ -2074,13 +2126,23 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
             return Boolean(aid) && (aid === pageId || aid === selfAccountId);
           };
 
+          const allPostComments = await collectAllGraphPages<GraphFbComment>(
+            post.comments?.data || [],
+            post.comments?.paging?.next,
+            accessToken,
+            20
+          );
+
           const flatComments: Array<{
             item: GraphFbComment;
             parentId: string;
             pageReply?: { id: string; text: string; createdTime?: string };
           }> = [];
-          for (const c of post.comments?.data || []) {
-            const selfRep = (c.comments?.data || []).find((rep) => isFbSelf(rep));
+          for (const c of allPostComments) {
+            const allReplies = await collectAllGraphPages<
+              NonNullable<NonNullable<GraphFbComment["comments"]>["data"]>[number]
+            >(c.comments?.data || [], c.comments?.paging?.next, accessToken, 10);
+            const selfRep = allReplies.find((rep) => isFbSelf(rep));
             flatComments.push({
               item: c,
               parentId: "",
@@ -2094,7 +2156,7 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                   }
                 : {}),
             });
-            for (const rep of c.comments?.data || []) {
+            for (const rep of allReplies) {
               flatComments.push({ item: rep, parentId: c.id });
             }
           }

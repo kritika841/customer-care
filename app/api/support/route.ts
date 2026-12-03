@@ -231,7 +231,8 @@ async function GETHandler(r: Request) {
         harmfulOnly: url.searchParams.get("harmfulOnly") === "1",
         includePageReplies: url.searchParams.get("includePageReplies") === "1",
         search: url.searchParams.get("q") || "",
-        limit: Number(url.searchParams.get("limit") || 100),
+        page: Number(url.searchParams.get("page") || 1),
+        limit: Number(url.searchParams.get("limit") || 250),
       });
       return Response.json({ ok: true, ...report });
     }
@@ -1751,7 +1752,7 @@ async function POSTHandler(r: Request) {
         });
       }
       const batch = await analyzePendingSocialComments({
-        limit: Math.max(1, Math.min(30, Number(b.limit || 15))),
+        limit: Math.max(1, Math.min(60, Number(b.limit || 30))),
         actorId: u.id,
       });
       return Response.json({

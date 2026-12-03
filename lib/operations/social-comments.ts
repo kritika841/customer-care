@@ -511,6 +511,7 @@ export async function listSocialComments(filters?: {
   harmfulOnly?: boolean;
   includePageReplies?: boolean;
   search?: string;
+  page?: number;
   limit?: number;
 }) {
   const db = await operationsDb();
@@ -522,7 +523,9 @@ export async function listSocialComments(filters?: {
   const sentiment = String(filters?.sentiment || "all").trim().toLowerCase();
   const postId = String(filters?.postId || "").trim();
   const search = String(filters?.search || "").trim();
-  const limit = Math.max(1, Math.min(200, Number(filters?.limit || 100)));
+  const limit = Math.max(1, Math.min(1000, Number(filters?.limit || 250)));
+  const page = Math.max(1, Math.floor(Number(filters?.page || 1)));
+  const offset = (page - 1) * limit;
 
   const conditions: string[] = [];
   const binds: unknown[] = [];
@@ -582,7 +585,7 @@ export async function listSocialComments(filters?: {
 
   const whereSql = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
 
-  const [commentRows, postRows, summary, settings, socialAccounts] = await Promise.all([
+  const [commentRows, countRow, postRows, summary, settings, socialAccounts] = await Promise.all([
     db
       .prepare(
         `SELECT c.*,
@@ -601,10 +604,19 @@ export async function listSocialComments(filters?: {
           AND c.parent_comment_id <> ''
          ${whereSql}
          ORDER BY c.commented_at DESC, c.created_at DESC
-         LIMIT ?`,
+         LIMIT ? OFFSET ?`,
       )
-      .bind(...binds, limit)
+      .bind(...binds, limit, offset)
       .all<Record<string, unknown>>(),
+    db
+      .prepare(
+        `SELECT COUNT(*)::int AS total
+         FROM support_social_comments c
+         LEFT JOIN support_social_posts p ON p.id = c.post_id
+         ${whereSql}`,
+      )
+      .bind(...binds)
+      .first<{ total?: number }>(),
     db
       .prepare(
         `SELECT p.*,
@@ -616,7 +628,7 @@ export async function listSocialComments(filters?: {
          ${platform !== "all" ? "WHERE p.platform = ?" : ""}
          GROUP BY p.id
          ORDER BY COALESCE(p.posted_at, p.updated_at) DESC
-         LIMIT 50`,
+         LIMIT 500`,
       )
       .bind(...(platform !== "all" ? [platform] : []))
       .all<Record<string, unknown>>(),
@@ -629,6 +641,9 @@ export async function listSocialComments(filters?: {
       .all<Record<string, unknown>>()
       .catch(() => ({ results: [] as Record<string, unknown>[] })),
   ]);
+
+  const filteredTotal = Number(countRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(filteredTotal / limit));
 
   const posts: SocialPostRecord[] = (postRows.results || []).map((row) => ({
     id: String(row.id || ""),
@@ -648,6 +663,10 @@ export async function listSocialComments(filters?: {
   return {
     comments: (commentRows.results || []).map(mapCommentRow),
     posts,
+    filteredTotal,
+    page,
+    pageSize: limit,
+    totalPages,
     summary,
     settings,
     connections: (socialAccounts.results || []).map((c) => ({
@@ -1324,7 +1343,7 @@ export async function analyzePendingSocialComments(params?: {
   failed: number;
 }> {
   const db = await operationsDb();
-  const limit = Math.max(1, Math.min(40, Number(params?.limit || 15)));
+  const limit = Math.max(1, Math.min(60, Number(params?.limit || 25)));
   const actorId = params?.actorId || "ai_moderator";
 
   let ids: string[] = [];

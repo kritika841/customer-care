@@ -263,6 +263,10 @@ export default function SocialCommentsView({
   const [emojiFilter, setEmojiFilter] = useState<"all" | "has_emojis" | "emoji_only">("all");
   const [harmfulOnly, setHarmfulOnly] = useState(false);
   const [search, setSearch] = useState("");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(250);
+  const [filteredTotal, setFilteredTotal] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
 
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState("");
@@ -313,11 +317,16 @@ export default function SocialCommentsView({
             : {}),
         ...(harmfulOnly ? { harmfulOnly: "1" } : {}),
         ...(search.trim() ? { q: search.trim() } : {}),
+        page: String(page),
+        limit: String(pageSize),
       });
       const res = await readJson<{
         ok: boolean;
         comments: SocialCommentRecord[];
         posts: SocialPostRecord[];
+        filteredTotal?: number;
+        page?: number;
+        totalPages?: number;
         summary: SocialCommentsSummary;
         settings: SocialCommentSettings;
         connections: SocialConnectionInfo[];
@@ -325,6 +334,8 @@ export default function SocialCommentsView({
 
       setComments(res.comments || []);
       setPosts(res.posts || []);
+      setFilteredTotal(Number(res.filteredTotal ?? res.comments?.length ?? 0));
+      setTotalPages(Math.max(1, Number(res.totalPages || 1)));
       if (res.summary) setSummary(res.summary);
       if (res.settings) {
         setSettings(res.settings);
@@ -348,7 +359,7 @@ export default function SocialCommentsView({
     } finally {
       setLoading(false);
     }
-  }, [platformFilter, statusFilter, sentimentFilter, postFilter, emojiFilter, harmfulOnly, search]);
+  }, [platformFilter, statusFilter, sentimentFilter, postFilter, emojiFilter, harmfulOnly, search, page, pageSize]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -541,11 +552,12 @@ export default function SocialCommentsView({
               variant="secondary"
               size="sm"
               disabled={Boolean(busyAction)}
-              onClick={() => void runGlobalAction("social_comments_sync", {}, "sync")}
+              title="Sync all-time comments across all Instagram & Facebook posts"
+              onClick={() => void runGlobalAction("social_comments_sync", { lookbackDays: 0 }, "sync")}
               className="h-8 px-3 text-xs"
             >
               <RefreshCw size={13} className={busyAction === "sync" ? "spin" : ""} />
-              Sync Comments
+              Sync All Comments
             </Button>
 
             <Button
@@ -1126,6 +1138,7 @@ export default function SocialCommentsView({
                 onClick={() => {
                   setPlatformFilter(val);
                   setPostFilter("");
+                  setPage(1);
                 }}
                 className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
                   platformFilter === val
@@ -1151,7 +1164,10 @@ export default function SocialCommentsView({
               <input
                 type="text"
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
                 placeholder="Search comment, author, post, emoji analysis…"
                 className="h-8 w-full rounded-lg border border-input bg-background pl-8 pr-3 text-xs text-foreground outline-none focus:border-ring"
               />
@@ -1160,7 +1176,10 @@ export default function SocialCommentsView({
             <select
               aria-label="Filter by sentiment"
               value={sentimentFilter}
-              onChange={(e) => setSentimentFilter(e.target.value)}
+              onChange={(e) => {
+                setSentimentFilter(e.target.value);
+                setPage(1);
+              }}
               className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
             >
               <option value="all">All Sentiments</option>
@@ -1177,7 +1196,10 @@ export default function SocialCommentsView({
               <select
                 aria-label="Filter by post"
                 value={postFilter}
-                onChange={(e) => setPostFilter(e.target.value)}
+                onChange={(e) => {
+                  setPostFilter(e.target.value);
+                  setPage(1);
+                }}
                 className="h-8 max-w-[220px] rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
               >
                 <option value="">All Posts ({posts.length})</option>
@@ -1211,7 +1233,10 @@ export default function SocialCommentsView({
               <button
                 key={val}
                 type="button"
-                onClick={() => setStatusFilter(val)}
+                onClick={() => {
+                  setStatusFilter(val);
+                  setPage(1);
+                }}
                 className={`rounded-full px-2.5 py-1 text-[11px] font-semibold border transition cursor-pointer ${
                   statusFilter === val
                     ? val === "auto_hidden" || val === "hidden"
@@ -1228,11 +1253,12 @@ export default function SocialCommentsView({
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
                 setEmojiFilter((prev) =>
                   prev === "all" ? "has_emojis" : prev === "has_emojis" ? "emoji_only" : "all",
-                )
-              }
+                );
+                setPage(1);
+              }}
               className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold border transition cursor-pointer ${
                 emojiFilter !== "all"
                   ? "border-purple-500/50 bg-purple-500/15 text-purple-700 dark:text-purple-300"
@@ -1249,7 +1275,10 @@ export default function SocialCommentsView({
 
             <button
               type="button"
-              onClick={() => setHarmfulOnly((v) => !v)}
+              onClick={() => {
+                setHarmfulOnly((v) => !v);
+                setPage(1);
+              }}
               className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold border transition cursor-pointer ${
                 harmfulOnly
                   ? "border-destructive/50 bg-destructive/15 text-destructive"
@@ -1833,6 +1862,63 @@ export default function SocialCommentsView({
               </article>
             );
           })}
+
+          {/* Pagination & Page Size Footer */}
+          {filteredTotal > 0 && (
+            <div className="panel px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-muted-foreground">
+                Showing{" "}
+                <strong className="text-foreground">
+                  {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, filteredTotal)}
+                </strong>{" "}
+                of <strong className="text-foreground">{filteredTotal}</strong> matching comment
+                {filteredTotal === 1 ? "" : "s"} (all-time)
+              </span>
+              <div className="flex items-center gap-2">
+                <select
+                  aria-label="Comments per page"
+                  value={pageSize}
+                  onChange={(e) => {
+                    setPageSize(Number(e.target.value));
+                    setPage(1);
+                  }}
+                  className="h-7 rounded-lg border border-input bg-background px-2 text-xs text-foreground"
+                >
+                  <option value={100}>100 / page</option>
+                  <option value={250}>250 / page</option>
+                  <option value={500}>500 / page</option>
+                  <option value={1000}>1,000 / page</option>
+                </select>
+                {totalPages > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={page <= 1 || loading}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      className="h-7 px-2.5 text-[11px]"
+                    >
+                      Prev
+                    </Button>
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {page} / {totalPages}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={page >= totalPages || loading}
+                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      className="h-7 px-2.5 text-[11px]"
+                    >
+                      Next
+                    </Button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
