@@ -29,7 +29,7 @@ async function GETHandler(r: Request) {
     }));
     await flushMetaOutbox().catch(() => null);
     const socialComments = await syncAndModerateSocialComments({
-      lookbackDays: 30,
+      lookbackDays: 0,
       actorId: "cron",
       analyzeLimit: 25,
     }).catch((err) => ({

@@ -1814,11 +1814,12 @@ type GraphFbComment = {
 };
 
 /**
- * Syncs Instagram media comments and Facebook Page post comments from the last `lookbackDays`
+ * Syncs Instagram media comments and Facebook Page post comments (from the latest 50 posts/reels,
+ * optionally constrained by `lookbackDays` when > 0; 0 imports all comments on those latest posts)
  * directly into the separated `support_social_posts` and `support_social_comments` tables
  * (never touching `support_tickets`).
  */
-export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS): Promise<{
+export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
   ok: boolean;
   postsSynced: number;
   imported: number;
@@ -1837,7 +1838,7 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
       .all<Record<string, unknown>>();
   }
 
-  const cutoffMs = Date.now() - Math.max(1, lookbackDays) * 86400_000;
+  const cutoffMs = lookbackDays > 0 ? Date.now() - lookbackDays * 86400_000 : 0;
   let postsSynced = 0;
   let imported = 0;
   const newCommentIds: string[] = [];
@@ -1880,7 +1881,7 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
             comments?: { data?: GraphIgComment[] };
           }>;
         }>(
-          `/${mediaOwner}/media?limit=25&fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,comments.limit(50){id,text,username,from,timestamp,hidden,replies.limit(20){id,text,username,from,timestamp,hidden}}`,
+          `/${mediaOwner}/media?limit=50&fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,comments.limit(50){id,text,username,from,timestamp,hidden,replies.limit(20){id,text,username,from,timestamp,hidden}}`,
           accessToken,
           base,
           25000
@@ -1917,23 +1918,47 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
           channelPosts++;
           postsSynced++;
 
-          const flatComments: Array<{ item: GraphIgComment; parentId: string }> = [];
+          const isIgSelf = (item: { username?: string; from?: { id?: string; username?: string } }) => {
+            const u = String(item.username || item.from?.username || "").replace(/^@/, "");
+            const aid = String(item.from?.id || "");
+            return (
+              (Boolean(aid) && (aid === selfAccountId || aid === pageId)) ||
+              (Boolean(u) && Boolean(selfUsername) && u.toLowerCase() === selfUsername)
+            );
+          };
+
+          const flatComments: Array<{
+            item: GraphIgComment;
+            parentId: string;
+            pageReply?: { id: string; text: string; timestamp?: string };
+          }> = [];
           for (const c of media.comments?.data || []) {
-            flatComments.push({ item: c, parentId: "" });
+            const selfRep = (c.replies?.data || []).find((rep) => isIgSelf(rep));
+            flatComments.push({
+              item: c,
+              parentId: "",
+              ...(selfRep
+                ? {
+                    pageReply: {
+                      id: selfRep.id,
+                      text: String(selfRep.text || "").trim(),
+                      timestamp: selfRep.timestamp,
+                    },
+                  }
+                : {}),
+            });
             for (const rep of c.replies?.data || []) {
               flatComments.push({ item: rep, parentId: c.id });
             }
           }
 
-          for (const { item: c, parentId } of flatComments) {
+          for (const { item: c, parentId, pageReply } of flatComments) {
             if (!c.id) continue;
             const ts = c.timestamp ? Date.parse(c.timestamp) : Date.now();
-            if (ts && ts < cutoffMs) continue;
+            if (cutoffMs > 0 && ts && ts < cutoffMs) continue;
             const rawUser = String(c.username || c.from?.username || "").replace(/^@/, "");
             const authorId = String(c.from?.id || "");
-            const isFromPage =
-              (Boolean(authorId) && (authorId === selfAccountId || authorId === pageId)) ||
-              (Boolean(rawUser) && Boolean(selfUsername) && rawUser.toLowerCase() === selfUsername);
+            const isFromPage = isIgSelf(c);
             const commentDbId = `ig_cmt:${c.id}`;
             const commentedAt = c.timestamp ? new Date(c.timestamp).toISOString() : new Date().toISOString();
 
@@ -1945,14 +1970,22 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
             if (!existing) {
               const commentText = String(c.text || "").trim();
               const emojiMeta = extractEmojisFromText(commentText);
+              const initialStatus = isFromPage
+                ? "ignored"
+                : c.hidden
+                  ? "hidden_manual"
+                  : pageReply
+                    ? "replied"
+                    : "pending";
               await db
                 .prepare(
                   `INSERT INTO support_social_comments (
                      id, platform, external_comment_id, post_id, external_post_id, parent_comment_id,
                      author_id, author_name, author_username, is_from_page, comment_text,
                      has_emojis, emoji_only, emojis_extracted,
-                     is_hidden, moderation_status, commented_at, updated_at
-                   ) VALUES (?, 'instagram', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?::timestamptz, NOW())
+                     is_hidden, reply_text, reply_external_id, replied_at, replied_by, reply_status,
+                     moderation_status, commented_at, updated_at
+                   ) VALUES (?, 'instagram', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?::timestamptz, ?, ?, ?, ?::timestamptz, NOW())
                    ON CONFLICT (platform, external_comment_id) DO NOTHING`
                 )
                 .bind(
@@ -1970,13 +2003,18 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
                   emojiMeta.emojiOnly,
                   JSON.stringify(emojiMeta.emojis),
                   Boolean(c.hidden),
-                  isFromPage ? "ignored" : c.hidden ? "hidden_manual" : "pending",
+                  pageReply?.text || "",
+                  pageReply?.id || "",
+                  pageReply?.timestamp ? new Date(pageReply.timestamp).toISOString() : null,
+                  pageReply ? "page_existing" : "",
+                  pageReply ? "sent" : "none",
+                  initialStatus,
                   commentedAt
                 )
                 .run();
               channelImported++;
               imported++;
-              if (!isFromPage) newCommentIds.push(commentDbId);
+              if (!isFromPage && !pageReply) newCommentIds.push(commentDbId);
             }
           }
         }
@@ -1992,7 +2030,7 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
             comments?: { data?: GraphFbComment[] };
           }>;
         }>(
-          `/${encodeURIComponent(pageId)}/posts?limit=25&fields=id,message,story,permalink_url,full_picture,created_time,comments.limit(50){id,message,from,created_time,is_hidden,user_likes,comments.limit(20){id,message,from,created_time,is_hidden,user_likes}}`,
+          `/${encodeURIComponent(pageId)}/posts?limit=50&fields=id,message,story,permalink_url,full_picture,created_time,comments.limit(50){id,message,from,created_time,is_hidden,user_likes,comments.limit(20){id,message,from,created_time,is_hidden,user_likes}}`,
           accessToken,
           GRAPH_BASE,
           25000
@@ -2031,21 +2069,43 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
           channelPosts++;
           postsSynced++;
 
-          const flatComments: Array<{ item: GraphFbComment; parentId: string }> = [];
+          const isFbSelf = (item: { from?: { id?: string } }) => {
+            const aid = String(item.from?.id || "");
+            return Boolean(aid) && (aid === pageId || aid === selfAccountId);
+          };
+
+          const flatComments: Array<{
+            item: GraphFbComment;
+            parentId: string;
+            pageReply?: { id: string; text: string; createdTime?: string };
+          }> = [];
           for (const c of post.comments?.data || []) {
-            flatComments.push({ item: c, parentId: "" });
+            const selfRep = (c.comments?.data || []).find((rep) => isFbSelf(rep));
+            flatComments.push({
+              item: c,
+              parentId: "",
+              ...(selfRep
+                ? {
+                    pageReply: {
+                      id: selfRep.id,
+                      text: String(selfRep.message || "").trim(),
+                      createdTime: selfRep.created_time,
+                    },
+                  }
+                : {}),
+            });
             for (const rep of c.comments?.data || []) {
               flatComments.push({ item: rep, parentId: c.id });
             }
           }
 
-          for (const { item: c, parentId } of flatComments) {
+          for (const { item: c, parentId, pageReply } of flatComments) {
             if (!c.id) continue;
             const ts = c.created_time ? Date.parse(c.created_time) : Date.now();
-            if (ts && ts < cutoffMs) continue;
+            if (cutoffMs > 0 && ts && ts < cutoffMs) continue;
             const authorId = String(c.from?.id || "");
             const authorName = String(c.from?.name || "Facebook User");
-            const isFromPage = Boolean(authorId) && (authorId === pageId || authorId === selfAccountId);
+            const isFromPage = isFbSelf(c);
             const commentDbId = `fb_cmt:${c.id}`;
             const commentedAt = c.created_time
               ? new Date(c.created_time).toISOString()
@@ -2059,14 +2119,23 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
             if (!existing) {
               const commentText = String(c.message || "").trim();
               const emojiMeta = extractEmojisFromText(commentText);
+              const initialStatus = isFromPage
+                ? "ignored"
+                : c.is_hidden
+                  ? "hidden_manual"
+                  : pageReply
+                    ? "replied"
+                    : "pending";
               await db
                 .prepare(
                   `INSERT INTO support_social_comments (
                      id, platform, external_comment_id, post_id, external_post_id, parent_comment_id,
                      author_id, author_name, author_username, is_from_page, comment_text,
                      has_emojis, emoji_only, emojis_extracted,
-                     is_hidden, is_liked, like_status, moderation_status, commented_at, updated_at
-                   ) VALUES (?, 'facebook', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?::timestamptz, NOW())
+                     is_hidden, is_liked, like_status,
+                     reply_text, reply_external_id, replied_at, replied_by, reply_status,
+                     moderation_status, commented_at, updated_at
+                   ) VALUES (?, 'facebook', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?::timestamptz, ?, ?, ?, ?::timestamptz, NOW())
                    ON CONFLICT (platform, external_comment_id) DO NOTHING`
                 )
                 .bind(
@@ -2086,13 +2155,18 @@ export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS):
                   Boolean(c.is_hidden),
                   Boolean(c.user_likes),
                   c.user_likes ? "liked" : "none",
-                  isFromPage ? "ignored" : c.is_hidden ? "hidden_manual" : "pending",
+                  pageReply?.text || "",
+                  pageReply?.id || "",
+                  pageReply?.createdTime ? new Date(pageReply.createdTime).toISOString() : null,
+                  pageReply ? "page_existing" : "",
+                  pageReply ? "sent" : "none",
+                  initialStatus,
                   commentedAt
                 )
                 .run();
               channelImported++;
               imported++;
-              if (!isFromPage) newCommentIds.push(commentDbId);
+              if (!isFromPage && !pageReply) newCommentIds.push(commentDbId);
             }
           }
         }

@@ -1063,46 +1063,63 @@ Return ONLY valid JSON matching this exact schema:
       (isDryRun || process.env.AI_LIVE_OUTBOUND_ENABLED === "true");
 
     if (hideCheck.shouldHide) {
-      const hideRes = await hideMetaComment(
-        comment.platform,
-        comment.externalCommentId,
-        true,
-      );
-      if (hideRes.ok) {
-        const nextStatus: CommentModerationStatus =
-          analysis.recommendedAction === "hide_and_escalate"
-            ? "auto_hidden"
-            : "auto_hidden";
+      if (comment.isHidden) {
+        // Already hidden on Instagram/Facebook — don't call hide API redundantly (FB returns error on already-hidden comments)
+        const preservedStatus: CommentModerationStatus =
+          comment.hiddenBy === "ai_moderator" ? "auto_hidden" : "hidden_manual";
         await db
           .prepare(
             `UPDATE support_social_comments
              SET is_hidden = TRUE,
-                 hidden_at = NOW(),
-                 hidden_by = 'ai_moderator',
-                 hidden_reason = ?,
+                 hidden_at = COALESCE(hidden_at, NOW()),
+                 hidden_by = COALESCE(NULLIF(hidden_by, ''), 'platform'),
+                 hidden_reason = COALESCE(NULLIF(hidden_reason, ''), ?),
                  moderation_status = ?,
                  last_error = '',
                  updated_at = NOW()
              WHERE id = ?`,
           )
-          .bind(hideCheck.reason, nextStatus, comment.id)
+          .bind(hideCheck.reason, preservedStatus, comment.id)
           .run();
-        actionTaken =
-          analysis.recommendedAction === "hide_and_escalate"
-            ? "auto_hidden_and_escalated"
-            : "auto_hidden";
+        actionTaken = "already_hidden";
       } else {
-        await db
-          .prepare(
-            `UPDATE support_social_comments
-             SET moderation_status = 'failed',
-                 last_error = ?,
-                 updated_at = NOW()
-             WHERE id = ?`,
-          )
-          .bind(hideRes.error || "Failed to auto-hide comment via Meta API", comment.id)
-          .run();
-        actionTaken = "auto_hide_failed";
+        const hideRes = await hideMetaComment(
+          comment.platform,
+          comment.externalCommentId,
+          true,
+        );
+        if (hideRes.ok) {
+          await db
+            .prepare(
+              `UPDATE support_social_comments
+               SET is_hidden = TRUE,
+                   hidden_at = NOW(),
+                   hidden_by = 'ai_moderator',
+                   hidden_reason = ?,
+                   moderation_status = 'auto_hidden',
+                   last_error = '',
+                   updated_at = NOW()
+               WHERE id = ?`,
+            )
+            .bind(hideCheck.reason, comment.id)
+            .run();
+          actionTaken =
+            analysis.recommendedAction === "hide_and_escalate"
+              ? "auto_hidden_and_escalated"
+              : "auto_hidden";
+        } else {
+          await db
+            .prepare(
+              `UPDATE support_social_comments
+               SET moderation_status = 'failed',
+                   last_error = ?,
+                   updated_at = NOW()
+               WHERE id = ?`,
+            )
+            .bind(hideRes.error || "Failed to auto-hide comment via Meta API", comment.id)
+            .run();
+          actionTaken = "auto_hide_failed";
+        }
       }
     } else if (analysis.recommendedAction === "like_only") {
       if (settings.autoLikePositive) {
@@ -1318,7 +1335,7 @@ export async function analyzePendingSocialComments(params?: {
       .prepare(
         `SELECT id FROM support_social_comments
          WHERE is_from_page = FALSE
-           AND moderation_status = 'pending'
+           AND moderation_status IN ('pending', 'failed')
          ORDER BY commented_at DESC
          LIMIT ?`,
       )
@@ -1858,7 +1875,7 @@ export async function syncAndModerateSocialComments(params?: {
   actorId?: string;
   analyzeLimit?: number;
 }) {
-  const syncRes = await syncMetaSocialComments(params?.lookbackDays ?? 30);
+  const syncRes = await syncMetaSocialComments(params?.lookbackDays ?? 0);
   const settings = await getSocialCommentSettings();
   let moderation = {
     processed: 0,
@@ -1872,7 +1889,7 @@ export async function syncAndModerateSocialComments(params?: {
 
   if (settings.autoAnalyzeOnSync) {
     moderation = await analyzePendingSocialComments({
-      limit: params?.analyzeLimit ?? 15,
+      limit: params?.analyzeLimit ?? 25,
       commentIds: syncRes.newCommentIds.length ? syncRes.newCommentIds : undefined,
       actorId: params?.actorId || "sync_moderator",
     });

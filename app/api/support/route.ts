@@ -354,7 +354,7 @@ async function POSTHandler(r: Request) {
       );
       await Promise.allSettled([
         syncMetaInboxes(30),
-        syncAndModerateSocialComments({ lookbackDays: 30, actorId: u.id, analyzeLimit: 5 }),
+        syncAndModerateSocialComments({ lookbackDays: 0, actorId: u.id, analyzeLimit: 10 }),
       ]);
       const missingNotice = connected.missingPermissions?.length
         ? ` Missing permissions on System Token: ${connected.missingPermissions.join(", ")}.`
@@ -1701,11 +1701,14 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "social_comments_sync") {
-      const lookbackDays = Math.max(1, Math.min(90, Number(b.lookbackDays || 30)));
+      const lookbackDays =
+        b.lookbackDays !== undefined && Number(b.lookbackDays) > 0
+          ? Math.min(3650, Number(b.lookbackDays))
+          : 0;
       const res = await syncAndModerateSocialComments({
         lookbackDays,
         actorId: u.id,
-        analyzeLimit: Math.max(1, Math.min(30, Number(b.analyzeLimit || 15))),
+        analyzeLimit: Math.max(1, Math.min(40, Number(b.analyzeLimit || 25))),
       });
       const channelNotes = Object.entries(res.channels || {})
         .filter(([, info]) => Boolean(info.error))
@@ -1948,9 +1951,9 @@ async function POSTHandler(r: Request) {
       }));
       await flushMetaOutbox().catch(() => null);
       const socialCommentSync = await syncAndModerateSocialComments({
-        lookbackDays: 30,
+        lookbackDays: 0,
         actorId: u.id,
-        analyzeLimit: 5,
+        analyzeLimit: 10,
       }).catch(() => null);
 
       // Enrich recent SELF FULFILLED / Velocity orders via Shopify Admin API + Velocity Tracking API and link unlinked tickets
