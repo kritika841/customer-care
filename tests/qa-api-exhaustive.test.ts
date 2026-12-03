@@ -2306,6 +2306,32 @@ test("Exhaustive QA Suite: All 14 API Routes, All Modes/Actions, RBAC Matrix & R
       assert.equal(untimedManualJson.call.scheduledAt, null);
       assert.equal(untimedManualJson.call.status, "scheduled");
 
+      // Delete RBAC: strictly Admin only — neither support_agent (even for their own call) nor support_manager may delete
+      const agentDelOwnRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: agentCookie,
+          body: { action: "delete_scheduled_call", callId: untimedManualJson.call.id },
+        }),
+      );
+      assert.equal(
+        agentDelOwnRes.status,
+        403,
+        "Support agent must NOT be allowed to delete even a callback they created",
+      );
+      const managerDelRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: managerCookie,
+          body: { action: "delete_scheduled_call", callId: untimedManualJson.call.id },
+        }),
+      );
+      assert.equal(
+        managerDelRes.status,
+        403,
+        "Support manager must NOT be allowed to delete callbacks (Admin only)",
+      );
+
       // Also verify ai_run_ticket directly schedules an untimed callback when AI evaluates a callback query
       const aiRunTicketRes = await supportPOST(
         req("/api/support", {

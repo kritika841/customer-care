@@ -3,7 +3,7 @@ import type { DashboardUser } from "../auth/access";
 import { getRuntimeEnv, logActivity } from "../database";
 import { visibleEmailBody } from "../email-body";
 import { HttpError } from "../http";
-import { manager } from "./access";
+import { admin, manager } from "./access";
 import { operationsDb } from "./schema";
 
 export type ScheduledCallStatus = "scheduled" | "completed" | "missed" | "cancelled";
@@ -1142,16 +1142,16 @@ export async function deleteScheduledCall(
   u: DashboardUser,
   callId: string,
 ): Promise<void> {
+  if (!admin(u)) {
+    throw new HttpError(403, "Administrator access required to delete a callback entry");
+  }
   if (!callId) throw new HttpError(400, "callId is required");
   const db = await operationsDb();
   const existing = await db
-    .prepare("SELECT id, ticket_id, created_by FROM support_scheduled_calls WHERE id = ? LIMIT 1")
+    .prepare("SELECT id, ticket_id FROM support_scheduled_calls WHERE id = ? LIMIT 1")
     .bind(callId)
-    .first<{ id: string; ticket_id: string | null; created_by: string }>();
+    .first<{ id: string; ticket_id: string | null }>();
   if (!existing) throw new HttpError(404, "Scheduled call not found");
-  if (!manager(u) && existing.created_by !== u.id) {
-    throw new HttpError(403, "Manager access required to remove this call");
-  }
   await db.prepare("DELETE FROM support_scheduled_calls WHERE id = ?").bind(callId).run();
 }
 

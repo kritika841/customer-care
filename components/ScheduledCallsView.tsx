@@ -1161,7 +1161,7 @@ export default function ScheduledCallsView({
                         </Button>
                       </>
                     )}
-                    {canManage && (
+                    {isAdmin && (
                       <button
                         type="button"
                         disabled={isBusy}
