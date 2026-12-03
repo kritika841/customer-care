@@ -918,10 +918,6 @@ export default function ScheduledCallsView({
                       ? "border-primary/40 bg-primary/10 text-primary"
                       : "border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300";
 
-            const fallbackDisplayTime = formatCallDateTime(
-              call.scheduledAt || call.cancelledAt || call.completedAt || call.createdAt,
-            );
-
             return (
               <div
                 key={call.id}
@@ -931,36 +927,28 @@ export default function ScheduledCallsView({
                     ? "border-destructive/45 bg-destructive/[0.03]"
                     : call.status === "cancelled"
                       ? "border-destructive/30 bg-destructive/[0.02]"
-                      : isActive && !hasTiming
-                        ? "border-purple-500/30"
-                        : ""
+                      : ""
                 }`}
               >
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                  {/* Left: Timing + Status */}
+                  {/* Left: Optional Explicit Timing Box + Customer/Ticket Info */}
                   <div className="flex items-start gap-3 min-w-0">
-                    <div
-                      className={`shrink-0 rounded-xl border px-3 py-2 text-center min-w-[144px] ${timingChipCls}`}
-                    >
-                      <p className="text-xs font-bold leading-tight">
-                        {isActive
-                          ? hasTiming
+                    {hasTiming && (
+                      <div
+                        className={`shrink-0 rounded-xl border px-3 py-2 text-center min-w-[144px] ${timingChipCls}`}
+                      >
+                        <p className="text-xs font-bold leading-tight">
+                          {isActive
                             ? timing.shortLabel
-                            : "Callback"
-                          : hasTiming
-                            ? formatCallDateTime(call.scheduledAt)
-                            : fallbackDisplayTime || "Callback"}
-                      </p>
-                      <p className="text-[10px] font-semibold mt-0.5">
-                        {isActive
-                          ? hasTiming
+                            : formatCallDateTime(call.scheduledAt)}
+                        </p>
+                        <p className="text-[10px] font-semibold mt-0.5">
+                          {isActive
                             ? `${timing.relativeLabel} · ${call.durationMinutes}m`
-                            : call.createdAt
-                              ? formatShortDate(call.createdAt)
-                              : "Scheduled"
-                          : call.status.toUpperCase()}
-                      </p>
-                    </div>
+                            : call.status.toUpperCase()}
+                        </p>
+                      </div>
+                    )}
 
                     {/* Center: Customer, Phone, Ticket, Reason, Cancellation Reason */}
                     <div className="min-w-0 space-y-1.5">
@@ -968,6 +956,13 @@ export default function ScheduledCallsView({
                         <strong className="text-sm font-bold text-foreground truncate">
                           {call.customerName || "Customer"}
                         </strong>
+                        {!isActive && !hasTiming && (
+                          <span
+                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold ${timingChipCls}`}
+                          >
+                            {call.status.toUpperCase()}
+                          </span>
+                        )}
                         {call.customerPhone && (
                           <a
                             href={`tel:${call.customerPhone.replace(/[^\d+]/g, "")}`}
