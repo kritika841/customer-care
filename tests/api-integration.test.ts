@@ -1051,12 +1051,14 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
           processed: number;
           commentsProcessed: number;
           commentIds: string[];
-          commentModeration?: { processed: number; autoHidden: number };
+          commentModeration?: { processed: number; autoHidden: number; hideSuggested: number };
         };
         assert.equal(igHookJson.ok, true);
         assert.equal(igHookJson.processed, 0); // Zero DM tickets created!
         assert.equal(igHookJson.commentsProcessed, 1);
-        assert.equal(igHookJson.commentModeration?.autoHidden, 1);
+        // In Approval Mode ON (default), AI MUST ONLY suggest hiding — NEVER auto-hide on its own!
+        assert.equal(igHookJson.commentModeration?.autoHidden, 0);
+        assert.equal(igHookJson.commentModeration?.hideSuggested, 1);
         createdCommentIds.push(`ig_cmt:${igExtCommentId}`);
         createdPostIds.push(`ig_post:${igExtPostId}`);
 
@@ -1169,9 +1171,54 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
         const abusiveItem = igOnlyJson.comments.find((c) => c.id === `ig_cmt:${igExtCommentId}`);
         assert.ok(abusiveItem);
         assert.equal(abusiveItem.platform, "instagram");
-        assert.equal(abusiveItem.isHidden, true);
-        assert.equal(abusiveItem.moderationStatus, "auto_hidden");
+        // Strictly suggest-only in Approval Mode ON: NOT auto-hidden, staged as Hide Suggested ("escalated")
+        assert.equal(abusiveItem.isHidden, false);
+        assert.equal(abusiveItem.moderationStatus, "escalated");
         assert.ok(igOnlyJson.comments.every((c) => c.platform === "instagram"));
+
+        // 4b. Human approves hide -> now hidden; and revert-all-AI-hides cleanly unhides AI-hidden comments
+        const manualHideRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: managerCookie,
+            body: {
+              action: "social_comment_hide",
+              commentId: `ig_cmt:${igExtCommentId}`,
+              hide: true,
+            },
+          }),
+        );
+        assert.equal(manualHideRes.status, 200);
+        const manualHideJson = (await manualHideRes.json()) as {
+          ok: boolean;
+          comment: { isHidden: boolean; moderationStatus: string };
+        };
+        assert.equal(manualHideJson.comment.isHidden, true);
+        assert.equal(manualHideJson.comment.moderationStatus, "hidden_manual");
+
+        // Simulate an AI-hidden row and verify social_comment_revert_ai_hides unhides it cleanly
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          await db
+            .prepare("UPDATE support_social_comments SET hidden_by = 'ai_moderator', moderation_status = 'auto_hidden' WHERE id = ?")
+            .bind(`ig_cmt:${igExtCommentId}`)
+            .run();
+        });
+        const revertAiHidesRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: managerCookie,
+            body: { action: "social_comment_revert_ai_hides" },
+          }),
+        );
+        assert.equal(revertAiHidesRes.status, 200);
+        const revertJson = (await revertAiHidesRes.json()) as {
+          ok: boolean;
+          reverted: number;
+          revertedCommentIds: string[];
+        };
+        assert.ok(revertJson.reverted >= 1);
+        assert.ok(revertJson.revertedCommentIds.includes(`ig_cmt:${igExtCommentId}`));
 
         // 5. Manual reply, unhide, and RBAC checks
         const replyRes = await supportPOST(

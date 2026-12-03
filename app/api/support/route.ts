@@ -83,6 +83,7 @@ import {
   listSocialComments,
   redraftSocialCommentReply,
   replyToSocialComment,
+  revertAllAiHiddenComments,
   setSocialCommentHidden,
   simulateSocialComment,
   syncAndModerateSocialComments,
@@ -1716,7 +1717,7 @@ async function POSTHandler(r: Request) {
         .map(([ch, info]) => `${ch}: ${info.error}`);
       const mod = res.moderation;
       const modSummary = mod.processed
-        ? ` AI analyzed ${mod.processed} (${mod.autoHidden} auto-hidden, ${mod.likedOnly} liked, ${mod.draftsReady} drafts, ${mod.replied} replied).`
+        ? ` AI analyzed ${mod.processed} (${mod.hideSuggested} hide suggested, ${mod.autoHidden} auto-hidden, ${mod.draftsReady} reply drafts, ${mod.likedOnly} like suggested/liked, ${mod.replied} replied).`
         : "";
       return Response.json({
         ...res,
@@ -1738,15 +1739,19 @@ async function POSTHandler(r: Request) {
         const actionLabel =
           res.actionTaken === "already_hidden"
             ? "Comment is already hidden on platform — refreshed AI analysis while keeping it hidden."
-            : res.actionTaken === "auto_hidden" || res.actionTaken === "auto_hidden_and_escalated"
-              ? "AI detected negative/harmful intent and auto-hidden the comment."
-              : res.actionTaken === "liked_only"
-                ? "AI analyzed positive sentiment, liked the comment, and left it be."
-                : res.actionTaken === "auto_replied" || res.actionTaken === "auto_liked_and_replied"
-                  ? "AI analyzed the comment and published a grounded reply."
-                  : res.actionTaken === "ignored_leave_be"
-                    ? "AI classified the comment as neutral and left it be."
-                    : "AI analyzed sentiment, intent & post context and prepared a draft reply.";
+            : res.actionTaken === "hide_suggested"
+              ? "AI suggests hiding this comment — awaiting your approval (not hidden automatically while Approval Mode is ON)."
+              : res.actionTaken === "auto_hidden" || res.actionTaken === "auto_hidden_and_escalated"
+                ? "AI detected negative/harmful intent and auto-hidden the comment."
+                : res.actionTaken === "like_suggested"
+                  ? "AI suggests liking this positive comment and leaving it be (not liked automatically while Approval Mode is ON)."
+                  : res.actionTaken === "liked_only"
+                    ? "AI analyzed positive sentiment, liked the comment, and left it be."
+                    : res.actionTaken === "auto_replied" || res.actionTaken === "auto_liked_and_replied"
+                      ? "AI analyzed the comment and published a grounded reply."
+                      : res.actionTaken === "ignored_leave_be"
+                        ? "AI classified the comment as neutral and left it be."
+                        : "AI analyzed sentiment, intent & post context and prepared a draft reply for your approval.";
         return Response.json({
           ok: true,
           ...res,
@@ -1767,7 +1772,22 @@ async function POSTHandler(r: Request) {
             ? reanalyzeDrafts
               ? "No pending drafts to refresh."
               : "All social comments are already analyzed."
-            : `${reanalyzeDrafts ? "Refreshed" : "Analyzed"} ${batch.processed} comment(s): ${batch.autoHidden} auto-hidden, ${batch.likedOnly} liked, ${batch.draftsReady} drafts ready, ${batch.replied} replied, ${batch.ignored} left be.`,
+            : `${reanalyzeDrafts ? "Refreshed" : "Analyzed"} ${batch.processed} comment(s): ${batch.hideSuggested} hide suggested, ${batch.autoHidden} auto-hidden, ${batch.draftsReady} reply drafts ready, ${batch.likedOnly} like suggested/liked, ${batch.replied} replied, ${batch.ignored} left be.`,
+      });
+    }
+
+    if (b.action === "social_comment_revert_ai_hides") {
+      const res = await revertAllAiHiddenComments(u.id);
+      return Response.json({
+        ok: true,
+        ...res,
+        notice:
+          res.totalFound === 0
+            ? "No AI-hidden comments found to unhide."
+            : res.failed === 0
+              ? `Unhid ${res.reverted} AI-hidden comment(s) on Instagram/Facebook.`
+              : `Unhid ${res.reverted} of ${res.totalFound} AI-hidden comment(s) (${res.failed} failed).`,
+        ...(res.errors.length ? { warning: res.errors.join(" | ") } : {}),
       });
     }
 

@@ -134,7 +134,7 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
     cls: "border-border bg-muted/70 text-muted-foreground",
   },
   escalated: {
-    label: "Escalated",
+    label: "Hide Suggested",
     cls: "border-orange-500/45 bg-orange-500/15 text-orange-700 dark:text-orange-300",
   },
   failed: {
@@ -477,22 +477,40 @@ export default function SocialCommentsView({
             <div className="flex items-center gap-2">
               <ShieldCheck size={15} className="shrink-0" />
               <span>
-                <strong>Approval Mode is ON:</strong> AI drafts public comment replies for your
-                review and will <strong>never</strong> send a response on its own. Review each
-                draft below and click <strong>Approve &amp; Send</strong> or{" "}
-                <strong>Decline</strong>.
+                <strong>Approval Mode is ON (Suggest-Only):</strong> AI only{" "}
+                <strong>suggests replies</strong> and <strong>suggests which comments to hide</strong>{" "}
+                — it will <strong>never</strong> hide, reply to, or like any comment on Instagram or
+                Facebook on its own.
               </span>
             </div>
-            {summary.draftReadyCount > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {summary.escalatedCount > 0 && (
                 <button
                   type="button"
-                  onClick={() => setStatusFilter("draft_ready")}
+                  onClick={() => {
+                    setStatusFilter("escalated");
+                    setPage(1);
+                  }}
+                  className="rounded-full bg-orange-600 px-2.5 py-0.5 text-[11px] font-bold text-white hover:opacity-90 cursor-pointer"
+                >
+                  Review {summary.escalatedCount} Hide Suggestion
+                  {summary.escalatedCount === 1 ? "" : "s"}
+                </button>
+              )}
+              {summary.draftReadyCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter("draft_ready");
+                    setPage(1);
+                  }}
                   className="rounded-full bg-primary px-2.5 py-0.5 text-[11px] font-bold text-primary-foreground hover:opacity-90 cursor-pointer"
                 >
                   Review {summary.draftReadyCount} Pending Draft
                   {summary.draftReadyCount === 1 ? "" : "s"}
                 </button>
+              )}
+              {(summary.draftReadyCount > 0 || summary.escalatedCount > 0) && (
                 <button
                   type="button"
                   disabled={Boolean(busyAction)}
@@ -504,12 +522,27 @@ export default function SocialCommentsView({
                     )
                   }
                   className="rounded-full border border-primary/40 bg-background px-2.5 py-0.5 text-[11px] font-semibold text-primary hover:bg-primary/10 disabled:opacity-50 cursor-pointer"
-                  title="Re-run AI moderation on all pending drafts using live store prices, bundle offers, and updated rules"
+                  title="Re-run AI moderation on all pending drafts & hide suggestions using live store prices and rules"
                 >
-                  {busyAction === "redraft_all" ? "Refreshing Drafts…" : "Refresh Drafts with Live Prices"}
+                  {busyAction === "redraft_all" ? "Refreshing…" : "Refresh Drafts with Live Prices"}
                 </button>
-              </div>
-            )}
+              )}
+              {summary.autoHiddenCount > 0 && (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() =>
+                    void runGlobalAction("social_comment_revert_ai_hides", {}, "revert_ai_hides")
+                  }
+                  className="rounded-full border border-destructive/50 bg-destructive px-2.5 py-0.5 text-[11px] font-bold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  title="Unhide all comments previously hidden by AI on Instagram & Facebook"
+                >
+                  {busyAction === "revert_ai_hides"
+                    ? "Unhiding…"
+                    : `Unhide ${summary.autoHiddenCount} AI-Hidden`}
+                </button>
+              )}
+            </div>
           </div>
         )}
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -546,7 +579,12 @@ export default function SocialCommentsView({
                 </span>
                 {settings && (
                   <span className="inline-flex items-center gap-1 text-foreground/80 font-medium">
-                    {settings.autoHideNegativeHarmful ? (
+                    {effectiveApprovalMode ? (
+                      <>
+                        <ShieldCheck size={12} className="text-primary" />
+                        Suggest-Only Mode (Approval ON — no auto-hide or auto-reply)
+                      </>
+                    ) : settings.autoHideNegativeHarmful ? (
                       <>
                         <ShieldCheck size={12} className="text-success" />
                         Auto-Hide ON ({settings.autoHideSensitivity})
@@ -653,19 +691,19 @@ export default function SocialCommentsView({
               {summary.needsReviewCount}
             </div>
             <div className="text-[10px] text-muted-foreground mt-0.5">
-              {summary.draftReadyCount} draft · {summary.pendingCount} pending
+              {summary.draftReadyCount} draft · {summary.escalatedCount} hide · {summary.pendingCount} pending
             </div>
           </div>
 
           <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3">
             <div className="text-[10px] font-bold uppercase tracking-wider text-destructive">
-              Auto-Hidden
+              {effectiveApprovalMode ? "Hide Suggested" : "Auto-Hidden"}
             </div>
             <div className="mt-1 text-2xl font-bold text-foreground font-mono">
-              {summary.autoHiddenCount}
+              {effectiveApprovalMode ? summary.escalatedCount : summary.autoHiddenCount}
             </div>
             <div className="text-[10px] text-muted-foreground mt-0.5">
-              {summary.totalHiddenCount} total hidden · {summary.harmfulCount} harmful
+              {summary.totalHiddenCount} hidden on IG/FB · {summary.harmfulCount} harmful
             </div>
           </div>
 
@@ -829,6 +867,12 @@ export default function SocialCommentsView({
                 <span className="text-muted-foreground">
                   Automatically hide harmful, profane, spam/scam, hostile-emoji, or negative public
                   comments on Instagram &amp; Facebook immediately.
+                  {effectiveApprovalMode && (
+                    <span className="block text-primary font-medium mt-0.5">
+                      Locked to Suggest-Only by Approval Mode: ON (top bar) — AI will only suggest
+                      which comments to hide until you click Approve &amp; Hide.
+                    </span>
+                  )}
                 </span>
               </label>
             </div>
@@ -850,6 +894,12 @@ export default function SocialCommentsView({
                 <span className="text-muted-foreground">
                   Automatically like short compliments, hype emojis, and friend tags without posting
                   unnecessary replies.
+                  {effectiveApprovalMode && (
+                    <span className="block text-primary font-medium mt-0.5">
+                      Locked to Suggest-Only by Approval Mode: ON (top bar) — AI will not auto-like
+                      comments on Instagram/Facebook without your click.
+                    </span>
+                  )}
                 </span>
               </label>
             </div>
@@ -1238,13 +1288,15 @@ export default function SocialCommentsView({
               [
                 ["all", `All (${summary.total})`],
                 ["needs_review", `Needs Review (${summary.needsReviewCount})`],
-                ["auto_hidden", `Auto-Hidden (${summary.autoHiddenCount})`],
-                ["hidden", `All Hidden (${summary.totalHiddenCount})`],
                 ["draft_ready", `Draft Ready (${summary.draftReadyCount})`],
+                ["escalated", `Hide Suggested (${summary.escalatedCount})`],
+                ["hidden", `Hidden (${summary.totalHiddenCount})`],
+                ...(summary.autoHiddenCount > 0
+                  ? ([["auto_hidden", `AI-Hidden (${summary.autoHiddenCount})`]] as const)
+                  : []),
                 ["replied", `Replied (${summary.repliedCount})`],
-                ["liked_only", `Liked & Left Be (${summary.likedOnlyCount})`],
+                ["liked_only", `Like & Leave Be (${summary.likedOnlyCount})`],
                 ["ignored", `Left Be (${summary.ignoredCount})`],
-                ["escalated", `Escalated (${summary.escalatedCount})`],
               ] as const
             ).map(([val, label]) => (
               <button
@@ -1258,7 +1310,9 @@ export default function SocialCommentsView({
                   statusFilter === val
                     ? val === "auto_hidden" || val === "hidden"
                       ? "bg-destructive text-white border-destructive"
-                      : "bg-primary text-primary-foreground border-primary"
+                      : val === "escalated"
+                        ? "bg-orange-600 text-white border-orange-600"
+                        : "bg-primary text-primary-foreground border-primary"
                     : "bg-background text-muted-foreground border-border hover:text-foreground"
                 }`}
               >
@@ -1328,7 +1382,22 @@ export default function SocialCommentsView({
         <div className="space-y-3">
           {comments.map((c) => {
             const sentMeta = SENTIMENT_META[c.sentiment] || SENTIMENT_META.pending;
-            const statusMeta = STATUS_META[c.moderationStatus] || STATUS_META.pending;
+            const rawStatusMeta = STATUS_META[c.moderationStatus] || STATUS_META.pending;
+            const statusMeta =
+              c.moderationStatus === "liked_only" && !c.isLiked && c.likeStatus === "none"
+                ? {
+                    ...rawStatusMeta,
+                    label: "Suggested: Like & Leave Be",
+                  }
+                : rawStatusMeta;
+            const isHideSuggested =
+              !c.isHidden &&
+              (c.moderationStatus === "escalated" ||
+                ((c.aiRecommendedAction === "auto_hide" ||
+                  c.aiRecommendedAction === "hide_and_escalate") &&
+                  c.moderationStatus !== "ignored" &&
+                  c.moderationStatus !== "unhidden" &&
+                  c.moderationStatus !== "replied"));
             const isBusy = busyCommentId === c.id;
             const draftValue =
               replyDrafts[c.id] !== undefined ? replyDrafts[c.id] : c.aiReplyDraft;
@@ -1559,6 +1628,59 @@ export default function SocialCommentsView({
                       {c.repliedAt && <span>{formatCommentTime(c.repliedAt)}</span>}
                     </div>
                     <p className="text-xs text-foreground">{c.replyText}</p>
+                  </div>
+                )}
+
+                {/* Row 5b: AI Hide Suggestion Callout — Awaiting Explicit Approval */}
+                {isHideSuggested && (
+                  <div
+                    data-testid={`hide-suggestion-banner-${c.id}`}
+                    className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-orange-500/45 bg-orange-500/10 px-3.5 py-2.5"
+                  >
+                    <div className="space-y-0.5 text-xs">
+                      <div className="flex items-center gap-1.5 font-bold text-orange-800 dark:text-orange-300">
+                        <EyeOff size={13} />
+                        <span>AI Suggests Hiding This Comment — Awaiting Your Approval</span>
+                      </div>
+                      <p className="text-[11px] text-foreground/85">
+                        Still visible publicly on{" "}
+                        {c.platform === "instagram" ? "Instagram" : "Facebook"}. Review and click{" "}
+                        <strong>Approve &amp; Hide</strong> to hide it, or{" "}
+                        <strong>Keep Visible</strong> to dismiss.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        disabled={isBusy}
+                        data-testid={`approve-hide-comment-${c.id}`}
+                        onClick={() =>
+                          void runCommentAction(c.id, "social_comment_hide", {
+                            hide: true,
+                            reason:
+                              c.aiReasoning ||
+                              `Approved AI hide suggestion (${c.intent.replace(/_/g, " ")})`,
+                          })
+                        }
+                        className="h-8 px-3 text-xs bg-destructive hover:bg-destructive/90 text-white"
+                      >
+                        <EyeOff size={12} />
+                        Approve &amp; Hide on {c.platform === "instagram" ? "Instagram" : "Facebook"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={isBusy}
+                        onClick={() => void runCommentAction(c.id, "social_comment_ignore")}
+                        className="h-8 px-3 text-xs"
+                      >
+                        <Eye size={12} />
+                        Keep Visible (Dismiss)
+                      </Button>
+                    </div>
                   </div>
                 )}
 

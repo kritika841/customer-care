@@ -446,12 +446,12 @@ export async function getSocialCommentsSummary(
            COUNT(*) FILTER (WHERE NOT is_hidden AND moderation_status = 'pending')::int AS pending_count,
            COUNT(*) FILTER (WHERE NOT is_hidden AND moderation_status = 'draft_ready')::int AS draft_ready_count,
            COUNT(*) FILTER (WHERE NOT is_hidden AND moderation_status IN ('pending', 'draft_ready', 'failed', 'escalated'))::int AS needs_review_count,
-           COUNT(*) FILTER (WHERE moderation_status = 'auto_hidden' OR (is_hidden = TRUE AND hidden_by = 'ai_moderator'))::int AS auto_hidden_count,
+           COUNT(*) FILTER (WHERE is_hidden = TRUE AND (moderation_status = 'auto_hidden' OR hidden_by = 'ai_moderator'))::int AS auto_hidden_count,
            COUNT(*) FILTER (WHERE is_hidden = TRUE)::int AS total_hidden_count,
            COUNT(*) FILTER (WHERE moderation_status = 'replied' OR reply_status = 'sent')::int AS replied_count,
            COUNT(*) FILTER (WHERE moderation_status = 'liked_only')::int AS liked_only_count,
            COUNT(*) FILTER (WHERE moderation_status = 'ignored')::int AS ignored_count,
-           COUNT(*) FILTER (WHERE moderation_status = 'escalated' OR ai_recommended_action = 'hide_and_escalate')::int AS escalated_count,
+           COUNT(*) FILTER (WHERE NOT is_hidden AND moderation_status = 'escalated')::int AS escalated_count,
            COUNT(*) FILTER (WHERE moderation_status = 'failed')::int AS failed_count,
            COUNT(*) FILTER (WHERE has_emojis = TRUE)::int AS emoji_comments_count,
            COUNT(*) FILTER (WHERE emoji_only = TRUE)::int AS emoji_only_count,
@@ -551,9 +551,9 @@ export async function listSocialComments(filters?: {
     } else if (status === "hidden") {
       conditions.push("c.is_hidden = TRUE");
     } else if (status === "auto_hidden") {
-      conditions.push("(c.moderation_status = 'auto_hidden' OR (c.is_hidden = TRUE AND c.hidden_by = 'ai_moderator'))");
+      conditions.push("(c.is_hidden = TRUE AND (c.moderation_status = 'auto_hidden' OR c.hidden_by = 'ai_moderator'))");
     } else if (status === "escalated") {
-      conditions.push("(c.moderation_status = 'escalated' OR c.ai_recommended_action = 'hide_and_escalate')");
+      conditions.push("(c.is_hidden = FALSE AND c.moderation_status = 'escalated')");
     } else {
       conditions.push("c.moderation_status = ?");
       binds.push(status);
@@ -1128,7 +1128,10 @@ Return ONLY valid JSON matching this exact schema:
   if (executeAutomation) {
     const hideCheck = shouldAutoHideComment(analysis, settings);
     const isDryRun = isDryRunSocialCommentId(comment.externalCommentId);
-    // Strict Approval Mode lock: NEVER auto-send any public comment reply while Approval Mode is ON!
+    // Strict Approval Mode lock: while Approval Mode is ON, AI MUST ONLY suggest replies
+    // and suggest which comments to hide — NEVER auto-hide, NEVER auto-like, and NEVER auto-reply!
+    const canLiveAutoHide = !settings.approvalModeEnabled && settings.autoHideNegativeHarmful;
+    const canLiveAutoLike = !settings.approvalModeEnabled && settings.autoLikePositive;
     const canLiveAutoReply =
       !settings.approvalModeEnabled &&
       settings.autoReplyEnabled &&
@@ -1154,7 +1157,7 @@ Return ONLY valid JSON matching this exact schema:
         .bind(hideCheck.reason || "Hidden on platform", preservedStatus, comment.id)
         .run();
       actionTaken = "already_hidden";
-    } else if (hideCheck.shouldHide) {
+    } else if (hideCheck.shouldHide && canLiveAutoHide) {
       const hideRes = await hideMetaComment(
         comment.platform,
         comment.externalCommentId,
@@ -1192,8 +1195,26 @@ Return ONLY valid JSON matching this exact schema:
           .run();
         actionTaken = "auto_hide_failed";
       }
+    } else if (
+      hideCheck.shouldHide ||
+      analysis.recommendedAction === "auto_hide" ||
+      analysis.recommendedAction === "hide_and_escalate"
+    ) {
+      // Approval Mode ON (or Auto-Hide OFF): DO NOT hide on Meta — only suggest hiding for human review!
+      await db
+        .prepare(
+          `UPDATE support_social_comments
+           SET moderation_status = 'escalated',
+               reply_status = CASE WHEN ? <> '' AND reply_status <> 'sent' THEN 'draft' ELSE reply_status END,
+               last_error = '',
+               updated_at = NOW()
+           WHERE id = ?`,
+        )
+        .bind(analysis.replyDraft, comment.id)
+        .run();
+      actionTaken = "hide_suggested";
     } else if (analysis.recommendedAction === "like_only") {
-      if (settings.autoLikePositive) {
+      if (canLiveAutoLike) {
         const likeRes = await likeMetaComment(comment.platform, comment.externalCommentId);
         if (
           comment.platform === "instagram" &&
@@ -1254,16 +1275,18 @@ Return ONLY valid JSON matching this exact schema:
           actionTaken = likeRes.ok ? "liked_only" : "like_failed";
         }
       } else {
+        // Approval Mode ON (or Auto-Like OFF): do NOT auto-like via Meta API; record AI suggestion only!
         await db
           .prepare(
             `UPDATE support_social_comments
-             SET moderation_status = 'draft_ready',
+             SET moderation_status = 'liked_only',
+                 last_error = '',
                  updated_at = NOW()
              WHERE id = ?`,
           )
           .bind(comment.id)
           .run();
-        actionTaken = "awaiting_manual_like";
+        actionTaken = "like_suggested";
       }
     } else if (
       analysis.recommendedAction === "reply" ||
@@ -1272,7 +1295,7 @@ Return ONLY valid JSON matching this exact schema:
       let liked = comment.isLiked;
       let likeStatus: SocialCommentRecord["likeStatus"] = comment.likeStatus;
 
-      if (analysis.recommendedAction === "like_and_reply" && settings.autoLikePositive) {
+      if (analysis.recommendedAction === "like_and_reply" && canLiveAutoLike) {
         const likeRes = await likeMetaComment(comment.platform, comment.externalCommentId);
         liked = likeRes.status === "liked";
         likeStatus = likeRes.status;
@@ -1389,6 +1412,7 @@ export async function analyzePendingSocialComments(params?: {
 }): Promise<{
   processed: number;
   autoHidden: number;
+  hideSuggested: number;
   likedOnly: number;
   replied: number;
   draftsReady: number;
@@ -1422,7 +1446,7 @@ export async function analyzePendingSocialComments(params?: {
         `SELECT id FROM support_social_comments
          WHERE is_from_page = FALSE
            AND is_hidden = FALSE
-           AND moderation_status = 'draft_ready'
+           AND moderation_status IN ('draft_ready', 'escalated')
            AND reply_status <> 'sent'
          ORDER BY commented_at DESC
          LIMIT ?`,
@@ -1447,6 +1471,7 @@ export async function analyzePendingSocialComments(params?: {
 
   let processed = 0;
   let autoHidden = 0;
+  let hideSuggested = 0;
   let likedOnly = 0;
   let replied = 0;
   let draftsReady = 0;
@@ -1462,10 +1487,11 @@ export async function analyzePendingSocialComments(params?: {
       });
       processed++;
       const st = res.comment.moderationStatus;
-      if (st === "auto_hidden" || res.comment.isHidden) autoHidden++;
+      if (res.actionTaken === "hide_suggested" || st === "escalated") hideSuggested++;
+      else if (st === "auto_hidden" || res.comment.isHidden) autoHidden++;
       else if (st === "liked_only") likedOnly++;
       else if (st === "replied") replied++;
-      else if (st === "draft_ready" || st === "escalated") draftsReady++;
+      else if (st === "draft_ready") draftsReady++;
       else if (st === "ignored") ignored++;
       else if (st === "failed") failed++;
     } catch {
@@ -1473,7 +1499,82 @@ export async function analyzePendingSocialComments(params?: {
     }
   }
 
-  return { processed, autoHidden, likedOnly, replied, draftsReady, ignored, failed };
+  return { processed, autoHidden, hideSuggested, likedOnly, replied, draftsReady, ignored, failed };
+}
+
+/**
+ * Unhides every Instagram/Facebook comment that was previously auto-hidden by `ai_moderator`
+ * (never touches comments that were manually hidden by the team on Meta).
+ */
+export async function revertAllAiHiddenComments(actorId: string): Promise<{
+  totalFound: number;
+  reverted: number;
+  failed: number;
+  revertedCommentIds: string[];
+  errors: string[];
+}> {
+  const db = await operationsDb();
+  const rows = await db
+    .prepare(
+      `SELECT id, platform, external_comment_id
+       FROM support_social_comments
+       WHERE is_from_page = FALSE
+         AND is_hidden = TRUE
+         AND (hidden_by = 'ai_moderator' OR moderation_status = 'auto_hidden')
+       ORDER BY hidden_at DESC NULLS LAST`,
+    )
+    .all<{ id: string; platform: string; external_comment_id: string }>();
+
+  const targets = rows.results || [];
+  let reverted = 0;
+  let failed = 0;
+  const revertedCommentIds: string[] = [];
+  const errors: string[] = [];
+
+  for (const row of targets) {
+    const platform: SocialPlatform = row.platform === "facebook" ? "facebook" : "instagram";
+    const res = await hideMetaComment(platform, row.external_comment_id, false);
+    if (res.ok) {
+      await db
+        .prepare(
+          `UPDATE support_social_comments
+           SET is_hidden = FALSE,
+               hidden_at = NULL,
+               hidden_by = '',
+               hidden_reason = '',
+               moderation_status = 'unhidden',
+               last_error = '',
+               updated_at = NOW()
+           WHERE id = ?`,
+        )
+        .bind(row.id)
+        .run();
+      reverted++;
+      revertedCommentIds.push(row.id);
+    } else {
+      failed++;
+      errors.push(`${row.id}: ${res.error || "Meta unhide failed"}`);
+      await db
+        .prepare(
+          `UPDATE support_social_comments
+           SET last_error = ?,
+               updated_at = NOW()
+           WHERE id = ?`,
+        )
+        .bind(res.error || "Meta unhide failed", row.id)
+        .run()
+        .catch(() => null);
+    }
+  }
+
+  void actorId;
+  return {
+    totalFound: targets.length,
+    reverted,
+    failed,
+    revertedCommentIds,
+    errors,
+  };
 }
 
 export async function replyToSocialComment(params: {
@@ -1988,6 +2089,7 @@ export async function syncAndModerateSocialComments(params?: {
   let moderation = {
     processed: 0,
     autoHidden: 0,
+    hideSuggested: 0,
     likedOnly: 0,
     replied: 0,
     draftsReady: 0,

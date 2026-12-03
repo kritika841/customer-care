@@ -805,14 +805,16 @@ test("6. Separated Social Comments view: post-referenced emoji analysis, auto-hi
   const sim = view.getByTestId("social-comment-simulator");
   await expect(sim).toBeVisible();
 
-  // 1. Run preset: IG Post + Hostile Emojis -> Auto-Hidden by AI!
+  // 1. Run preset: IG Post + Hostile Emojis -> Hide Suggested in Approval Mode (NOT auto-hidden!)
   await sim.getByRole("button", { name: /IG Post \+ Hostile Emojis/i }).click();
   await sim.getByRole("button", { name: /Run AI/i }).click();
-  await expect(view).toContainText("Auto-Hidden by AI", { timeout: 15000 });
+  await expect(view).toContainText("AI Suggests Hiding This Comment — Awaiting Your Approval", {
+    timeout: 15000,
+  });
   await expect(view).toContainText("Post-Referenced Emoji Intent Analysis");
 
-  // 2. Run preset: FB Sale + Playful 💸😭 -> Staged as Draft Ready in Approval Mode (NOT auto-sent!)
-  await sim.getByRole("button", { name: /FB Sale \+ Playful/i }).click();
+  // 2. Run preset: FB Bundle Offer + Playful 💸😭 -> Staged as Draft Ready in Approval Mode (NOT auto-sent!)
+  await sim.getByRole("button", { name: /FB Bundle Offer \+ Playful/i }).click();
   await sim.getByRole("button", { name: /Run AI/i }).click();
   await expect(view).toContainText("💸😭", { timeout: 15000 });
   await expect(view).toContainText("Riya Sharma");
@@ -824,8 +826,8 @@ test("6. Separated Social Comments view: post-referenced emoji analysis, auto-hi
   await saleCard.getByRole("button", { name: /Decline & Discard/i }).click();
   await expect(view).toContainText(/Declined and discarded AI draft/i, { timeout: 15000 });
 
-  // 3. Run preset: FB Product Question -> Approve & Send directly from the dashboard!
-  await sim.getByRole("button", { name: /FB Product Question/i }).click();
+  // 3. Run preset: FB Combo Price Question -> Approve & Send directly from the dashboard!
+  await sim.getByRole("button", { name: /FB Combo Price Question/i }).click();
   await sim.getByRole("button", { name: /Run AI/i }).click();
   const questionCard = view.locator("article", { hasText: "Meera Nair" }).first();
   await expect(questionCard).toBeVisible({ timeout: 15000 });

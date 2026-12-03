@@ -2073,6 +2073,22 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                 .bind(existing.id)
                 .run()
                 .catch(() => null);
+            } else if (!isFromPage && c.hidden === false) {
+              // Sync unhidden status from Instagram if previously marked hidden locally
+              await db
+                .prepare(
+                  `UPDATE support_social_comments
+                   SET is_hidden = FALSE,
+                       hidden_at = NULL,
+                       hidden_by = '',
+                       hidden_reason = '',
+                       moderation_status = CASE WHEN moderation_status IN ('auto_hidden', 'hidden_manual') THEN 'unhidden' ELSE moderation_status END,
+                       updated_at = NOW()
+                   WHERE id = ? AND is_hidden = TRUE`
+                )
+                .bind(existing.id)
+                .run()
+                .catch(() => null);
             }
           }
         }
@@ -2253,6 +2269,22 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                        reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
                        updated_at = NOW()
                    WHERE id = ?`
+                )
+                .bind(existing.id)
+                .run()
+                .catch(() => null);
+            } else if (!isFromPage && c.is_hidden === false) {
+              // Sync unhidden status from Facebook if previously marked hidden locally
+              await db
+                .prepare(
+                  `UPDATE support_social_comments
+                   SET is_hidden = FALSE,
+                       hidden_at = NULL,
+                       hidden_by = '',
+                       hidden_reason = '',
+                       moderation_status = CASE WHEN moderation_status IN ('auto_hidden', 'hidden_manual') THEN 'unhidden' ELSE moderation_status END,
+                       updated_at = NOW()
+                   WHERE id = ? AND is_hidden = TRUE`
                 )
                 .bind(existing.id)
                 .run()
