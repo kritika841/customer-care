@@ -176,26 +176,26 @@ const SIMULATOR_PRESETS: Array<{
   commentText: string;
 }> = [
   {
-    label: "IG Launch + Hype Emojis (Like & Leave Be)",
+    label: "IG Devotional Reel + Hype Emojis (Like & Leave Be)",
     platform: "instagram",
     postMediaType: "REEL",
-    postCaption: "Introducing our new Satmi Glow Elixir Serum ✨ Dermatologically tested for radiant glass skin. Shop now via link in bio!",
-    authorUsername: "@ananya_glow",
-    commentText: "🔥🔥😍😍✨",
+    postCaption: "Start your morning pooja with Satmi Bambooless Incense Sticks ✨ Pure Gulab, Chandan & Oudh fragrances. Shop at satmi.in!",
+    authorUsername: "@ananya_bhakti",
+    commentText: "🔥🔥😍😍🙏✨",
   },
   {
     label: "IG Post + Hostile Emojis (Auto-Hide)",
     platform: "instagram",
     postMediaType: "REEL",
-    postCaption: "Introducing our new Satmi Glow Elixir Serum ✨ Dermatologically tested for radiant glass skin.",
+    postCaption: "Govt. Lab Certified Original Karungali Malai ✨ Buy any 2 Karungali items at ₹999 on satmi.in!",
     authorUsername: "@troll_acc99",
     commentText: "🤮💩🤡👎",
   },
   {
-    label: "FB Sale + Playful 💸😭 (Post-Context Positive)",
+    label: "FB Bundle Offer + Playful 💸😭 (Post-Context Positive)",
     platform: "facebook",
     postMediaType: "POST",
-    postCaption: "Festive Flash Sale is LIVE! Flat 25% OFF on all Satmi skincare combos until midnight tonight.",
+    postCaption: "Satmi Bambooless Incense Bundle Offer is LIVE! Pick any 3 fragrances (300 sticks) at ₹999 + Free 5 Mukhi Rudraksha on every order.",
     authorUsername: "Riya Sharma",
     commentText: "💸😭🛍️",
   },
@@ -211,17 +211,17 @@ const SIMULATOR_PRESETS: Array<{
     label: "IG Negative / Defamation (Auto-Hide)",
     platform: "instagram",
     postMediaType: "IMAGE",
-    postCaption: "Real customer love for Satmi Daily Barrier Cream 💛",
+    postCaption: "Real customer love for Satmi Govt. Lab Certified Karungali Mala 💛",
     authorUsername: "@angry_buyer",
     commentText: "Total scam fake brand worst quality do not buy waste of money!",
   },
   {
-    label: "FB Product Question (Draft Reply)",
+    label: "FB Combo Price Question (Live Store Price Draft)",
     platform: "facebook",
     postMediaType: "POST",
-    postCaption: "Meet the Satmi Daily Barrier Moisturizer — lightweight, fragrance-free hydration for Indian weather.",
+    postCaption: "Bring home pure bambooless incense sticks for your daily pooja — 6 divine fragrances on satmi.in ✨",
     authorUsername: "Meera Nair",
-    commentText: "Price please? Is this safe for oily acne-prone skin? 👀",
+    commentText: "Combo 3 price?? And any free gift included? 👀",
   },
 ];
 
@@ -484,14 +484,31 @@ export default function SocialCommentsView({
               </span>
             </div>
             {summary.draftReadyCount > 0 && (
-              <button
-                type="button"
-                onClick={() => setStatusFilter("draft_ready")}
-                className="rounded-full bg-primary px-2.5 py-0.5 text-[11px] font-bold text-primary-foreground hover:opacity-90 cursor-pointer"
-              >
-                Review {summary.draftReadyCount} Pending Draft
-                {summary.draftReadyCount === 1 ? "" : "s"}
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("draft_ready")}
+                  className="rounded-full bg-primary px-2.5 py-0.5 text-[11px] font-bold text-primary-foreground hover:opacity-90 cursor-pointer"
+                >
+                  Review {summary.draftReadyCount} Pending Draft
+                  {summary.draftReadyCount === 1 ? "" : "s"}
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() =>
+                    void runGlobalAction(
+                      "social_comment_analyze",
+                      { reanalyzeDrafts: true, limit: 60 },
+                      "redraft_all",
+                    )
+                  }
+                  className="rounded-full border border-primary/40 bg-background px-2.5 py-0.5 text-[11px] font-semibold text-primary hover:bg-primary/10 disabled:opacity-50 cursor-pointer"
+                  title="Re-run AI moderation on all pending drafts using live store prices, bundle offers, and updated rules"
+                >
+                  {busyAction === "redraft_all" ? "Refreshing Drafts…" : "Refresh Drafts with Live Prices"}
+                </button>
+              </div>
             )}
           </div>
         )}

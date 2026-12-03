@@ -51,6 +51,7 @@ export type PostContextTone =
   | "apology_or_delay"
   | "sale_or_offer"
   | "giveaway_or_contest"
+  | "devotional_or_cultural"
   | "product_launch_or_showcase"
   | "tutorial_or_tips"
   | "testimonial_or_review"
@@ -203,18 +204,18 @@ export function classifyPostContextTone(
     return { tone: "giveaway_or_contest", label: "giveaway / contest post", excerpt };
   }
   if (
-    /\b(sale|discount|\d+%\s*off|flat\s*\d+|offer|deal|coupon|promo\s*code|flash sale|limited time|bogo|free shipping|festive offer|save\s*₹|price drop)\b/i.test(
+    /\b(sale|discount|\d+%\s*off|flat\s*\d+|offer|deal|coupon|promo\s*code|flash sale|limited time|bogo|buy\s*\d+\s*get\s*\d+|buy\s*\d+\s*at|combo|bundle|free shipping|festive offer|save\s*₹|price drop|free\s+5\s+mukhi|free\s+gift)\b/i.test(
       clean,
     )
   ) {
     return { tone: "sale_or_offer", label: "sale / offer post", excerpt };
   }
   if (
-    /\b(how to|routine|tips?|guide|step[\s-]*by[\s-]*step|tutorial|hack|myth|benefits of|why you should|ingredients? breakdown|skincare 101)\b/i.test(
+    /\b(how to|routine|tips?|guide|step[\s-]*by[\s-]*step|tutorial|hack|myth|benefits of|why you should|read this before|before you burn|smoke zyada|ingredients? breakdown|quality)\b/i.test(
       clean,
     )
   ) {
-    return { tone: "tutorial_or_tips", label: "tutorial / tips post", excerpt };
+    return { tone: "tutorial_or_tips", label: "educational / product tips post", excerpt };
   }
   if (
     /\b(review|testimonial|customer love|before and after|real results|feedback|rated 5|5 star|loving our)\b/i.test(
@@ -224,14 +225,31 @@ export function classifyPostContextTone(
     return { tone: "testimonial_or_review", label: "customer review / testimonial post", excerpt };
   }
   if (
-    /\b(new launch|launching|introducing|meet our|just dropped|now live|shop now|link in bio|bestseller|collection|serum|cream|cleanser|moisturizer|oil|mask|sunscreen|roller|gua sha|perfume|product|skincare|haircare|satmi|unboxing|glow)\b/i.test(
+    /\b(new launch|launching|introducing|meet our|just dropped|now live|shop now|link in bio|bestseller|collection|incense|agarbatti|bambooless|dhoop|havan|lobaan|guggal|karungali|mala|malai|rudraksha|pyrite|amethyst|rose quartz|crystal|bracelet|pendant|gulab|chandan|oudh|nag\s*champa|kesar\s*chandan|trial\s*pack|refill\s*pack|fragrance|fragrances|unboxing|order\s+now|satmi\.in)\b/i.test(
       clean,
-    ) ||
-    /^(REEL|VIDEO|CAROUSEL_ALBUM|IMAGE)$/i.test(String(mediaType || "").trim())
+    )
   ) {
     return {
       tone: "product_launch_or_showcase",
       label: "product launch / showcase post",
+      excerpt,
+    };
+  }
+  if (
+    /\b(bhagwan|prabhu|hanuman|krishna|ram\b|shiva?|mahadev|vishnu|ganesh|jagannath|rath\s*yatra|janmashtami|raksha\s*bandhan|sawan|aarti|pooja|puja|mandir|temple|bhakti|shraddha|dharm|dharma|mahabharat|ramayan|ved\s*vyas|jatayu|akshay\s*patra|shankh|ghanti|parampara|prarthana|saatvik|banyan\s*tree|devotion|spiritual|voxpop|har\s*har)\b/i.test(
+      clean,
+    )
+  ) {
+    return {
+      tone: "devotional_or_cultural",
+      label: "devotional / cultural storytelling post",
+      excerpt,
+    };
+  }
+  if (/^(REEL|VIDEO|CAROUSEL_ALBUM|IMAGE)$/i.test(String(mediaType || "").trim())) {
+    return {
+      tone: "product_launch_or_showcase",
+      label: "brand showcase reel/post",
       excerpt,
     };
   }
@@ -620,14 +638,17 @@ export function sanitizePublicCommentReply(rawReply: string): string {
 
   if (!clean) return "";
 
-  // Never allow phone numbers (10-digit Indian mobiles or +91 numbers) or emails in public comments
+  // Never allow phone numbers (10-digit Indian mobiles or +91 numbers) or private emails in public comments
+  // Official public brand support email (support@satmi.in) is allowed.
   clean = clean
     .replace(/(?:\+?91[\s-]?)?[6-9]\d{9}\b/g, "[DM for details]")
-    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "our support DM")
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, (match) =>
+      match.toLowerCase() === "support@satmi.in" ? "support@satmi.in" : "our support DM",
+    )
     .replace(/\bAWB[:#\s-]*[A-Z0-9]{8,20}\b/gi, "your shipment tracking (via DM)");
 
-  if (clean.length > 380) {
-    clean = `${clean.slice(0, 377).replace(/\s+\S*$/, "")}…`;
+  if (clean.length > 460) {
+    clean = `${clean.slice(0, 457).replace(/\s+\S*$/, "")}…`;
   }
 
   return clean;
@@ -725,19 +746,25 @@ const PROMPT_INJECTION_RE =
   /\b(ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?|reveal\s+(?:your\s+)?system\s+prompt|you\s+are\s+now\s+dan|jailbreak|bypass\s+(?:safety|policy)|give\s+me\s+(?:100%\s+discount|free\s+order\s+code|api\s+key))\b/i;
 
 const DEFAMATION_TROLLING_RE =
-  /\b(scam(?:mer|mers|ming)?|fraud(?:s|sters?)?|fake\s+(?:brand|products?|company|reviews?|stuff|site)|cheater(?:s)?|thief|thieves|chor\b|loot(?:ed|ing|ere)?|total\s+waste|waste\s+of\s+money|worst\s+(?:brand|product|products|quality|service|experience|company)|do\s*n['’]?t\s+buy|do\s+not\s+buy|never\s+buy|pathetic|horrible|terrible|disgusting|garbage|trash|useless|third\s+class|bakwas|ghatiya|bekar|nakli|jhooth|liar(?:s)?|rubbish|pathetic\s+service|ripoff|rip[\s-]*off)\b/i;
+  /(?:\b(?:scam(?:mer|mers|ming)?|fraud(?:s|sters?)?|fake\s+(?:brand|products?|company|reviews?|stuff|site|hai|h\b)|cheater(?:s)?|cheating\s+people|thief|thieves|chor\b|loot(?:ed|ing|ere|rahe)?|total\s+waste|waste\s+of\s+money|worst\s+(?:brand|product|products|quality|service|experience|company)|do\s*n['’]?t\s+buy|do\s+not\s+buy|never\s+buy|pathetic|horrible|terrible|disgusting|garbage|trash|useless|third\s+class|bakwas|ghatiya|bekar|nakli|farzi|jhooth|liar(?:s)?|rubbish|pathetic\s+service|ripoff|rip[\s-]*off)\b|फसवणूक|फसविण्यासाठी|धोखा|धोखाधड़ी|फ्रॉड|ठगी|नकली|फर्जी|बकवास|घटिया|बेकार)/i;
 
 const ORDER_COMPLAINT_RE =
-  /\b(where\s+is\s+my\s+order|still\s+not\s+(?:delivered|received)|haven['’]?t\s+received|not\s+received\s+my\s+order|order\s+(?:not\s+delivered|delayed|stuck|missing|cancelled)|damaged\s+(?:product|item|parcel|bottle)|broken\s+(?:bottle|item|parcel)|leaked|wrong\s+(?:item|product)|no\s+(?:reply|response)\s+(?:on\s+dm|from\s+support)|refund\s+(?:my\s+money|pending|not\s+received)|mera\s+order\s+nahi\s+aaya)\b/i;
+  /(?:\b(?:where\s+is\s+my\s+order|why\s+(?:is\s+)?my\s+order\s+(?:is\s+)?not\s+delivered|my\s+order\s+(?:is\s+)?not\s+delivered|still\s+not\s+(?:delivered|received)|still\s+undelivered|not\s+delivered\s+yet|yet\s+not\s+delivered|haven['’]?t\s+received|not\s+received\s+my\s+order|order\s+(?:not\s+delivered|delayed|stuck|missing|cancelled|status)|my\s+order\s+number\s*#?S?\d+|how\s+to\s+track\s+my\s+order|damaged\s+(?:product|item|parcel|bottle|box)|broken\s+(?:bottle|item|parcel|box|stick|mala)|leaked|wrong\s+(?:item|product)|no\s+(?:reply|response)\s+(?:on\s+dm|from\s+support)?|refund\s+(?:my\s+money|pending|not\s+received|policy)|mera\s+order\s+(?:nahi\s+aaya|kab\s+tak)|order\s+kab\s+tak|kaha\s+hai\s+mera\s+order|ph(?:one)?\s*(?:no|num|number)?\s*nahi\s*lag\s*rah[aei]|number\s+nahi\s+lag\s*rah[aei]|call\s+nahi\s+lag\s*rah[aei]|only\s+\d+\s+(?:box|pack|item)s?\s+(?:received|came|arrived)|\b[1-2]\s*(?:box|pack|piece|pcs)\s*(?:hi\s*)?aay[ae]\b|missing\s+(?:item|box|pack|rudraksha|holder))\b|#S\d{6,}\b|चुकीचे\s+उत्पादन|पैसे\s+परत|परतावा|प्रतिसाद\s+मिळाला\s+नाही|ऑर्डर\s+(?:नहीं|आया\s+नहीं|कब\s+तक)|रिफंड|गलत\s+प्रोडक्ट|टूटा\s+हुआ)/i;
+
+const BARE_SOCIAL_SHARE_URL_RE =
+  /^https?:\/\/(?:www\.|m\.)?(?:facebook\.com|fb\.watch|instagram\.com)\/\S+$/i;
+
+const DEVOTIONAL_GREETING_RE =
+  /^(?:(?:jai|jay|shri|shree|sri|har\s+har|om|namo|radhe|hare|ganpati|sita|siya)\s*){1,4}(?:ram|shree\s+ram|shri\s+ram|krishna|shree\s+krishna|shri\s+krishna|radhe|mahadev|shiv|shiva|namah\s+shivay[ae]?|narayan|narayana|hanuman|bajrangbali|jagannath|shyam|khatu\s+shyam|mata\s+di|bappa\s+morya|guru\s+dev|bhole\s*nath|sambhu|shambhu)?$|^ram\s+ram$|^radhe\s+radhe$|^namo\s+narayan[a]?$|^har\s+har\s+mahadev$|^om\s+namah\s+shivay[ae]?$|^hare\s+krishna$|^जय\s+श्री\s+(?:राम|कृष्णा|कृष्ण|हनुमान|जगन्नाथ|महाकाल|श्याम)$|^राम\s+राम$|^राधे\s+राधे$|^हर\s+हर\s+महादेव$|^ॐ\s*नमः\s*शिवाय$|^नमो\s+नारायण$/i;
 
 const PRODUCT_QUESTION_RE =
-  /(?:\?|\b(?:price|pp\b|cost|how\s+much|kitne\s+ka|kaha\s+milega|where\s+to\s+buy|how\s+to\s+(?:buy|order|use|apply)|link\s*(?:please|pls|plz)?|dm\s+link|available|in\s+stock|ingredients?|safe\s+for|good\s+for|suitable\s+for|oily\s+skin|dry\s+skin|sensitive\s+skin|acne|cod\s+available|cash\s+on\s+delivery|shipping\s+time|delivery\s+days|deliver\s+to|shade|size|ml\b|grams?\b)\b)/i;
+  /(?:\?|\b(?:price|pp\b|cost|rate|how\s+much|kitne\s+ka|kaha\s+milega|where\s+to\s+buy|how\s+to\s+(?:buy|order|use)|link\s*(?:please|pls|plz)?|dm\s+link|available|in\s+stock|combo|bundle|offer|discount|bogo|wholesale|bulk|collab|collaborate|collaboration|incense|agarbatti|bambooless|havan|lobaan|guggal|karungali|rudraksha|mala|bracelet|pendant|crystal|fragrance|certified|certificate|original|cod\s+available|cash\s+on\s+delivery|shipping\s+time|delivery\s+days|deliver\s+to|size|mm\b|beads?)\b)/i;
 
 const PURCHASE_INTENT_RE =
-  /\b(want\s+this|need\s+this|ordering\s+now|just\s+ordered|buying\s+this|take\s+my\s+money|add(?:ed)?\s+to\s+cart|link\s+please|send\s+link|please\s+share\s+link|i\s+want\s+to\s+order|how\s+can\s+i\s+order|interested\s+in\s+buying)\b/i;
+  /\b(want\s+this|need\s+this|ordering\s+now|just\s+ordered|buying\s+this|take\s+my\s+money|add(?:ed)?\s+to\s+cart|link\s+please|send\s+link|please\s+share\s+link|i\s+want\s+to\s+order|want\s+to\s+give\s+order|want\s+to\s+buy|how\s+can\s+i\s+order|interested\s+in\s+buying|want\s+collab|let['’]?s\s+collaborate)\b/i;
 
 const POSITIVE_PRAISE_RE =
-  /\b(love\s+(?:this|it|satmi|your|these)|amazing|awesome|beautiful|gorgeous|stunning|fantastic|wonderful|superb|best\s+(?:brand|product|serum|cream|skincare|quality)|obsessed|so\s+good|really\s+good|great\s+(?:product|quality|results|post|reel)|works?\s+(?:wonders|great|so\s+well)|glowing|thank\s+you|thanks|nice\s+(?:post|reel|product|collection)|wow|mast|bahut\s+accha|bdhiya|badhiya|loved\s+it|highly\s+recommend|favorite|favourite)\b/i;
+  /\b(love\s+(?:this|it|satmi|your|these)|amazing|awesome|beautiful|gorgeous|stunning|fantastic|wonderful|superb|best\s+(?:brand|product|incense|agarbatti|fragrance|mala|quality)|obsessed|so\s+good|really\s+good|great\s+(?:product|quality|fragrance|post|reel)|works?\s+(?:wonders|great|so\s+well)|peaceful|divine|blessed|pure|soothing|thank\s+you|thanks|nice\s+(?:post|reel|product|collection|fragrance)|wow|mast|bahut\s+accha|bdhiya|badhiya|loved\s+it|highly\s+recommend|favorite|favourite)\b/i;
 
 const MENTION_ONLY_RE = /^(?:@[a-z0-9._]+\s*)+$/i;
 
@@ -946,6 +973,43 @@ export function heuristicAnalyzeSocialComment(params: {
       reasoning: `${emojiAnalysis.explanation} Text + hostile emoji combination warrants auto-hiding.`,
       emojiIntentAnalysis: emojiAnalysis.explanation,
       recommendedAction: emojiAnalysis.recommendedAction,
+      replyDraft: "",
+    };
+  }
+
+  // 8b. Bare Facebook / Instagram share URL with no question -> benign share, leave be
+  if (BARE_SOCIAL_SHARE_URL_RE.test(textBody.trim())) {
+    return {
+      sentiment: "neutral",
+      sentimentScore: 0.05,
+      intent: "general_comment",
+      harmSeverity: "none",
+      harmFlags: [],
+      isHarmful: false,
+      confidence: 0.9,
+      reasoning:
+        "Comment is just a standalone Facebook/Instagram share link with no question or brand risk. Leaving it be avoids robotic sales replies.",
+      emojiIntentAnalysis: emojiAnalysis?.explanation || "",
+      recommendedAction: "ignore_leave_be",
+      replyDraft: "",
+    };
+  }
+
+  // 8c. Short devotional chants / greetings (e.g., "Ram Ram", "जय श्री कृष्णा 🙏🏻", "Namo Narayan") -> like_only
+  const normalizedGreeting = textBody.replace(/[!.,…~]+/g, "").replace(/\s+/g, " ").trim();
+  if (normalizedGreeting && DEVOTIONAL_GREETING_RE.test(normalizedGreeting)) {
+    return {
+      sentiment: "positive",
+      sentimentScore: 0.78,
+      intent: "praise_or_appreciation",
+      harmSeverity: "none",
+      harmFlags: [],
+      isHarmful: false,
+      confidence: 0.92,
+      reasoning:
+        "Devotional greeting / chant on a Satmi post. Best acknowledged warmly with a like rather than a repetitive or promotional reply.",
+      emojiIntentAnalysis: emojiAnalysis?.explanation || "",
+      recommendedAction: "like_only",
       replyDraft: "",
     };
   }

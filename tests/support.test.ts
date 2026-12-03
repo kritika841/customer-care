@@ -72,6 +72,7 @@ const {
   buildCourierTrackingUrl,
   cleanScrapedStoreText,
   extractReadableMainHtml,
+  extractSatmiStorefrontOfferMetadata,
   expandHindiAndHinglishQuery,
   buildFtsOrQuery,
   computeKeywordLexicalScore,
@@ -2785,13 +2786,114 @@ test("Social Comments: webhook parsing separation, post-referenced emoji intent,
     false,
   );
 
-  // 6. Public comment reply PII sanitizer
+  // 6. Public comment reply PII sanitizer (blocks customer email/phone/AWB, allows official support@satmi.in)
   const sanitized = sanitizePublicCommentReply(
-    "Call 9876543210 or email secret@customer.com for AWB DL9988776655",
+    "Call 9876543210 or email secret@customer.com or support@satmi.in for AWB DL9988776655",
   );
   assert.doesNotMatch(sanitized, /9876543210/);
   assert.doesNotMatch(sanitized, /secret@customer\.com/);
   assert.doesNotMatch(sanitized, /DL9988776655/);
+  assert.match(sanitized, /support@satmi\.in/);
+});
+
+test("Satmi store offer extraction & multilingual social comment moderation guards", () => {
+  // 1. Dynamic bundle offer metadata extraction from Shopify offer page HTML
+  const bundleHtml = `
+    <header><div>Free 5 Mukhi Rudraksha On Every Order</div></header>
+    <main>
+      <img alt="3 Fragrances (Gulab, Chandan, Oudh), plus free Chandan Trial Box &amp; 5 Mukhi Rudraksha" />
+      <script type="application/json" class="product-data-json">
+        {"title": "Gulab Refill Pack – Bambooless Incense Sticks (Pack of 100 Sticks)", "priceFormatted": "449.00"}
+      </script>
+      <script>
+        // Set your 3-Item fixed bundle price
+        const bundlePrice = 999;const bundleAttrKey = "buy3incense";
+        const includeB2G1Attr = true;
+      </script>
+    </main>
+  `;
+  const metaSummary = extractSatmiStorefrontOfferMetadata(
+    bundleHtml,
+    "https://satmi.in/pages/bundle-offer",
+  );
+  assert.match(metaSummary, /₹999/);
+  assert.match(metaSummary, /Buy any 3 Bambooless Incense Stick packs/);
+  assert.match(metaSummary, /Free 5 Mukhi Rudraksha on Every Order/i);
+  assert.match(metaSummary, /Gulab Refill Pack.*₹449/);
+
+  const buy2Html = `<script>const bundleSize = 2; const bundlePrice = 799;</script>`;
+  const buy2Meta = extractSatmiStorefrontOfferMetadata(
+    buy2Html,
+    "https://satmi.in/pages/buy-2-incense",
+  );
+  assert.match(buy2Meta, /Buy any 2 Bambooless Incense Stick packs.*₹799/);
+
+  // 2. Hinglish phone/delivery/missing-box complaints -> negative + hide_and_escalate (never neutral chemical pH!)
+  const phComplaint = heuristicAnalyzeSocialComment({
+    platform: "facebook",
+    commentText: "pH number nahi lagraha",
+    postCaption: "Bring home your favourite Satmi fragrances",
+  });
+  assert.equal(phComplaint.sentiment, "negative");
+  assert.equal(phComplaint.intent, "order_or_service_complaint");
+  assert.equal(phComplaint.recommendedAction, "hide_and_escalate");
+
+  const missingBox = heuristicAnalyzeSocialComment({
+    platform: "facebook",
+    commentText: "2 box aaya ha",
+    postCaption: "Buy 3 Satmi Incense Sticks combo",
+  });
+  assert.equal(missingBox.sentiment, "negative");
+  assert.equal(missingBox.intent, "order_or_service_complaint");
+  assert.equal(missingBox.recommendedAction, "hide_and_escalate");
+
+  const delayQuery = heuristicAnalyzeSocialComment({
+    platform: "facebook",
+    commentText: "Why my order is not delivered yet",
+    postCaption: "Satmi Bambooless Incense Sticks",
+  });
+  assert.equal(delayQuery.sentiment, "negative");
+  assert.equal(delayQuery.recommendedAction, "hide_and_escalate");
+
+  const publicOrderId = heuristicAnalyzeSocialComment({
+    platform: "facebook",
+    commentText: "My order number #S10715351 what is the status",
+    postCaption: "Satmi Bambooless Incense Sticks",
+  });
+  assert.equal(publicOrderId.sentiment, "negative");
+  assert.equal(publicOrderId.recommendedAction, "hide_and_escalate");
+
+  // 3. Marathi fraud + wrong product + refund complaint -> very_negative + isHarmful + hide_and_escalate
+  const marathiComplaint = heuristicAnalyzeSocialComment({
+    platform: "instagram",
+    commentText:
+      "तुम्ही चुकीचे उत्पादन पाठवून लोकांची फसवणूक करत आहात, परतावा धोरण फक्त लोकांना फसविण्यासाठी आहे, पैसे परत मिळाले नाहीत.",
+    postCaption: "Satmi Karungali Mala",
+  });
+  assert.equal(marathiComplaint.sentiment, "very_negative");
+  assert.equal(marathiComplaint.isHarmful, true);
+  assert.equal(marathiComplaint.recommendedAction, "hide_and_escalate");
+
+  // 4. Bare Facebook share link -> ignore_leave_be with NO reply draft
+  const bareLink = heuristicAnalyzeSocialComment({
+    platform: "facebook",
+    commentText: "https://www.facebook.com/share/r/1Rm6fMvkKi/",
+    postCaption: "A little peace before the day begins",
+  });
+  assert.equal(bareLink.recommendedAction, "ignore_leave_be");
+  assert.equal(bareLink.replyDraft, "");
+
+  // 5. Devotional greetings -> positive + like_only with NO robotic sales reply
+  for (const greeting of ["Ram Ram", "राम राम 🙏🏻🙏🏻", "जय श्री कृष्णा 🙏🏻", "Namo Narayan", "Jai Shree Ram"]) {
+    const res = heuristicAnalyzeSocialComment({
+      platform: "instagram",
+      commentText: greeting,
+      postCaption: "Har aarti ko banaye aur bhi sugandhit 🙏 #satmi #bhakti",
+    });
+    assert.equal(res.sentiment, "positive", `Expected positive for ${greeting}`);
+    assert.equal(res.recommendedAction, "like_only", `Expected like_only for ${greeting}`);
+    assert.equal(res.replyDraft, "", `Expected empty replyDraft for ${greeting}`);
+  }
 });
 
 

@@ -2058,7 +2058,21 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                 .run();
               channelImported++;
               imported++;
-              if (!isFromPage && !pageReply) newCommentIds.push(commentDbId);
+              if (!isFromPage && !pageReply && !c.hidden) newCommentIds.push(commentDbId);
+            } else if (!isFromPage && c.hidden) {
+              // Keep hidden Instagram comments out of draft_ready / pending queues
+              await db
+                .prepare(
+                  `UPDATE support_social_comments
+                   SET is_hidden = TRUE,
+                       moderation_status = CASE WHEN moderation_status IN ('pending', 'draft_ready', 'failed') AND reply_status <> 'sent' THEN 'hidden_manual' ELSE moderation_status END,
+                       reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
+                       updated_at = NOW()
+                   WHERE id = ?`
+                )
+                .bind(existing.id)
+                .run()
+                .catch(() => null);
             }
           }
         }
@@ -2228,7 +2242,21 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                 .run();
               channelImported++;
               imported++;
-              if (!isFromPage && !pageReply) newCommentIds.push(commentDbId);
+              if (!isFromPage && !pageReply && !c.is_hidden) newCommentIds.push(commentDbId);
+            } else if (!isFromPage && c.is_hidden) {
+              // Keep hidden Facebook comments out of draft_ready / pending queues
+              await db
+                .prepare(
+                  `UPDATE support_social_comments
+                   SET is_hidden = TRUE,
+                       moderation_status = CASE WHEN moderation_status IN ('pending', 'draft_ready', 'failed') AND reply_status <> 'sent' THEN 'hidden_manual' ELSE moderation_status END,
+                       reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
+                       updated_at = NOW()
+                   WHERE id = ?`
+                )
+                .bind(existing.id)
+                .run()
+                .catch(() => null);
             }
           }
         }

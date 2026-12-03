@@ -1736,23 +1736,27 @@ async function POSTHandler(r: Request) {
           executeAutomation: b.executeAutomation !== false,
         });
         const actionLabel =
-          res.actionTaken === "auto_hidden" || res.actionTaken === "auto_hidden_and_escalated"
-            ? "AI detected negative/harmful intent and auto-hidden the comment."
-            : res.actionTaken === "liked_only"
-              ? "AI analyzed positive sentiment, liked the comment, and left it be."
-              : res.actionTaken === "auto_replied" || res.actionTaken === "auto_liked_and_replied"
-                ? "AI analyzed the comment and published a grounded reply."
-                : res.actionTaken === "ignored_leave_be"
-                  ? "AI classified the comment as neutral and left it be."
-                  : "AI analyzed sentiment, intent & post context and prepared a draft reply.";
+          res.actionTaken === "already_hidden"
+            ? "Comment is already hidden on platform — refreshed AI analysis while keeping it hidden."
+            : res.actionTaken === "auto_hidden" || res.actionTaken === "auto_hidden_and_escalated"
+              ? "AI detected negative/harmful intent and auto-hidden the comment."
+              : res.actionTaken === "liked_only"
+                ? "AI analyzed positive sentiment, liked the comment, and left it be."
+                : res.actionTaken === "auto_replied" || res.actionTaken === "auto_liked_and_replied"
+                  ? "AI analyzed the comment and published a grounded reply."
+                  : res.actionTaken === "ignored_leave_be"
+                    ? "AI classified the comment as neutral and left it be."
+                    : "AI analyzed sentiment, intent & post context and prepared a draft reply.";
         return Response.json({
           ok: true,
           ...res,
           notice: actionLabel,
         });
       }
+      const reanalyzeDrafts = Boolean(b.reanalyzeDrafts);
       const batch = await analyzePendingSocialComments({
         limit: Math.max(1, Math.min(60, Number(b.limit || 30))),
+        reanalyzeDrafts,
         actorId: u.id,
       });
       return Response.json({
@@ -1760,8 +1764,10 @@ async function POSTHandler(r: Request) {
         ...batch,
         notice:
           batch.processed === 0
-            ? "All social comments are already analyzed."
-            : `Analyzed ${batch.processed} comment(s): ${batch.autoHidden} auto-hidden, ${batch.likedOnly} liked, ${batch.draftsReady} drafts ready, ${batch.replied} replied, ${batch.ignored} left be.`,
+            ? reanalyzeDrafts
+              ? "No pending drafts to refresh."
+              : "All social comments are already analyzed."
+            : `${reanalyzeDrafts ? "Refreshed" : "Analyzed"} ${batch.processed} comment(s): ${batch.autoHidden} auto-hidden, ${batch.likedOnly} liked, ${batch.draftsReady} drafts ready, ${batch.replied} replied, ${batch.ignored} left be.`,
       });
     }
 

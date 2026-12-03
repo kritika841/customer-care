@@ -394,6 +394,8 @@ export async function upsertKnowledgeDocument(params: {
     }
   });
 
+  invalidateStoreOffersAndPricesCache();
+
   return {
     id: docId,
     chunksIndexed: embeddedChunks.length,
@@ -407,6 +409,7 @@ export async function deleteKnowledgeDocument(documentId: string) {
     .prepare("DELETE FROM support_knowledge_documents WHERE id = ?")
     .bind(documentId)
     .run();
+  invalidateStoreOffersAndPricesCache();
   return { ok: true };
 }
 
@@ -616,13 +619,32 @@ async function fetchShopifyCatalogProducts(): Promise<{
         p.product_type ? `Category / Type: ${p.product_type}` : "",
         p.vendor ? `Brand / Vendor: ${p.vendor}` : "",
         tags ? `Tags: ${tags}` : "",
-        description ? `\n## Description & Details\n${description}` : "",
         variantLines.length
           ? `\n## Available Sizes, Variants, Pricing & Stock\n${variantLines.join("\n")}`
           : "",
+        description ? `\n## Description & Details\n${description}` : "",
       ]
         .filter(Boolean)
         .join("\n");
+
+      const uniquePrices = Array.from(
+        new Set(
+          variants
+            .filter((v) => v.price !== undefined && Number(v.price) > 0)
+            .map((v) => `₹${Number(v.price).toFixed(0)}`)
+        )
+      );
+      const uniqueMrps = Array.from(
+        new Set(
+          variants
+            .filter(
+              (v) =>
+                v.compare_at_price &&
+                Number(v.compare_at_price) > Number(v.price || 0)
+            )
+            .map((v) => `₹${Number(v.compare_at_price).toFixed(0)}`)
+        )
+      );
 
       await upsertKnowledgeDocument({
         title: `Product: ${p.title}`,
@@ -634,6 +656,8 @@ async function fetchShopifyCatalogProducts(): Promise<{
           handle: p.handle || "",
           productType: p.product_type || "",
           variantCount: variants.length,
+          prices: uniquePrices,
+          mrps: uniqueMrps,
         },
         actorId: "shopify_sync",
       });
@@ -713,7 +737,19 @@ const SATMI_WEBSITE_PAGES: Array<{
   {
     url: "https://satmi.in/pages/bundle-offer",
     sourceRef: "web:satmi.in:bundle-offer",
-    title: "Satmi.in Bundle Offers & Deals",
+    title: "Satmi.in Buy 3 Incense Sticks Bundle Offer (₹999)",
+    category: "product",
+  },
+  {
+    url: "https://satmi.in/pages/bundle-offer-mala",
+    sourceRef: "web:satmi.in:bundle-offer-mala",
+    title: "Satmi.in Buy 3 Incense + Free Hanuman Mala Bundle Offer (₹999)",
+    category: "product",
+  },
+  {
+    url: "https://satmi.in/pages/buy-2-incense",
+    sourceRef: "web:satmi.in:buy-2-incense",
+    title: "Satmi.in Buy 2 Incense Offer (₹799)",
     category: "product",
   },
   {
@@ -723,9 +759,9 @@ const SATMI_WEBSITE_PAGES: Array<{
     category: "product",
   },
   {
-    url: "https://satmi.in/pages/buy-2-incense",
-    sourceRef: "web:satmi.in:buy-2-incense",
-    title: "Satmi.in Buy 2 Incense Offer",
+    url: "https://satmi.in/pages/crystal-accessories",
+    sourceRef: "web:satmi.in:crystal-accessories",
+    title: "Satmi.in Crystal Accessories Buy 2 at ₹999 Offer",
     category: "product",
   },
   {
@@ -741,6 +777,100 @@ const SATMI_WEBSITE_PAGES: Array<{
     category: "product",
   },
 ];
+
+/**
+ * Extracts dynamic bundle pricing, bundle size, free gifts, and eligible products from raw Satmi
+ * Shopify offer-page HTML BEFORE `<script>` and `<header>` tags are stripped for readable text.
+ */
+export function extractSatmiStorefrontOfferMetadata(html: string, pageUrl: string): string {
+  const raw = String(html || "");
+  if (!raw) return "";
+
+  const lines: string[] = [];
+
+  const priceMatch = raw.match(/(?:const|let|var)\s+bundlePrice\s*=\s*(\d+)/);
+  const explicitSizeMatch = raw.match(/(?:const|let|var)\s+bundleSize\s*=\s*(\d+)/);
+  const attrKeyMatch = raw.match(/bundleAttrKey\s*=\s*["']([^"']+)["']/);
+  const b2g1Match = raw.match(/includeB2G1Attr\s*=\s*(true|false)/);
+
+  const bundlePrice = priceMatch ? Number(priceMatch[1]) : null;
+  let bundleSize = explicitSizeMatch ? Number(explicitSizeMatch[1]) : null;
+  if (!bundleSize) {
+    if (
+      /3-Item\s+fixed\s+bundle|buy3incense|freebiemala|\b3\s+Fragrances\b/i.test(raw)
+    ) {
+      bundleSize = 3;
+    } else if (/buy-2-/i.test(pageUrl)) {
+      bundleSize = 2;
+    }
+  }
+
+  const attrKey = attrKeyMatch?.[1] || "";
+  const isB2G1 = b2g1Match?.[1] === "true";
+
+  if (bundlePrice && bundleSize) {
+    const label = /karungali/i.test(pageUrl)
+      ? `Buy any ${bundleSize} Karungali items for ₹${bundlePrice}`
+      : /crystal/i.test(pageUrl)
+        ? `Buy any ${bundleSize} Crystal Duo Sets for ₹${bundlePrice}`
+        : /bundle-offer-mala/i.test(pageUrl) || attrKey === "freebiemala"
+          ? `Buy any ${bundleSize} Bambooless Incense Stick packs (300 sticks) for ₹${bundlePrice} + Free Hanuman Mala`
+          : /incense|bundle-offer/i.test(pageUrl) || attrKey === "buy3incense"
+            ? `Buy any ${bundleSize} Bambooless Incense Stick packs (${bundleSize * 100} sticks) for ₹${bundlePrice}${isB2G1 ? " (Combo / Buy 2 Get 1 value offer)" : ""}`
+            : `Buy any ${bundleSize} items in this bundle for ₹${bundlePrice}`;
+    lines.push(`- Active Bundle Deal: ${label}`);
+  } else if (bundlePrice) {
+    lines.push(`- Active Bundle Price: ₹${bundlePrice}`);
+  }
+
+  const freeGifts = new Set<string>();
+  if (/Free\s+5\s+Mukhi\s+Rudraksha\s+On\s+Every\s+Order/i.test(raw)) {
+    freeGifts.add("Free 5 Mukhi Rudraksha on Every Order");
+  }
+  if (/Chandan\s+Trial\s+Box/i.test(raw) && !/freebiemala/i.test(attrKey)) {
+    freeGifts.add("Free Chandan Trial Box + 5 Mukhi Rudraksha with 3-pack Incense Bundle");
+  }
+  if (/Free\s+Hanuman\s+Mala/i.test(raw) || attrKey === "freebiemala") {
+    freeGifts.add("Free Hanuman Mala included with this 3-pack bundle");
+  }
+  if (/Buy\s+1\s+Get\s+1\s+Free\s+Gift/i.test(raw)) {
+    freeGifts.add("Buy 1 Get 1 Free Gift available on select products");
+  }
+  if (/Free\s+Shipping/i.test(raw)) {
+    freeGifts.add("Free Shipping available on satmi.in");
+  }
+  if (freeGifts.size > 0) {
+    lines.push(`- Free Gifts & Perks: ${Array.from(freeGifts).join("; ")}`);
+  }
+
+  // Extract eligible items and individual prices from embedded JSON cards
+  const eligibleItems: string[] = [];
+  const seenItems = new Set<string>();
+  const cardRe = /"title"\s*:\s*"([^"]{4,140})"[\s\S]{0,220}?"priceFormatted"\s*:\s*"([\d.,]+)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = cardRe.exec(raw)) !== null && eligibleItems.length < 12) {
+    const title = m[1]
+      .replace(/\\u0026/gi, "&")
+      .replace(/\\"/g, '"')
+      .replace(/\s+/g, " ")
+      .trim();
+    const priceNum = Number(String(m[2]).replace(/,/g, ""));
+    if (!title || seenItems.has(title.toLowerCase())) continue;
+    seenItems.add(title.toLowerCase());
+    eligibleItems.push(
+      Number.isFinite(priceNum) && priceNum > 0
+        ? `${title} (Single: ₹${priceNum.toFixed(0)})`
+        : title
+    );
+  }
+  if (eligibleItems.length > 0) {
+    lines.push(`- Eligible Products in Offer: ${eligibleItems.join(" | ")}`);
+  }
+
+  if (lines.length === 0) return "";
+  const shortPath = pageUrl.replace(/^https?:\/\//i, "");
+  return `## Live Offer & Bundle Pricing Summary\n- Offer Page: ${shortPath}\n${lines.join("\n")}`;
+}
 
 export function extractReadableMainHtml(html: string): string {
   const withoutHead = String(html || "")
@@ -780,23 +910,218 @@ async function scrapeSatmiWebsiteToRag(actorId = "web_scraper"): Promise<number>
       });
       if (!res.ok) continue;
       const html = await res.text();
+      const offerSummary = extractSatmiStorefrontOfferMetadata(html, page.url);
       const readable = extractReadableMainHtml(html);
-      if (readable.length < 80) continue;
+      if (readable.length < 80 && !offerSummary) continue;
+
+      const fullContent = [
+        `# ${page.title}`,
+        offerSummary ? `\n${offerSummary}` : "",
+        readable ? `\n## Page Details\n${readable}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n");
 
       await upsertKnowledgeDocument({
         title: page.title,
         category: page.category,
         sourceRef: page.sourceRef,
-        content: `# ${page.title}\n\n${readable}`,
-        metadata: { url: page.url, source: "satmi.in" },
+        content: fullContent,
+        metadata: { url: page.url, source: "satmi.in", hasOfferSummary: Boolean(offerSummary) },
         actorId,
       });
       scraped++;
+      await new Promise((r) => setTimeout(r, 250));
     } catch {
       // Non-fatal if an individual page times out
     }
   }
   return scraped;
+}
+
+let cachedStoreOffersAndPrices: { text: string; expiresAt: number } | null = null;
+
+export function invalidateStoreOffersAndPricesCache() {
+  cachedStoreOffersAndPrices = null;
+}
+
+function formatPriceRangeFromDocContent(content: string): string {
+  const prices: number[] = [];
+  const mrps: number[] = [];
+  const variantMatches = content.matchAll(/Variant\/Size:\s*([^|\n]+)\|\s*Price:\s*₹([\d,.]+)(?:\s*\(MRP\s*₹([\d,.]+)\))?/gi);
+  const namedVariants: string[] = [];
+  for (const m of variantMatches) {
+    const label = String(m[1] || "").trim();
+    const p = Number(String(m[2] || "").replace(/,/g, ""));
+    const mrp = m[3] ? Number(String(m[3]).replace(/,/g, "")) : NaN;
+    if (Number.isFinite(p) && p > 0) {
+      prices.push(p);
+      if (label && label !== "Standard") {
+        namedVariants.push(`${label}: ₹${Math.round(p)}`);
+      }
+    }
+    if (Number.isFinite(mrp) && mrp > 0) mrps.push(mrp);
+  }
+  if (prices.length === 0) {
+    // Fallback: match standalone Price: ₹NNN
+    const pMatches = content.matchAll(/Price:\s*₹([\d,.]+)/gi);
+    for (const m of pMatches) {
+      const p = Number(String(m[1] || "").replace(/,/g, ""));
+      if (Number.isFinite(p) && p > 0) prices.push(p);
+    }
+  }
+  if (prices.length === 0) return "";
+
+  const uniquePrices = Array.from(new Set(prices.map((n) => Math.round(n)))).sort((a, b) => a - b);
+  const uniqueMrps = Array.from(new Set(mrps.map((n) => Math.round(n)))).sort((a, b) => a - b);
+  const mrpSuffix =
+    uniqueMrps.length === 1 && uniqueMrps[0] > uniquePrices[uniquePrices.length - 1]
+      ? ` (MRP ₹${uniqueMrps[0]})`
+      : "";
+
+  if (uniquePrices.length === 1) {
+    return `₹${uniquePrices[0]}${mrpSuffix}`;
+  }
+  if (namedVariants.length > 0 && namedVariants.length <= 5) {
+    return namedVariants.join(", ");
+  }
+  return `₹${uniquePrices[0]}–₹${uniquePrices[uniquePrices.length - 1]}`;
+}
+
+/**
+ * Builds a compact, live Satmi Store Offers & Complete Product Price Directory directly from
+ * active `support_knowledge_documents` (scraped offer pages, Shopify product catalog, and admin memory).
+ * Used so the AI always knows exact live prices and bundle deals without truncation.
+ */
+export async function getCompactStoreOffersAndPricingSheet(forceRefresh = false): Promise<string> {
+  if (
+    !forceRefresh &&
+    cachedStoreOffersAndPrices &&
+    cachedStoreOffersAndPrices.expiresAt > Date.now()
+  ) {
+    return cachedStoreOffersAndPrices.text;
+  }
+
+  const db = await operationsDb();
+  const rows = await db
+    .prepare(
+      `SELECT title, category, source_ref, content
+       FROM support_knowledge_documents
+       WHERE is_active = TRUE
+         AND category IN ('product', 'admin_memory')
+       ORDER BY updated_at DESC
+       LIMIT 250`
+    )
+    .all<{ title?: string; category?: string; source_ref?: string; content?: string }>()
+    .catch(() => ({ results: [] as Array<{ title?: string; category?: string; source_ref?: string; content?: string }> }));
+
+  const offerLines: string[] = [];
+  const productGroups = new Map<string, { names: string[]; price: string }>();
+  const adminOfferNotes: string[] = [];
+
+  for (const row of rows.results || []) {
+    const title = String(row.title || "").trim();
+    const category = String(row.category || "").trim();
+    const sourceRef = String(row.source_ref || "").trim();
+    const content = String(row.content || "").trim();
+    if (!content) continue;
+
+    if (sourceRef === "web:satmi.in:live_offers_and_price_sheet") continue;
+
+    if (category === "admin_memory") {
+      if (/(?:₹|rs\.?|price|offer|combo|bundle|discount|bogo|free|wholesale|rudraksha|karungali|incense|havan)/i.test(`${title} ${content}`)) {
+        adminOfferNotes.push(`- ${title}: ${content.replace(/\s+/g, " ").slice(0, 180)}`);
+      }
+      continue;
+    }
+
+    // Storefront offer pages
+    if (
+      /^web:satmi\.in:(?:bundle-offer|bundle-offer-mala|buy-2-incense|buy-2-karungali-at-999|crystal-accessories)$/i.test(
+        sourceRef
+      )
+    ) {
+      const summaryMatch = content.match(
+        /## Live Offer & Bundle Pricing Summary\s*([\s\S]{10,3500}?)(?:\n## |\n# |$)/i
+      );
+      if (summaryMatch) {
+        const cleanSummary = summaryMatch[1]
+          .split("\n")
+          .map((l) => l.replace(/^- /, "").trim())
+          .filter((l) => l && !/^Eligible Products in Offer:/i.test(l))
+          .join(" | ");
+        if (cleanSummary) offerLines.push(`• ${title}: ${cleanSummary}`);
+      } else {
+        offerLines.push(`• ${title}: ${content.replace(/\s+/g, " ").slice(0, 220)}`);
+      }
+      continue;
+    }
+
+    // Shopify catalog products
+    if (sourceRef.startsWith("shopify:product:")) {
+      const cleanName = title.replace(/^Product:\s*/i, "").trim();
+      const priceStr = formatPriceRangeFromDocContent(content);
+      if (!cleanName || !priceStr) continue;
+
+      // Group identical-price sibling refills / crystal duos so the sheet stays ultra-compact & complete
+      let groupKey = `single:${cleanName.toLowerCase()}`;
+      if (/Refill Pack\s*[–-]\s*Bambooless Incense Sticks/i.test(cleanName)) {
+        groupKey = `group:Bambooless Incense Sticks Refill Packs (100 sticks each)|${priceStr}`;
+      } else if (/^Satmi Incense Refill Pack$/i.test(cleanName)) {
+        continue; // covered by the 6 fragrances refill line
+      } else if (/^(?:Moonstone Dream Pair|Tiger Eye Signature Pair|Citrine Sunshine Duo|Mixed Stone Rainbow Set|Ocean Blue Pair|Rose Quartz Love Duo|Black Tourmaline Noir Pair|Garnet & Agate Duo|Green Aventurine Charm Set|Amethyst Duo Set)$/i.test(cleanName)) {
+        groupKey = `group:Crystal Duo Sets|${priceStr}`;
+      } else if (/^(?:Lobaan Havan Cup|Guggal Havan Cup|Havan Cups)$/i.test(cleanName)) {
+        groupKey = `group:Havan Cups (Single Pack)|${priceStr}`;
+      }
+
+      if (groupKey.startsWith("group:")) {
+        const label = groupKey.split("|")[0].replace(/^group:/, "");
+        const existing = productGroups.get(groupKey) || { names: [], price: priceStr };
+        const shortName = cleanName
+          .replace(/\s*Refill Pack\s*[–-]\s*Bambooless Incense Sticks.*$/i, "")
+          .trim();
+        if (!existing.names.includes(shortName)) existing.names.push(shortName);
+        productGroups.set(groupKey, existing);
+        // keep label via map key
+        void label;
+      } else {
+        productGroups.set(groupKey, { names: [cleanName], price: priceStr });
+      }
+    }
+  }
+
+  const sections: string[] = [];
+  if (offerLines.length > 0) {
+    sections.push(
+      `LIVE STORE OFFERS & BUNDLES (satmi.in — Free 5 Mukhi Rudraksha on Every Order, Free Shipping, Prepaid & COD):\n${offerLines.join("\n")}`
+    );
+  }
+
+  const priceLines: string[] = [];
+  for (const [key, val] of productGroups.entries()) {
+    if (key.startsWith("group:")) {
+      const groupLabel = key.split("|")[0].replace(/^group:/, "");
+      priceLines.push(`- ${groupLabel} (${val.names.join(", ")}): ${val.price}`);
+    } else {
+      priceLines.push(`- ${val.names[0]}: ${val.price}`);
+    }
+  }
+
+  if (priceLines.length > 0) {
+    sections.push(`LIVE SATMI.IN PRODUCT PRICES:\n${priceLines.join("\n")}`);
+  }
+
+  if (adminOfferNotes.length > 0) {
+    sections.push(`ADMIN OFFER / PRICING NOTES:\n${adminOfferNotes.slice(0, 6).join("\n")}`);
+  }
+
+  const text = sections.join("\n\n").slice(0, 6800);
+  cachedStoreOffersAndPrices = {
+    text,
+    expiresAt: Date.now() + 5 * 60_000,
+  };
+  return text;
 }
 
 /**
@@ -846,6 +1171,19 @@ export async function syncStoreKnowledgeToRag(actorId = "system"): Promise<{
 
   // 3. Sync Live Shopify Admin API + satmi.in/products.json Products
   const shopifyResult = await fetchShopifyCatalogProducts();
+
+  // 3b. Upsert Master Live Offers & Product Price Directory for instant RAG recall across DMs & Social Comments
+  const masterPriceSheet = await getCompactStoreOffersAndPricingSheet(true).catch(() => "");
+  if (masterPriceSheet.trim().length > 80) {
+    await upsertKnowledgeDocument({
+      title: "Satmi.in Active Offers, Bundles & Complete Product Price Directory",
+      category: "product",
+      sourceRef: "web:satmi.in:live_offers_and_price_sheet",
+      content: `# Satmi.in Active Offers, Bundles & Complete Product Price Directory\n\n${masterPriceSheet}`,
+      metadata: { source: "satmi.in", generatedAt: new Date().toISOString() },
+      actorId,
+    }).catch(() => null);
+  }
 
   // 3. Sync Local PostgreSQL inventory_products (if table exists)
   const invTable = await db
