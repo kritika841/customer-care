@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DashboardUser } from "../auth/access";
+import { getRuntimeEnv, logActivity } from "../database";
+import { visibleEmailBody } from "../email-body";
 import { HttpError } from "../http";
 import { manager } from "./access";
 import { operationsDb } from "./schema";
@@ -17,7 +19,7 @@ export type ScheduledCallItem = {
   customerPhone: string;
   customerEmail: string;
   orderCode: string;
-  scheduledAt: string;
+  scheduledAt: string | null;
   durationMinutes: number;
   status: ScheduledCallStatus;
   reason: string;
@@ -26,6 +28,14 @@ export type ScheduledCallItem = {
   assignedAgentName: string;
   source: "manual" | "ai_detected";
   createdBy: string;
+  triggerMessageId: string;
+  cancelReason: string;
+  cancelledBy: string;
+  cancelledByName: string;
+  cancelledByRole: string;
+  cancelledAt: string | null;
+  cancelReviewedBy: string;
+  cancelReviewedAt: string | null;
   completedAt: string | null;
   createdAt: string;
   updatedAt: string;
@@ -49,15 +59,18 @@ export type PendingCallbackRequest = {
 export type ScheduledCallsReport = {
   summary: {
     totalScheduled: number;
+    needsTiming: number;
     overdue: number;
     dueToday: number;
     upcoming: number;
     completed: number;
     missed: number;
     cancelled: number;
+    unreviewedCancelled: number;
     unscheduledRequests: number;
   };
   calls: ScheduledCallItem[];
+  cancelledForAdmin: ScheduledCallItem[];
   pendingRequests: PendingCallbackRequest[];
   agents: Array<{ userId: string; name: string; email: string; role: string }>;
 };
@@ -133,6 +146,63 @@ const MONTH_INDEX: Record<string, number> = {
 
 const CALL_CONTEXT_RE =
   /\b(call\s*back|callback|call\s+me|call\s+you|phone\s+call|arrange(?:d)?\s+(?:a\s+)?call|schedul(?:e|ed)\s+(?:a\s+)?call|speak\s+on\s+(?:phone|call)|talk\s+on\s+(?:phone|call)|ring\s+me|will\s+call|connect\s+(?:on|via)\s+(?:a\s+)?call|call\s+(?:between|after|around|at|today|tomorrow|on|in\s+\d))\b/i;
+
+const NEGATIVE_PAST_CALL_RE =
+  /\b(?:didn['’]?t|did\s+not|never|no\s*one|nobody|haven['’]?t|hasn['’]?t|wasn['’]?t|weren['’]?t|not)\s+(?:even\s+)?(?:call(?:ed|ing)?|ring|rang|phone(?:d)?)\b[^.,;?!\n]{0,25}/gi;
+
+const COURIER_NO_CALL_RE =
+  /\b(?:delivery\s+(?:boy|guy|agent|person|executive|partner)|courier(?:\s+(?:guy|boy|partner|person))?|rider)\b[^.!?\n]{0,45}\b(?:not\s+call(?:ed)?|no\s+call|didn['’]?t\s+call|did\s+not\s+call|never\s+call(?:ed)?|call\s+nahi|nahi\s+(?:call|kiya))\b/gi;
+
+const CALLBACK_INTENT_EN_RE =
+  /\b(call\s*back|callback|call\s+me|give\s+me\s+a\s+call|ring\s+me|phone\s+call|speak\s+(?:to|with)\s+(?:an?\s+)?(?:agent|executive|manager|someone|representative|human|person|support|team)|talk\s+on\s+(?:the\s+)?(?:phone|call)|talk\s+(?:to|with)\s+(?:an?\s+)?(?:agent|executive|manager|someone|representative|human|person)|arrange\s+(?:a\s+)?call|schedule\s+(?:a\s+)?call|book\s+(?:a\s+)?call|request\s+(?:a\s+)?call(?:back)?|need\s+(?:a\s+)?call(?:back)?|want\s+(?:a\s+)?call(?:back)?|contact\s+me\s+(?:on|via|by)\s+(?:phone|call)|reach\s+(?:out\s+)?(?:to\s+me\s+)?(?:on|via|by)\s+(?:phone|call)|call\s+(?:on\s+)?(?:my\s+)?(?:number|mobile|phone)|call\s+this\s+number|(?:please|kindly|plz|pls)\s+call\b|(?:can|could)\s+(?:you|someone|your\s+team)\s+call\b|connect\s+(?:on|via|over)\s+(?:a\s+)?(?:phone\s+)?call)\b/i;
+
+const CALLBACK_INTENT_HINGLISH_RE =
+  /\b(call\s+k(?:ar|r)(?:o|na|iye|ijiye|do|lijiye|lo|dijiye)?|call\s*back\s+k(?:ar|r)(?:o|na|iye|do|dijiye)?|baat\s+karn[ai]\s+hai|baat\s+karwa(?:o|iye|do|dijiye)|phone\s+k(?:ar|r)(?:o|na|iye|do|lo|dijiye)?|call\s+pe\s+baat|phone\s+pe\s+baat|call\s+laga\s*(?:do|o|iye))\b/i;
+
+const CALLBACK_INTENT_HINDI_RE =
+  /(?:कॉल\s*(?:करो|करिए|करना|बैक|कीजिए|कर\s*दो|कर\s*दीजिए)|(?:फोन|फ़ोन)\s*(?:करो|करिए|करना|कीजिए|कर\s*दो)|बात\s*करनी\s*है|कॉल\s*पर\s*बात)/;
+
+export function extractPhoneFromText(rawText: string): string {
+  const text = String(rawText || "");
+  const m = text.match(/(?:^|[^\d])(?:\+?91[\s-]?)?([6-9]\d{9})(?:$|[^\d])/);
+  return m ? m[1] : "";
+}
+
+/**
+ * Deterministic multilingual callback-need detector (English, Hinglish, Hindi).
+ * Strips negative past-tense complaints (e.g. "delivery boy didn't call me")
+ * so courier complaints do not falsely trigger callback scheduling unless the
+ * customer also asks for a callback.
+ */
+export function detectCallbackNeeded(
+  rawText: string,
+  recentTexts: string[] = [],
+): { needed: boolean; matchedPhrase: string } {
+  const combined = [rawText, ...recentTexts].filter(Boolean).join("\n").trim();
+  if (!combined || combined.length < 4) {
+    return { needed: false, matchedPhrase: "" };
+  }
+
+  const sanitized = combined
+    .replace(COURIER_NO_CALL_RE, " ")
+    .replace(NEGATIVE_PAST_CALL_RE, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const enMatch = sanitized.match(CALLBACK_INTENT_EN_RE);
+  if (enMatch) {
+    return { needed: true, matchedPhrase: enMatch[0].trim() };
+  }
+  const hinglishMatch = sanitized.match(CALLBACK_INTENT_HINGLISH_RE);
+  if (hinglishMatch) {
+    return { needed: true, matchedPhrase: hinglishMatch[0].trim() };
+  }
+  const hindiMatch = sanitized.match(CALLBACK_INTENT_HINDI_RE);
+  if (hindiMatch) {
+    return { needed: true, matchedPhrase: hindiMatch[0].trim() };
+  }
+  return { needed: false, matchedPhrase: "" };
+}
 
 export type ExtractedCallbackSchedule = {
   scheduledAtIso: string;
@@ -338,7 +408,7 @@ function mapCallRow(row: Record<string, unknown>): ScheduledCallItem {
     customerPhone: String(row.customer_phone || ""),
     customerEmail: String(row.customer_email || ""),
     orderCode: String(row.order_code || ""),
-    scheduledAt: row.scheduled_at ? new Date(String(row.scheduled_at)).toISOString() : "",
+    scheduledAt: row.scheduled_at ? new Date(String(row.scheduled_at)).toISOString() : null,
     durationMinutes: Number(row.duration_minutes || 15),
     status,
     reason: String(row.reason || ""),
@@ -347,6 +417,16 @@ function mapCallRow(row: Record<string, unknown>): ScheduledCallItem {
     assignedAgentName: String(row.assigned_agent_name || row.agent_name || ""),
     source: String(row.source || "manual") === "ai_detected" ? "ai_detected" : "manual",
     createdBy: String(row.created_by || ""),
+    triggerMessageId: String(row.trigger_message_id || ""),
+    cancelReason: String(row.cancel_reason || ""),
+    cancelledBy: String(row.cancelled_by || ""),
+    cancelledByName: String(row.cancelled_by_name || ""),
+    cancelledByRole: String(row.cancelled_by_role || ""),
+    cancelledAt: row.cancelled_at ? new Date(String(row.cancelled_at)).toISOString() : null,
+    cancelReviewedBy: String(row.cancel_reviewed_by || ""),
+    cancelReviewedAt: row.cancel_reviewed_at
+      ? new Date(String(row.cancel_reviewed_at)).toISOString()
+      : null,
     completedAt: row.completed_at ? new Date(String(row.completed_at)).toISOString() : null,
     createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : "",
     updatedAt: row.updated_at ? new Date(String(row.updated_at)).toISOString() : "",
@@ -355,27 +435,41 @@ function mapCallRow(row: Record<string, unknown>): ScheduledCallItem {
 
 export async function getScheduledCallsQuickCount(
   u: DashboardUser,
-): Promise<{ scheduled: number; overdue: number }> {
+): Promise<{
+  scheduled: number;
+  overdue: number;
+  needsTiming: number;
+  unreviewedCancelled: number;
+}> {
   const db = await operationsDb();
   const canManage = manager(u);
   const where = canManage
-    ? "status = 'scheduled'"
-    : "status = 'scheduled' AND (assigned_agent_id = ? OR assigned_agent_id IS NULL)";
+    ? "TRUE"
+    : "(assigned_agent_id = ? OR assigned_agent_id IS NULL)";
   const params = canManage ? [] : [u.id];
   const row = await db
     .prepare(
       `SELECT
-         COUNT(*)::int AS scheduled,
-         COUNT(*) FILTER (WHERE scheduled_at < now())::int AS overdue
+         COUNT(*) FILTER (WHERE status = 'scheduled')::int AS scheduled,
+         COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at < now())::int AS overdue,
+         COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at IS NULL)::int AS needs_timing,
+         COUNT(*) FILTER (WHERE status = 'cancelled' AND cancel_reviewed_at IS NULL)::int AS unreviewed_cancelled
        FROM support_scheduled_calls
        WHERE ${where}`,
     )
     .bind(...params)
-    .first<{ scheduled: number; overdue: number }>()
-    .catch(() => ({ scheduled: 0, overdue: 0 }));
+    .first<{
+      scheduled: number;
+      overdue: number;
+      needs_timing: number;
+      unreviewed_cancelled: number;
+    }>()
+    .catch(() => ({ scheduled: 0, overdue: 0, needs_timing: 0, unreviewed_cancelled: 0 }));
   return {
     scheduled: Number(row?.scheduled || 0),
     overdue: Number(row?.overdue || 0),
+    needsTiming: Number(row?.needs_timing || 0),
+    unreviewedCancelled: canManage ? Number(row?.unreviewed_cancelled || 0) : 0,
   };
 }
 
@@ -398,7 +492,8 @@ export async function getScheduledCallsForTicket(
        WHERE sc.ticket_id = ?
        ORDER BY
          CASE WHEN sc.status = 'scheduled' THEN 0 ELSE 1 END ASC,
-         sc.scheduled_at ASC`,
+         sc.scheduled_at ASC NULLS LAST,
+         COALESCE(sc.cancelled_at, sc.completed_at, sc.created_at) DESC`,
     )
     .bind(ticketId)
     .all<Record<string, unknown>>()
@@ -431,10 +526,12 @@ export async function getScheduledCallsReport(
 
   const statusFilter = String(filters.status || "all").toLowerCase();
   if (statusFilter === "overdue") {
-    clauses.push("sc.status = 'scheduled' AND sc.scheduled_at < now()");
+    clauses.push("sc.status = 'scheduled' AND sc.scheduled_at IS NOT NULL AND sc.scheduled_at < now()");
+  } else if (statusFilter === "needs_timing" || statusFilter === "unscheduled") {
+    clauses.push("sc.status = 'scheduled' AND sc.scheduled_at IS NULL");
   } else if (statusFilter === "today") {
     clauses.push(
-      "sc.status = 'scheduled' AND (sc.scheduled_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date",
+      "sc.status = 'scheduled' AND sc.scheduled_at IS NOT NULL AND (sc.scheduled_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date",
     );
   } else if (VALID_CALL_STATUSES.has(statusFilter as ScheduledCallStatus)) {
     clauses.push("sc.status = ?");
@@ -444,9 +541,9 @@ export async function getScheduledCallsReport(
   if (filters.search?.trim()) {
     const q = `%${filters.search.trim().slice(0, 120)}%`;
     clauses.push(
-      "(sc.customer_name ILIKE ? OR sc.customer_phone ILIKE ? OR sc.customer_email ILIKE ? OR sc.order_code ILIKE ? OR sc.reason ILIKE ? OR COALESCE(t.subject, '') ILIKE ? OR COALESCE(t.ticket_number::text, '') ILIKE ?)",
+      "(sc.customer_name ILIKE ? OR sc.customer_phone ILIKE ? OR sc.customer_email ILIKE ? OR sc.order_code ILIKE ? OR sc.reason ILIKE ? OR sc.cancel_reason ILIKE ? OR sc.cancelled_by_name ILIKE ? OR COALESCE(t.subject, '') ILIKE ? OR COALESCE(t.ticket_number::text, '') ILIKE ?)",
     );
-    params.push(q, q, q, q, q, q, q);
+    params.push(q, q, q, q, q, q, q, q, q);
   }
 
   const whereSql = clauses.length ? clauses.join(" AND ") : "TRUE";
@@ -455,7 +552,7 @@ export async function getScheduledCallsReport(
     : "(assigned_agent_id = ? OR assigned_agent_id IS NULL)";
   const scopeParams = canManage ? [] : [u.id];
 
-  const [callRows, summaryRow, pendingReqRows, agentRows] = await Promise.all([
+  const [callRows, summaryRow, cancelledAdminRows, pendingReqRows, agentRows] = await Promise.all([
     db
       .prepare(
         `SELECT sc.*,
@@ -470,12 +567,14 @@ export async function getScheduledCallsReport(
          WHERE ${whereSql}
          ORDER BY
            CASE
-             WHEN sc.status = 'scheduled' AND sc.scheduled_at < now() THEN 0
-             WHEN sc.status = 'scheduled' THEN 1
-             ELSE 2
+             WHEN sc.status = 'scheduled' AND sc.scheduled_at IS NOT NULL AND sc.scheduled_at < now() THEN 0
+             WHEN sc.status = 'scheduled' AND sc.scheduled_at IS NULL THEN 1
+             WHEN sc.status = 'scheduled' THEN 2
+             WHEN sc.status = 'cancelled' THEN 3
+             ELSE 4
            END ASC,
-           CASE WHEN sc.status = 'scheduled' THEN sc.scheduled_at ELSE NULL END ASC,
-           sc.scheduled_at DESC
+           CASE WHEN sc.status = 'scheduled' THEN sc.scheduled_at ELSE NULL END ASC NULLS LAST,
+           COALESCE(sc.cancelled_at, sc.completed_at, sc.scheduled_at, sc.created_at) DESC
          LIMIT 250`,
       )
       .bind(...params)
@@ -484,17 +583,40 @@ export async function getScheduledCallsReport(
       .prepare(
         `SELECT
            COUNT(*) FILTER (WHERE status = 'scheduled')::int AS total_scheduled,
-           COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at < now())::int AS overdue,
-           COUNT(*) FILTER (WHERE status = 'scheduled' AND (scheduled_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date)::int AS due_today,
-           COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at >= now())::int AS upcoming,
+           COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at IS NULL)::int AS needs_timing,
+           COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at < now())::int AS overdue,
+           COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND (scheduled_at AT TIME ZONE 'Asia/Kolkata')::date = (now() AT TIME ZONE 'Asia/Kolkata')::date)::int AS due_today,
+           COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at >= now())::int AS upcoming,
            COUNT(*) FILTER (WHERE status = 'completed')::int AS completed,
            COUNT(*) FILTER (WHERE status = 'missed')::int AS missed,
-           COUNT(*) FILTER (WHERE status = 'cancelled')::int AS cancelled
+           COUNT(*) FILTER (WHERE status = 'cancelled')::int AS cancelled,
+           COUNT(*) FILTER (WHERE status = 'cancelled' AND cancel_reviewed_at IS NULL)::int AS unreviewed_cancelled
          FROM support_scheduled_calls
          WHERE ${scopeWhere}`,
       )
       .bind(...scopeParams)
       .first<Record<string, number>>(),
+    canManage
+      ? db
+          .prepare(
+            `SELECT sc.*,
+                    t.ticket_number,
+                    t.subject AS ticket_subject,
+                    COALESCE(t.channel, 'email') AS ticket_channel,
+                    t.status AS ticket_status,
+                    COALESCE(a.name, sc.assigned_agent_name, '') AS agent_name
+             FROM support_scheduled_calls sc
+             LEFT JOIN support_tickets t ON t.id = sc.ticket_id
+             LEFT JOIN support_agents a ON a.user_id = sc.assigned_agent_id
+             WHERE sc.status = 'cancelled'
+             ORDER BY
+               CASE WHEN sc.cancel_reviewed_at IS NULL THEN 0 ELSE 1 END ASC,
+               COALESCE(sc.cancelled_at, sc.updated_at) DESC
+             LIMIT 50`,
+          )
+          .all<Record<string, unknown>>()
+          .catch(() => ({ results: [] as Record<string, unknown>[] }))
+      : Promise.resolve({ results: [] as Record<string, unknown>[] }),
     db
       .prepare(
         `SELECT t.id AS ticket_id,
@@ -528,7 +650,7 @@ export async function getScheduledCallsReport(
            )
            AND NOT EXISTS (
              SELECT 1 FROM support_scheduled_calls sc2
-             WHERE sc2.ticket_id = t.id AND sc2.status = 'scheduled'
+             WHERE sc2.ticket_id = t.id
            )
            ${canManage ? "" : "AND (t.assignee_id = ? OR t.assignee_id IS NULL)"}
          ORDER BY COALESCE(esc.created_at, t.updated_at) DESC
@@ -540,7 +662,9 @@ export async function getScheduledCallsReport(
     db
       .prepare("SELECT user_id, name, email, role FROM support_agents ORDER BY name")
       .all<{ user_id: string; name: string; email: string; role: string }>()
-      .catch(() => ({ results: [] as Array<{ user_id: string; name: string; email: string; role: string }> })),
+      .catch(() => ({
+        results: [] as Array<{ user_id: string; name: string; email: string; role: string }>,
+      })),
   ]);
 
   const pendingRequests: PendingCallbackRequest[] = pendingReqRows.results.map((r) => ({
@@ -561,15 +685,18 @@ export async function getScheduledCallsReport(
   return {
     summary: {
       totalScheduled: Number(summaryRow?.total_scheduled || 0),
+      needsTiming: Number(summaryRow?.needs_timing || 0),
       overdue: Number(summaryRow?.overdue || 0),
       dueToday: Number(summaryRow?.due_today || 0),
       upcoming: Number(summaryRow?.upcoming || 0),
       completed: Number(summaryRow?.completed || 0),
       missed: Number(summaryRow?.missed || 0),
       cancelled: Number(summaryRow?.cancelled || 0),
+      unreviewedCancelled: canManage ? Number(summaryRow?.unreviewed_cancelled || 0) : 0,
       unscheduledRequests: pendingRequests.length,
     },
     calls: callRows.results.map(mapCallRow),
+    cancelledForAdmin: canManage ? cancelledAdminRows.results.map(mapCallRow) : [],
     pendingRequests,
     agents: agentRows.results.map((a) => ({
       userId: a.user_id,
@@ -588,7 +715,7 @@ export async function createScheduledCall(
     customerPhone?: string;
     customerEmail?: string;
     orderCode?: string;
-    scheduledAt: string;
+    scheduledAt?: string | null;
     durationMinutes?: number;
     reason?: string;
     notes?: string;
@@ -596,12 +723,15 @@ export async function createScheduledCall(
     source?: "manual" | "ai_detected";
   },
 ): Promise<ScheduledCallItem> {
-  const scheduledRaw = String(input.scheduledAt || "").trim();
-  const parsedMs = Date.parse(scheduledRaw);
-  if (!scheduledRaw || !Number.isFinite(parsedMs)) {
-    throw new HttpError(400, "Valid call date & time is required");
+  const scheduledRaw = input.scheduledAt ? String(input.scheduledAt).trim() : "";
+  let scheduledIso: string | null = null;
+  if (scheduledRaw) {
+    const parsedMs = Date.parse(scheduledRaw);
+    if (!Number.isFinite(parsedMs)) {
+      throw new HttpError(400, "Invalid call date & time");
+    }
+    scheduledIso = new Date(parsedMs).toISOString();
   }
-  const scheduledIso = new Date(parsedMs).toISOString();
   const durationMinutes = Math.max(
     5,
     Math.min(180, Math.round(Number(input.durationMinutes || 15))),
@@ -618,7 +748,7 @@ export async function createScheduledCall(
   if (ticketId) {
     const tk = await db
       .prepare(
-        `SELECT t.id, t.customer_name, t.customer_email, t.associated_phone, t.assignee_id,
+        `SELECT t.id, t.customer_name, t.external_username, t.customer_email, t.associated_phone, t.assignee_id,
                 COALESCE(ord.channel_order_id, '') AS order_code,
                 COALESCE(ord.customer_phone, '') AS order_phone
          FROM support_tickets t
@@ -628,7 +758,11 @@ export async function createScheduledCall(
       .bind(ticketId)
       .first<Record<string, unknown>>();
     if (!tk) throw new HttpError(404, "Ticket not found");
-    if (!customerName) customerName = String(tk.customer_name || tk.customer_email || "").trim();
+    if (!customerName) {
+      customerName = String(
+        tk.customer_name || tk.external_username || tk.customer_email || "",
+      ).trim();
+    }
     if (!customerPhone) {
       customerPhone = String(tk.associated_phone || tk.order_phone || "").trim();
     }
@@ -724,11 +858,13 @@ export async function updateScheduledCall(
   u: DashboardUser,
   callId: string,
   patch: {
-    scheduledAt?: string;
+    scheduledAt?: string | null;
     durationMinutes?: number;
     status?: ScheduledCallStatus;
     reason?: string;
     notes?: string;
+    cancelReason?: string;
+    markCancelReviewed?: boolean;
     assignedAgentId?: string | null;
     customerPhone?: string;
     customerName?: string;
@@ -738,28 +874,44 @@ export async function updateScheduledCall(
   if (!callId) throw new HttpError(400, "callId is required");
   const db = await operationsDb();
   const existing = await db
-    .prepare("SELECT * FROM support_scheduled_calls WHERE id = ? LIMIT 1")
+    .prepare(
+      `SELECT sc.*, t.ticket_number
+       FROM support_scheduled_calls sc
+       LEFT JOIN support_tickets t ON t.id = sc.ticket_id
+       WHERE sc.id = ? LIMIT 1`,
+    )
     .bind(callId)
     .first<Record<string, unknown>>();
   if (!existing) throw new HttpError(404, "Scheduled call not found");
 
-  if (!manager(u) && existing.assigned_agent_id && String(existing.assigned_agent_id) !== u.id) {
+  const isMgr = manager(u);
+  if (patch.markCancelReviewed && !isMgr) {
+    throw new HttpError(403, "Admin or manager access required to mark cancellation reviewed");
+  }
+
+  if (!isMgr && existing.assigned_agent_id && String(existing.assigned_agent_id) !== u.id) {
     throw new HttpError(403, "You can only update calls assigned to you");
   }
 
-  let nextScheduledIso = existing.scheduled_at
+  let nextScheduledIso: string | null = existing.scheduled_at
     ? new Date(String(existing.scheduled_at)).toISOString()
-    : new Date().toISOString();
+    : null;
   if (patch.scheduledAt !== undefined) {
-    const ms = Date.parse(String(patch.scheduledAt || ""));
-    if (!Number.isFinite(ms)) throw new HttpError(400, "Invalid call date & time");
-    nextScheduledIso = new Date(ms).toISOString();
+    const raw = patch.scheduledAt ? String(patch.scheduledAt).trim() : "";
+    if (!raw) {
+      nextScheduledIso = null;
+    } else {
+      const ms = Date.parse(raw);
+      if (!Number.isFinite(ms)) throw new HttpError(400, "Invalid call date & time");
+      nextScheduledIso = new Date(ms).toISOString();
+    }
   }
 
+  const prevStatus = String(existing.status || "scheduled") as ScheduledCallStatus;
   const nextStatus =
     patch.status && VALID_CALL_STATUSES.has(patch.status)
       ? patch.status
-      : (String(existing.status || "scheduled") as ScheduledCallStatus);
+      : prevStatus;
   const nextDuration =
     patch.durationMinutes !== undefined
       ? Math.max(5, Math.min(180, Math.round(Number(patch.durationMinutes || 15))))
@@ -785,6 +937,56 @@ export async function updateScheduledCall(
       ? String(patch.orderCode).trim().slice(0, 60)
       : String(existing.order_code || "");
 
+  // Mandatory cancellation reason validation & audit metadata
+  let nextCancelReason = String(existing.cancel_reason || "");
+  let nextCancelledBy = String(existing.cancelled_by || "");
+  let nextCancelledByName = String(existing.cancelled_by_name || "");
+  let nextCancelledByRole = String(existing.cancelled_by_role || "");
+  let nextCancelledAt: string | null = existing.cancelled_at
+    ? new Date(String(existing.cancelled_at)).toISOString()
+    : null;
+  let nextCancelReviewedBy = String(existing.cancel_reviewed_by || "");
+  let nextCancelReviewedAt: string | null = existing.cancel_reviewed_at
+    ? new Date(String(existing.cancel_reviewed_at)).toISOString()
+    : null;
+
+  const isCancellingNow = nextStatus === "cancelled" && prevStatus !== "cancelled";
+  if (nextStatus === "cancelled") {
+    const candidateReason = (
+      patch.cancelReason !== undefined ? String(patch.cancelReason) : nextCancelReason
+    )
+      .trim()
+      .slice(0, 1000);
+    if (candidateReason.length < 3) {
+      throw new HttpError(
+        400,
+        "Please provide a cancellation reason (at least 3 characters) before cancelling a callback request.",
+      );
+    }
+    nextCancelReason = candidateReason;
+    if (isCancellingNow || !nextCancelledBy) {
+      nextCancelledBy = u.id;
+      nextCancelledByName = u.name || u.email || "Support Agent";
+      nextCancelledByRole = u.role || "support_agent";
+      nextCancelledAt = new Date().toISOString();
+      nextCancelReviewedBy = "";
+      nextCancelReviewedAt = null;
+    }
+    if (patch.markCancelReviewed) {
+      nextCancelReviewedBy = u.name || u.email || u.id;
+      nextCancelReviewedAt = new Date().toISOString();
+    }
+  } else if (prevStatus === "cancelled" && nextStatus === "scheduled") {
+    // Re-scheduling clears active cancellation fields (history stays in support_events)
+    nextCancelReason = "";
+    nextCancelledBy = "";
+    nextCancelledByName = "";
+    nextCancelledByRole = "";
+    nextCancelledAt = null;
+    nextCancelReviewedBy = "";
+    nextCancelReviewedAt = null;
+  }
+
   let nextAgentId = existing.assigned_agent_id ? String(existing.assigned_agent_id) : null;
   let nextAgentName = String(existing.assigned_agent_name || "");
   if (patch.assignedAgentId !== undefined) {
@@ -801,6 +1003,17 @@ export async function updateScheduledCall(
         nextAgentId = ag.user_id;
         nextAgentName = ag.name;
       }
+    }
+  } else if (!nextAgentId && patch.scheduledAt && nextStatus === "scheduled") {
+    // When an agent sets a timing on an unassigned AI-scheduled callback, assign them automatically
+    const selfAg = await db
+      .prepare("SELECT user_id, name FROM support_agents WHERE user_id = ? LIMIT 1")
+      .bind(u.id)
+      .first<{ user_id: string; name: string }>()
+      .catch(() => null);
+    if (selfAg) {
+      nextAgentId = selfAg.user_id;
+      nextAgentName = selfAg.name;
     }
   }
 
@@ -826,14 +1039,33 @@ export async function updateScheduledCall(
           order_code = ${nextOrderCode},
           assigned_agent_id = ${nextAgentId},
           assigned_agent_name = ${nextAgentName},
+          cancel_reason = ${nextCancelReason},
+          cancelled_by = ${nextCancelledBy},
+          cancelled_by_name = ${nextCancelledByName},
+          cancelled_by_role = ${nextCancelledByRole},
+          cancelled_at = ${nextCancelledAt}::timestamptz,
+          cancel_reviewed_by = ${nextCancelReviewedBy},
+          cancel_reviewed_at = ${nextCancelReviewedAt}::timestamptz,
           completed_at = ${completedAt}::timestamptz,
           updated_at = now()
       WHERE id = ${callId}
     `;
     if (ticketId) {
       await sql`UPDATE support_tickets SET updated_at = now(), version = version + 1 WHERE id = ${ticketId}`;
-      const actionName =
-        nextStatus === "completed"
+      if (isCancellingNow) {
+        // Dismiss any pending callback escalation so it doesn't stay stuck in pending state
+        await sql`
+          UPDATE support_ai_escalations
+          SET status = 'dismissed',
+              decline_reason = ${`Callback cancelled by ${nextCancelledByName}: ${nextCancelReason}`.slice(0, 1000)}
+          WHERE ticket_id = ${ticketId}
+            AND status = 'pending'
+            AND action_category = 'arrange_callback'
+        `;
+      }
+      const actionName = patch.markCancelReviewed
+        ? "call_cancel_reviewed"
+        : nextStatus === "completed"
           ? "call_completed"
           : nextStatus === "cancelled"
             ? "call_cancelled"
@@ -847,10 +1079,45 @@ export async function updateScheduledCall(
           status: nextStatus,
           scheduledAt: nextScheduledIso,
           notes: nextNotes,
+          ...(nextStatus === "cancelled"
+            ? {
+                cancelReason: nextCancelReason,
+                cancelledByName: nextCancelledByName,
+                cancelledByRole: nextCancelledByRole,
+                cancelledAt: nextCancelledAt,
+              }
+            : {}),
         })})
       `;
     }
   });
+
+  if (isCancellingNow) {
+    const ticketNumLabel =
+      existing.ticket_number != null
+        ? ` (#${String(existing.ticket_number).padStart(4, "0")})`
+        : "";
+    await logActivity(
+      getRuntimeEnv().DB,
+      "support_calls",
+      "call_cancelled",
+      `Callback for ${nextName || nextPhone || "Customer"}${ticketNumLabel} cancelled by ${nextCancelledByName} (${nextCancelledByRole.replaceAll("_", " ")}): "${nextCancelReason}"`,
+      {
+        callId,
+        ticketId,
+        ticketNumber: existing.ticket_number ?? null,
+        customerName: nextName,
+        customerPhone: nextPhone,
+        orderCode: nextOrderCode,
+        cancelReason: nextCancelReason,
+        cancelledBy: nextCancelledBy,
+        cancelledByName: nextCancelledByName,
+        cancelledByRole: nextCancelledByRole,
+      },
+      "warning",
+      { id: u.id, name: nextCancelledByName, role: nextCancelledByRole },
+    ).catch(() => null);
+  }
 
   const saved = await db
     .prepare(
@@ -889,7 +1156,295 @@ export async function deleteScheduledCall(
 }
 
 /**
- * Auto-detect an explicit call timing from an inbound/outbound ticket message and
+ * Automatically schedule a callback entry whenever the AI detects a query needs a
+ * callback. Deliberately leaves `scheduled_at = NULL` so the support agent sets
+ * their own call timing. Deduplicates both active calls on the ticket and per
+ * trigger_message_id so cancelled/completed callbacks for the same message are
+ * never recreated.
+ */
+export async function aiScheduleCallbackForTicket(params: {
+  ticketId: string;
+  triggerMessageId?: string;
+  text?: string;
+  customerName?: string;
+  customerPhone?: string;
+  customerEmail?: string;
+  orderCode?: string;
+  assignedAgentId?: string | null;
+  reason?: string;
+  referenceNow?: Date;
+}): Promise<ScheduledCallItem | null> {
+  if (!params.ticketId) return null;
+  const db = await operationsDb();
+  const triggerMsgId = String(params.triggerMessageId || "").trim().slice(0, 120);
+
+  // 1. Check if this exact customer query message already produced a callback (even if cancelled/completed)
+  if (triggerMsgId) {
+    const existingForMsg = await db
+      .prepare(
+        `SELECT id FROM support_scheduled_calls
+         WHERE ticket_id = ? AND trigger_message_id = ?
+         LIMIT 1`,
+      )
+      .bind(params.ticketId, triggerMsgId)
+      .first<{ id: string }>()
+      .catch(() => null);
+    if (existingForMsg?.id) return null;
+  }
+
+  // 2. Check if an active scheduled call already exists on this ticket
+  const activeCall = await db
+    .prepare(
+      `SELECT id, customer_phone, order_code, customer_name
+       FROM support_scheduled_calls
+       WHERE ticket_id = ? AND status = 'scheduled'
+       ORDER BY created_at DESC
+       LIMIT 1`,
+    )
+    .bind(params.ticketId)
+    .first<{
+      id: string;
+      customer_phone: string;
+      order_code: string;
+      customer_name: string;
+    }>()
+    .catch(() => null);
+
+  const detectedPhone =
+    String(params.customerPhone || "").trim() || extractPhoneFromText(params.text || "");
+  const cleanName = String(params.customerName || "").trim().slice(0, 200);
+  const cleanOrder = String(params.orderCode || "").trim().slice(0, 60);
+
+  if (activeCall?.id) {
+    // Enrich missing phone / order / name on the existing active call without duplicating
+    const patchPhone = !activeCall.customer_phone && detectedPhone ? detectedPhone.slice(0, 60) : null;
+    const patchOrder = !activeCall.order_code && cleanOrder ? cleanOrder : null;
+    const patchName = !activeCall.customer_name && cleanName ? cleanName : null;
+    if (patchPhone || patchOrder || patchName) {
+      await db
+        .prepare(
+          `UPDATE support_scheduled_calls
+           SET customer_phone = COALESCE(?, customer_phone),
+               order_code = COALESCE(?, order_code),
+               customer_name = COALESCE(?, customer_name),
+               updated_at = now()
+           WHERE id = ?`,
+        )
+        .bind(patchPhone, patchOrder, patchName, activeCall.id)
+        .run()
+        .catch(() => null);
+    }
+    return null;
+  }
+
+  let agentId = params.assignedAgentId ? String(params.assignedAgentId).trim() : null;
+  let agentName = "";
+  if (agentId) {
+    const ag = await db
+      .prepare("SELECT user_id, name FROM support_agents WHERE user_id = ? LIMIT 1")
+      .bind(agentId)
+      .first<{ user_id: string; name: string }>()
+      .catch(() => null);
+    if (ag) {
+      agentName = ag.name;
+    } else {
+      agentId = null;
+    }
+  }
+
+  // If the customer mentioned a preferred timing phrase, preserve it in notes for agent reference
+  // while still leaving `scheduled_at` NULL so the support agent sets the call time on their own.
+  const timingHint = params.text
+    ? extractCallbackScheduleHint(params.text, params.referenceNow)
+    : null;
+  const notes = timingHint
+    ? `Customer mentioned timing: "${timingHint.matchedPhrase}" (support agent to set call time).`
+    : "";
+
+  const reason = (
+    String(params.reason || "").trim() ||
+    "AI detected that this customer query requires a phone callback."
+  ).slice(0, 500);
+
+  const id = `call_${randomUUID()}`;
+
+  await db.transaction(async (sql) => {
+    await sql`
+      INSERT INTO support_scheduled_calls (
+        id, ticket_id, customer_name, customer_phone, customer_email, order_code,
+        scheduled_at, duration_minutes, status, reason, notes,
+        assigned_agent_id, assigned_agent_name, source, created_by, trigger_message_id
+      ) VALUES (
+        ${id},
+        ${params.ticketId},
+        ${cleanName || String(params.customerEmail || "Customer").slice(0, 200)},
+        ${detectedPhone.slice(0, 60)},
+        ${String(params.customerEmail || "").trim().slice(0, 200)},
+        ${cleanOrder},
+        NULL,
+        15,
+        'scheduled',
+        ${reason},
+        ${notes.slice(0, 2000)},
+        ${agentId},
+        ${agentName},
+        'ai_detected',
+        'ai_agent',
+        ${triggerMsgId}
+      )
+    `;
+    await sql`
+      INSERT INTO support_events (ticket_id, actor_id, action, details)
+      VALUES (${params.ticketId}, 'ai_agent', 'call_scheduled', ${sql.json({
+        callId: id,
+        scheduledAt: null,
+        durationMinutes: 15,
+        customerPhone: detectedPhone,
+        assignedAgentName: agentName,
+        reason,
+        source: "ai_detected",
+        triggerMessageId: triggerMsgId,
+      })})
+    `;
+  });
+
+  const saved = await db
+    .prepare(
+      `SELECT sc.*,
+              t.ticket_number,
+              t.subject AS ticket_subject,
+              COALESCE(t.channel, 'email') AS ticket_channel,
+              t.status AS ticket_status,
+              COALESCE(a.name, sc.assigned_agent_name, '') AS agent_name
+       FROM support_scheduled_calls sc
+       LEFT JOIN support_tickets t ON t.id = sc.ticket_id
+       LEFT JOIN support_agents a ON a.user_id = sc.assigned_agent_id
+       WHERE sc.id = ? LIMIT 1`,
+    )
+    .bind(id)
+    .first<Record<string, unknown>>()
+    .catch(() => null);
+
+  return saved ? mapCallRow(saved) : null;
+}
+
+/**
+ * Scan open customer tickets and automatically schedule untimed AI callbacks for
+ * every query that requests or needs a callback (via pending arrange_callback
+ * escalations, Callback Requested tags, or multilingual callback detection on the
+ * latest inbound customer query). Respects per-message deduplication so cancelled
+ * or completed callbacks for the same message are never re-created.
+ */
+export async function scanAndScheduleAiCallbacks(
+  u?: DashboardUser,
+  limit = 60,
+): Promise<{ scanned: number; scheduled: number; calls: ScheduledCallItem[] }> {
+  const db = await operationsDb();
+  const canManage = u ? manager(u) : true;
+  const maxRows = Math.max(1, Math.min(150, Math.round(limit)));
+
+  const rows = await db
+    .prepare(
+      `SELECT t.id AS ticket_id,
+              t.subject,
+              t.customer_name,
+              t.external_username,
+              t.customer_email,
+              t.associated_phone,
+              t.assignee_id,
+              t.tags,
+              COALESCE(ord.channel_order_id, '') AS order_code,
+              COALESCE(ord.customer_phone, '') AS order_phone,
+              COALESCE(ord.customer_name, '') AS order_customer_name,
+              latest_in.id AS latest_msg_id,
+              latest_in.body AS latest_msg_body,
+              esc.action_category AS esc_category,
+              esc.ai_question_for_admin AS esc_reason,
+              esc.trigger_message_id AS esc_msg_id
+       FROM support_tickets t
+       LEFT JOIN orders ord ON ord.id = t.order_id
+       LEFT JOIN LATERAL (
+         SELECT sm.id, sm.body
+         FROM support_messages sm
+         WHERE sm.ticket_id = t.id
+           AND sm.direction = 'inbound'
+           AND sm.delivery_status <> 'ai_draft'
+         ORDER BY sm.created_at DESC, sm.id DESC
+         LIMIT 1
+       ) latest_in ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT e.action_category, e.ai_question_for_admin, e.trigger_message_id
+         FROM support_ai_escalations e
+         WHERE e.ticket_id = t.id
+           AND e.status = 'pending'
+           AND e.action_category = 'arrange_callback'
+         ORDER BY e.created_at DESC
+         LIMIT 1
+       ) esc ON TRUE
+       WHERE t.status <> 'resolved'
+         AND NOT EXISTS (
+           SELECT 1 FROM support_scheduled_calls sc
+           WHERE sc.ticket_id = t.id AND sc.status = 'scheduled'
+         )
+         ${canManage || !u ? "" : "AND (t.assignee_id = ? OR t.assignee_id IS NULL)"}
+       ORDER BY COALESCE(t.last_inbound_at, t.updated_at) DESC
+       LIMIT ?`,
+    )
+    .bind(...(canManage || !u ? [maxRows] : [u.id, maxRows]))
+    .all<Record<string, unknown>>()
+    .catch(() => ({ results: [] as Record<string, unknown>[] }));
+
+  const created: ScheduledCallItem[] = [];
+  for (const r of rows.results) {
+    const ticketId = String(r.ticket_id || "");
+    if (!ticketId) continue;
+
+    const latestBody = visibleEmailBody(String(r.latest_msg_body || "")).trim();
+    const subjectText = String(r.subject || "").trim();
+    const triggerMsgId = String(r.esc_msg_id || r.latest_msg_id || "").trim();
+    const hasCallbackEscalation = String(r.esc_category || "") === "arrange_callback";
+    const hasCallbackTag = String(r.tags || "").toLowerCase().includes("callback requested");
+    const detected = detectCallbackNeeded(latestBody, [subjectText]);
+
+    if (!hasCallbackEscalation && !hasCallbackTag && !detected.needed) {
+      continue;
+    }
+
+    const reason = hasCallbackEscalation && r.esc_reason
+      ? String(r.esc_reason).trim()
+      : detected.needed
+        ? `AI detected callback request ("${detected.matchedPhrase}"): "${(latestBody || subjectText).slice(0, 220)}"`
+        : "Customer requested a callback";
+
+    const scheduled = await aiScheduleCallbackForTicket({
+      ticketId,
+      triggerMessageId: triggerMsgId,
+      text: latestBody || subjectText,
+      customerName: String(
+        r.customer_name || r.order_customer_name || r.external_username || r.customer_email || "",
+      ),
+      customerPhone: String(r.associated_phone || r.order_phone || ""),
+      customerEmail: String(r.customer_email || ""),
+      orderCode: String(r.order_code || ""),
+      assignedAgentId: r.assignee_id ? String(r.assignee_id) : null,
+      reason,
+    }).catch(() => null);
+
+    if (scheduled) {
+      created.push(scheduled);
+    }
+  }
+
+  return {
+    scanned: rows.results.length,
+    scheduled: created.length,
+    calls: created,
+  };
+}
+
+/**
+ * Auto-detect an explicit call timing from an outbound agent/approved reply and
+ * either set the timing on an existing untimed active call for that ticket or
  * record a deduplicated `support_scheduled_calls` row (`source = 'ai_detected'`).
  */
 export async function autoDetectAndRecordScheduledCall(params: {
@@ -907,12 +1462,60 @@ export async function autoDetectAndRecordScheduledCall(params: {
   if (!hint || !params.ticketId) return null;
 
   const db = await operationsDb();
+
+  // If an active untimed AI-scheduled call already exists for this ticket, set its timing
+  const untimedExisting = await db
+    .prepare(
+      `SELECT id FROM support_scheduled_calls
+       WHERE ticket_id = ?
+         AND status = 'scheduled'
+         AND scheduled_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 1`,
+    )
+    .bind(params.ticketId)
+    .first<{ id: string }>()
+    .catch(() => null);
+
+  if (untimedExisting?.id) {
+    await db
+      .prepare(
+        `UPDATE support_scheduled_calls
+         SET scheduled_at = ?::timestamptz,
+             duration_minutes = ?,
+             updated_at = now()
+         WHERE id = ?`,
+      )
+      .bind(hint.scheduledAtIso, hint.durationMinutes, untimedExisting.id)
+      .run()
+      .catch(() => null);
+
+    const updated = await db
+      .prepare(
+        `SELECT sc.*,
+                t.ticket_number,
+                t.subject AS ticket_subject,
+                COALESCE(t.channel, 'email') AS ticket_channel,
+                t.status AS ticket_status,
+                COALESCE(a.name, sc.assigned_agent_name, '') AS agent_name
+         FROM support_scheduled_calls sc
+         LEFT JOIN support_tickets t ON t.id = sc.ticket_id
+         LEFT JOIN support_agents a ON a.user_id = sc.assigned_agent_id
+         WHERE sc.id = ? LIMIT 1`,
+      )
+      .bind(untimedExisting.id)
+      .first<Record<string, unknown>>()
+      .catch(() => null);
+    return updated ? mapCallRow(updated) : null;
+  }
+
   // Deduplicate: do not create another scheduled call if one already exists within ±90 minutes
   const existing = await db
     .prepare(
       `SELECT id FROM support_scheduled_calls
        WHERE ticket_id = ?
          AND status = 'scheduled'
+         AND scheduled_at IS NOT NULL
          AND ABS(EXTRACT(EPOCH FROM (scheduled_at - ?::timestamptz))) < 5400
        LIMIT 1`,
     )

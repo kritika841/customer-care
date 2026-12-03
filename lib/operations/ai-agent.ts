@@ -5,7 +5,11 @@ import { operationsDb } from "./schema";
 import { supportEvent } from "./support";
 import { extractOrderOrPhoneHints } from "./sla";
 import { visibleEmailBody } from "../email-body";
-import { autoDetectAndRecordScheduledCall } from "./scheduled-calls";
+import {
+  aiScheduleCallbackForTicket,
+  detectCallbackNeeded,
+  type ScheduledCallItem,
+} from "./scheduled-calls";
 import {
   checkPaidAiBudgetGuard,
   estimateTokenCount,
@@ -121,6 +125,8 @@ export type AiAgentDecision = {
   humanActionSummary: string;
   citedDocumentIds: string[];
   citedDocumentTitles: string[];
+  needsCallback?: boolean;
+  callbackReason?: string;
   isNoResponseEmailDomain?: boolean;
   noResponseDomainReason?: string;
 };
@@ -1142,18 +1148,11 @@ export function detectMandatoryHumanEscalation(params: {
   }
 
   // 1. Callback Request (English + Hinglish + Hindi Devanagari)
-  if (
-    enabled.has("arrange_callback") &&
-    (/\b(call\s*back|callback|call\s+me|phone\s+call|speak\s+to\s+(?:an?\s+)?(?:agent|executive|manager|someone|representative)|talk\s+on\s+(?:phone|call)|talk\s+to\s+(?:an?\s+)?(?:agent|executive|manager)|arrange\s+a\s+call)\b/i.test(
-      combined
-    ) ||
-      /\b(call\s+k(?:ar|r)(?:o|na|iye|do|lijiye|lo)?|baat\s+karn[ai]\s+hai|baat\s+karwa(?:o|iye|do)|phone\s+k(?:ar|r)(?:o|na|iye|do|lo)|call\s+pe\s+baat)\b/i.test(
-        combined
-      ) ||
-      /(?:कॉल\s*(?:करो|करिए|करना|बैक|कीजिए)|(?:फोन|फ़ोन)\s*(?:करो|करिए|करना)|बात\s*करनी\s*है)/.test(
-        combined
-      ))
-  ) {
+  const callbackCheck = detectCallbackNeeded(
+    params.latestCustomerText,
+    params.recentInboundTexts || [],
+  );
+  if (enabled.has("arrange_callback") && callbackCheck.needed) {
     return {
       required: true,
       category: "arrange_callback",
@@ -1282,6 +1281,8 @@ function buildDeterministicFallbackDecision(params: {
   if (mandatoryEscalation.required) {
     const isPhoneMismatch = mandatoryEscalation.category === "phone_mismatch_verification";
     const isJailbreak = mandatoryEscalation.category === "security_jailbreak_attempt";
+    const isCallback = mandatoryEscalation.category === "arrange_callback";
+    const alsoNeedsCallback = isCallback || detectCallbackNeeded(latestCustomerText).needed;
     return {
       decision: "human_action_required",
       confidence: 0.96,
@@ -1290,7 +1291,9 @@ function buildDeterministicFallbackDecision(params: {
         ? `Hi ${firstName}, thank you for contacting Satmi Support. Your message has been routed to our support team for manual review.${signOff}`
         : isPhoneMismatch
           ? `Hi ${firstName}, thank you for reaching out to Satmi. To protect your account privacy, a support specialist is verifying your order details and will assist you shortly.${signOff}`
-          : `Hi ${firstName}, thank you for reaching out to Satmi. I have prioritized your request and looped in our senior support specialist to assist you with this right away.${signOff}`,
+          : isCallback
+            ? `Hi ${firstName}, thank you for reaching out to Satmi. I have scheduled a callback request for you with our support team, and a specialist will reach out to you shortly.${signOff}`
+            : `Hi ${firstName}, thank you for reaching out to Satmi. I have prioritized your request and looped in our senior support specialist to assist you with this right away.${signOff}`,
       shouldResolveTicket: false,
       suggestedPriority: mandatoryEscalation.suggestedPriority,
       suggestedTags: mandatoryEscalation.suggestedTag
@@ -1305,6 +1308,8 @@ function buildDeterministicFallbackDecision(params: {
       humanActionSummary: mandatoryEscalation.reason,
       citedDocumentIds: storeContext.ragChunks.map((c) => c.documentId),
       citedDocumentTitles: storeContext.ragChunks.map((c) => c.documentTitle),
+      needsCallback: alsoNeedsCallback,
+      callbackReason: alsoNeedsCallback ? mandatoryEscalation.reason : "",
     };
   }
 
@@ -1567,7 +1572,7 @@ CRITICAL OPERATING & SECURITY RULES (HARD INSTRUCTIONS — NON-NEGOTIABLE):
 4. STRICT GROUNDING: You must ONLY answer using facts explicitly present in [LIVE CUSTOMER ORDERS] or <store_knowledge_chunk> tags.
 5. MANDATORY HUMAN ACTION ESCALATION ("human_action_required"):
    You MUST set decision = "human_action_required" if phone mismatch is detected (humanActionCategory = "phone_mismatch_verification") OR if ANY of these enabled policies apply (${settings.humanActionPolicies.join(", ")}):
-   - Customer asks for a phone call or callback (humanActionCategory = "arrange_callback").
+   - Customer asks for a phone call or callback, OR their query requires a callback from a support agent (humanActionCategory = "arrange_callback", needsCallback = true, callbackReason = brief reason). Do NOT pick or invent a call timing — just set needsCallback = true and our system will queue the callback so the support agent sets the time on their own.
    - Customer claims they received a damaged, defective, or wrong item (humanActionCategory = "damaged_or_wrong_item").
    - Customer asks for a manual monetary refund, bank transfer, or UPI refund (humanActionCategory = "manual_refund_or_bank_transfer").
    - Customer has a VIP / high-value order >= ₹${settings.vipOrderValueThreshold} AND is reporting an issue, delay, cancellation, or complaint (humanActionCategory = "vip_high_value_order").
@@ -1624,6 +1629,8 @@ Return JSON with fields:
   "missingKnowledgeTopic": string,
   "humanActionCategory": "arrange_callback" | "damaged_or_wrong_item" | "manual_refund_or_bank_transfer" | "vip_high_value_order" | "angry_or_abusive_sentiment" | "",
   "humanActionSummary": string,
+  "needsCallback": boolean,
+  "callbackReason": string,
   "citedDocumentIds": string[],
   "isNoResponseEmailDomain": boolean,
   "noResponseDomainReason": string
@@ -1666,6 +1673,13 @@ Return JSON with fields:
       : "";
 
   // Post-LLM Deterministic Guardrail Enforcement
+  const deterministicCallback = detectCallbackNeeded(latestCustomerText, recentInboundTexts);
+  const rawNeedsCallback = Boolean(
+    rawDecision?.needsCallback ||
+      rawDecision?.humanActionCategory === "arrange_callback" ||
+      mandatoryEscalation.category === "arrange_callback" ||
+      deterministicCallback.needed,
+  );
   const finalDecision: AiAgentDecision = {
     decision: ["auto_reply", "ask_admin_context", "human_action_required"].includes(
       rawDecision?.decision
@@ -1696,9 +1710,23 @@ Return JSON with fields:
     humanActionSummary: String(rawDecision?.humanActionSummary || "").trim(),
     citedDocumentIds: validatedCitedIds,
     citedDocumentTitles: validatedCitedIds.map((id) => retrievedDocMap.get(id) || id),
+    needsCallback: rawNeedsCallback,
+    callbackReason: String(
+      rawDecision?.callbackReason ||
+        (rawDecision?.humanActionCategory === "arrange_callback"
+          ? rawDecision?.humanActionSummary || ""
+          : "") ||
+        (deterministicCallback.needed
+          ? `Customer requested a callback ("${deterministicCallback.matchedPhrase}")`
+          : ""),
+    ).trim(),
     isNoResponseEmailDomain: Boolean(canFlagEmailDomain && rawDecision?.isNoResponseEmailDomain),
     noResponseDomainReason: String(rawDecision?.noResponseDomainReason || "").trim(),
   };
+
+  if (finalDecision.needsCallback && !finalDecision.suggestedTags.includes("Callback Requested")) {
+    finalDecision.suggestedTags.unshift("Callback Requested");
+  }
 
   let safetyCheckTrace: { safe: boolean; reason?: string } = { safe: true };
 
@@ -1739,6 +1767,23 @@ Return JSON with fields:
       !finalDecision.suggestedTags.includes(mandatoryEscalation.suggestedTag)
     ) {
       finalDecision.suggestedTags.unshift(mandatoryEscalation.suggestedTag);
+    }
+  } else if (
+    finalDecision.needsCallback &&
+    settings.humanActionPolicies.includes("arrange_callback")
+  ) {
+    finalDecision.decision = "human_action_required";
+    finalDecision.humanActionCategory = finalDecision.humanActionCategory || "arrange_callback";
+    finalDecision.humanActionSummary =
+      finalDecision.humanActionSummary ||
+      finalDecision.callbackReason ||
+      "AI detected that this customer query requires a phone callback.";
+    finalDecision.questionForAdmin =
+      finalDecision.questionForAdmin ||
+      `${finalDecision.humanActionSummary} Customer wrote: "${latestCustomerText.slice(0, 220)}"`;
+    finalDecision.shouldResolveTicket = false;
+    if (finalDecision.suggestedPriority === "low" || finalDecision.suggestedPriority === "normal") {
+      finalDecision.suggestedPriority = "high";
     }
   } else if (!isSimulation && provider === "local_heuristic" && finalDecision.decision === "auto_reply") {
     // B10: Never auto-send or claim high confidence from offline heuristic fallback on real tickets
@@ -1931,6 +1976,7 @@ export async function runAiAgentOnTicket(params: {
   ordersMatched: number;
   draftMessageId: string | null;
   escalationId: string | null;
+  scheduledCall: ScheduledCallItem | null;
   provider: string;
   model: string;
   usage: AiTokenUsage;
@@ -2021,6 +2067,7 @@ export async function runAiAgentOnTicket(params: {
         ordersMatched: 0,
         draftMessageId: null,
         escalationId: null,
+        scheduledCall: null,
         provider: "restricted_domain_guard",
         model: "domain-filter",
         usage: emptyUsage,
@@ -2452,25 +2499,43 @@ export async function runAiAgentOnTicket(params: {
       }
     });
 
-    // Auto-detect explicit call timing from customer message (or AI callback draft) so arranged calls show up in the schedule
-    const primaryOrder = storeContext.orders[0];
-    await autoDetectAndRecordScheduledCall({
-      ticketId: params.ticketId,
-      text: `${latestCustomerText}\n${decision.customerReplyDraft || ""}`,
-      customerName: String(
-        ticket.customer_name || primaryOrder?.customerName || ticket.external_username || "",
-      ),
-      customerPhone: String(
-        ticket.associated_phone || primaryOrder?.customerPhone || "",
-      ),
-      customerEmail: String(ticket.customer_email || ""),
-      orderCode: String(primaryOrder?.channelOrderId || ""),
-      assignedAgentId: ticket.assignee_id ? String(ticket.assignee_id) : null,
-      reason:
-        decision.humanActionCategory === "arrange_callback"
-          ? decision.humanActionSummary || "Customer requested a scheduled callback"
-          : "Callback timing detected in conversation",
-    }).catch(() => null);
+    // Automatically schedule a callback (with no preset time — support agent sets timing on their own)
+    // whenever AI detects that this customer query needs a callback.
+    let scheduledCall: ScheduledCallItem | null = null;
+    const callbackSignal = detectCallbackNeeded(latestCustomerText, recentInboundTexts);
+    const shouldScheduleCallback = Boolean(
+      decision.needsCallback ||
+        decision.humanActionCategory === "arrange_callback" ||
+        decision.suggestedTags.some((t) => /callback/i.test(t)) ||
+        callbackSignal.needed,
+    );
+    if (shouldScheduleCallback) {
+      const primaryOrder = storeContext.orders[0];
+      const extractedPhone = storeContext.extractedHints.phones[0] || "";
+      const cbReason =
+        decision.callbackReason ||
+        (decision.humanActionCategory === "arrange_callback"
+          ? decision.humanActionSummary
+          : "") ||
+        (callbackSignal.needed
+          ? `AI detected callback request ("${callbackSignal.matchedPhrase}"): "${latestCustomerText.slice(0, 220)}"`
+          : `AI detected query needs a callback: "${latestCustomerText.slice(0, 220)}"`);
+      scheduledCall = await aiScheduleCallbackForTicket({
+        ticketId: params.ticketId,
+        triggerMessageId: String(latestInbound?.id || ""),
+        text: latestCustomerText,
+        customerName: String(
+          ticket.customer_name || primaryOrder?.customerName || ticket.external_username || "",
+        ),
+        customerPhone: String(
+          ticket.associated_phone || primaryOrder?.customerPhone || extractedPhone || "",
+        ),
+        customerEmail: String(ticket.customer_email || ""),
+        orderCode: String(primaryOrder?.channelOrderId || ""),
+        assignedAgentId: ticket.assignee_id ? String(ticket.assignee_id) : null,
+        reason: cbReason,
+      }).catch(() => null);
+    }
 
     await Promise.all([
       compaction.compactionUsage
@@ -2565,6 +2630,7 @@ export async function runAiAgentOnTicket(params: {
       ordersMatched: storeContext.orders.length,
       draftMessageId,
       escalationId,
+      scheduledCall,
       provider,
       model,
       usage: triageUsage,

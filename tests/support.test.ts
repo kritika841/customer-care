@@ -2248,6 +2248,44 @@ test("Callback timing extraction (IST) and call countdown formatting", async () 
   const upcoming = describeCallTiming("2026-12-02T11:00:00+05:30", ref.getTime());
   assert.equal(upcoming.tone, "upcoming");
   assert.match(upcoming.shortLabel, /^Tomorrow,/);
+
+  // Untimed AI-scheduled callbacks (no preset time — agent sets timing on their own)
+  const untimed = describeCallTiming(null, ref.getTime());
+  assert.equal(untimed.tone, "unscheduled");
+  assert.equal(untimed.shortLabel, "Time Not Set");
+  assert.match(untimed.relativeLabel, /Agent to set time/i);
+});
+
+test("Multilingual callback intent detection (English, Hinglish, Hindi) and courier false-positive suppression", async () => {
+  const { detectCallbackNeeded, extractPhoneFromText } = await import(
+    "../lib/operations/scheduled-calls"
+  );
+
+  // Positive cases (no time specified)
+  assert.equal(detectCallbackNeeded("Please arrange a callback for my order.").needed, true);
+  assert.equal(detectCallbackNeeded("Can someone call me back on 9876543210?").needed, true);
+  assert.equal(detectCallbackNeeded("I want to speak with a support executive.").needed, true);
+  assert.equal(detectCallbackNeeded("Bhaiya mujhe call kar do order ke baare me").needed, true);
+  assert.equal(detectCallbackNeeded("कृपया मुझे कॉल करो").needed, true);
+
+  // Negative cases: courier didn't call is NOT a customer callback request
+  assert.equal(
+    detectCallbackNeeded("The delivery boy did not call me before marking NDR.").needed,
+    false,
+  );
+  assert.equal(detectCallbackNeeded("Nobody called me for delivery yesterday.").needed, false);
+  assert.equal(detectCallbackNeeded("Where is my order #SI0727027?").needed, false);
+
+  // Mixed complaint + explicit callback request SHOULD trigger
+  assert.equal(
+    detectCallbackNeeded(
+      "The delivery boy didn't call me at all. Please arrange a callback from your team.",
+    ).needed,
+    true,
+  );
+
+  assert.equal(extractPhoneFromText("Please call me on +91 9876543210"), "9876543210");
+  assert.equal(extractPhoneFromText("No phone here"), "");
 });
 
 test("Security Monitor blocks Craft-with-AI order leak on phone mismatch even when agent types random text ('i dont know')", async () => {

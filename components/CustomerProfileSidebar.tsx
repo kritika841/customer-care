@@ -13,8 +13,10 @@ import {
   Package,
   Phone,
   PhoneCall,
+  PhoneOff,
   Plus,
   Search,
+  ShieldAlert,
   Sparkles,
   Star,
   StickyNote,
@@ -27,7 +29,7 @@ import { Button } from "./ui/button";
 import { readJson } from "../lib/http";
 import type { Customer360Summary } from "../lib/operations/sla";
 import type { ScheduledCallItem, ScheduledCallStatus } from "../lib/operations/scheduled-calls";
-import { describeCallTiming, toDateTimeLocalValue } from "../lib/support-ui";
+import { describeCallTiming, formatCallDateTime, toDateTimeLocalValue } from "../lib/support-ui";
 
 type OrderSearchHit = {
   id: number;
@@ -54,6 +56,7 @@ type EventItem = {
   id: string;
   action: string;
   created_at: string;
+  details?: unknown;
 };
 
 type OrderItem = {
@@ -98,6 +101,7 @@ export default function CustomerProfileSidebar({
   events,
   scheduledCalls = [],
   agents = [],
+  canManage = false,
   busy,
   priorityBadgeClass,
   formatShortDate,
@@ -144,6 +148,7 @@ export default function CustomerProfileSidebar({
   events: EventItem[];
   scheduledCalls?: ScheduledCallItem[];
   agents?: Array<{ user_id: string; name: string }>;
+  canManage?: boolean;
   busy: boolean;
   priorityBadgeClass: string;
   formatShortDate: (s: unknown) => string;
@@ -159,7 +164,7 @@ export default function CustomerProfileSidebar({
     trackingUrl?: string;
   }) => void;
   onScheduleCall?: (payload: {
-    scheduledAt: string;
+    scheduledAt: string | null;
     durationMinutes: number;
     customerPhone: string;
     customerName: string;
@@ -169,7 +174,13 @@ export default function CustomerProfileSidebar({
   }) => Promise<void>;
   onUpdateScheduledCall?: (
     callId: string,
-    patch: { status?: ScheduledCallStatus; scheduledAt?: string; notes?: string },
+    patch: {
+      status?: ScheduledCallStatus;
+      scheduledAt?: string | null;
+      notes?: string;
+      cancelReason?: string;
+      markCancelReviewed?: boolean;
+    },
   ) => Promise<void>;
 }) {
   const [linkSearchOpen, setLinkSearchOpen] = useState(false);
@@ -178,19 +189,20 @@ export default function CustomerProfileSidebar({
   const [searchHits, setSearchHits] = useState<OrderSearchHit[]>([]);
   const [searchError, setSearchError] = useState("");
   const [callFormOpen, setCallFormOpen] = useState(false);
-  const [callDateTime, setCallDateTime] = useState(() =>
-    toDateTimeLocalValue(new Date(Date.now() + 60 * 60_000)),
-  );
+  const [callDateTime, setCallDateTime] = useState("");
   const [callPhone, setCallPhone] = useState("");
   const [callReason, setCallReason] = useState("");
   const [callAgentId, setCallAgentId] = useState("");
   const [callSaving, setCallSaving] = useState(false);
   const [rescheduleCallId, setRescheduleCallId] = useState<string | null>(null);
   const [rescheduleDateTime, setRescheduleDateTime] = useState("");
+  const [cancelCallId, setCancelCallId] = useState<string | null>(null);
+  const [cancelCallReason, setCancelCallReason] = useState("");
   const uniqueTags = deduplicateCustomerTags(activeCustomer.tags || []);
   const rawEmail = activeCustomer.email || ticket.customer_email || "";
   const displayEmail = rawEmail && !rawEmail.endsWith("@facebook.com") ? rawEmail : "";
   const activeCalls = scheduledCalls.filter((c) => c.status === "scheduled");
+  const cancelledCalls = scheduledCalls.filter((c) => c.status === "cancelled");
   const pastCalls = scheduledCalls.filter((c) => c.status !== "scheduled");
   const primaryOrderCode = String(orders[0]?.channel_order_id || orders[0]?.channelOrderId || "");
   const defaultCallPhone = activeCustomer.phone || linkedCustomer.linkedPhone || "";
@@ -244,7 +256,7 @@ export default function CustomerProfileSidebar({
               onClick={() => {
                 if (!callFormOpen) {
                   setCallPhone(defaultCallPhone);
-                  setCallDateTime(toDateTimeLocalValue(new Date(Date.now() + 60 * 60_000)));
+                  setCallDateTime("");
                   setCallReason("");
                 }
                 setCallFormOpen((v) => !v);
@@ -260,6 +272,17 @@ export default function CustomerProfileSidebar({
           {callFormOpen && (
             <div className="rounded-xl border border-primary/35 bg-primary/5 p-2.5 space-y-2 text-xs">
               <div className="flex flex-wrap gap-1">
+                <button
+                  type="button"
+                  onClick={() => setCallDateTime("")}
+                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium cursor-pointer ${
+                    !callDateTime
+                      ? "border-primary bg-primary/15 text-primary"
+                      : "border-border bg-card text-muted-foreground hover:border-primary"
+                  }`}
+                >
+                  Set later
+                </button>
                 {(
                   [
                     ["+30m", () => new Date(Date.now() + 30 * 60_000)],
@@ -287,7 +310,7 @@ export default function CustomerProfileSidebar({
               </div>
               <input
                 type="datetime-local"
-                aria-label="Call date and time"
+                aria-label="Call date and time (optional)"
                 value={callDateTime}
                 onChange={(e) => setCallDateTime(e.target.value)}
                 className="h-8 w-full rounded-lg border border-input bg-card px-2 text-xs text-foreground"
@@ -325,12 +348,12 @@ export default function CustomerProfileSidebar({
                 type="button"
                 variant="primary"
                 size="sm"
-                disabled={callSaving || busy || !callDateTime}
+                disabled={callSaving || busy}
                 onClick={async () => {
                   setCallSaving(true);
                   try {
                     await onScheduleCall({
-                      scheduledAt: new Date(callDateTime).toISOString(),
+                      scheduledAt: callDateTime ? new Date(callDateTime).toISOString() : null,
                       durationMinutes: 15,
                       customerPhone: callPhone.trim() || defaultCallPhone,
                       customerName:
@@ -351,7 +374,11 @@ export default function CustomerProfileSidebar({
                 className="w-full h-8 text-xs"
               >
                 <CalendarClock size={12} />
-                {callSaving ? "Scheduling…" : "Confirm Call Timing"}
+                {callSaving
+                  ? "Scheduling…"
+                  : callDateTime
+                    ? "Confirm Call Timing"
+                    : "Schedule Callback"}
               </Button>
             </div>
           )}
@@ -359,15 +386,17 @@ export default function CustomerProfileSidebar({
           {activeCalls.length === 0 ? (
             !callFormOpen && (
               <p className="text-[11px] text-muted-foreground">
-                No call scheduled for this ticket yet.
+                No active call scheduled for this ticket yet.
               </p>
             )
           ) : (
             <div className="space-y-2">
               {activeCalls.map((c) => {
+                const hasTiming = Boolean(c.scheduledAt);
                 const timing = describeCallTiming(c.scheduledAt);
-                const badgeCls =
-                  timing.tone === "overdue"
+                const badgeCls = !hasTiming
+                  ? "border-purple-500/40 bg-purple-500/10 text-purple-800 dark:text-purple-200"
+                  : timing.tone === "overdue"
                     ? "border-destructive/40 bg-destructive/10 text-destructive"
                     : timing.tone === "soon"
                       ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
@@ -400,7 +429,7 @@ export default function CustomerProfileSidebar({
                       {c.assignedAgentName && <span>Agent: {c.assignedAgentName}</span>}
                       {c.source === "ai_detected" && (
                         <span className="inline-flex items-center gap-0.5 text-purple-700 dark:text-purple-300 font-semibold">
-                          <Sparkles size={9} /> AI Detected
+                          <Sparkles size={9} /> AI Scheduled
                         </span>
                       )}
                     </div>
@@ -418,24 +447,39 @@ export default function CustomerProfileSidebar({
                           type="button"
                           disabled={busy}
                           onClick={() => {
+                            setCancelCallId(null);
                             if (rescheduleCallId === c.id) {
                               setRescheduleCallId(null);
                             } else {
                               setRescheduleCallId(c.id);
-                              setRescheduleDateTime(toDateTimeLocalValue(new Date(c.scheduledAt)));
+                              setRescheduleDateTime(
+                                c.scheduledAt
+                                  ? toDateTimeLocalValue(new Date(c.scheduledAt))
+                                  : toDateTimeLocalValue(new Date(Date.now() + 60 * 60_000)),
+                              );
                             }
                           }}
                           className="rounded-md border border-border bg-card px-2 py-0.5 text-[10px] font-semibold text-foreground hover:bg-muted cursor-pointer"
                         >
-                          Reschedule
+                          {hasTiming ? "Reschedule" : "Set Time"}
                         </button>
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void onUpdateScheduledCall(c.id, { status: "cancelled" })}
-                          className="rounded-md border border-border bg-card px-2 py-0.5 text-[10px] text-muted-foreground hover:text-destructive cursor-pointer"
+                          onClick={() => {
+                            setRescheduleCallId(null);
+                            if (cancelCallId === c.id) {
+                              setCancelCallId(null);
+                              setCancelCallReason("");
+                            } else {
+                              setCancelCallId(c.id);
+                              setCancelCallReason("");
+                            }
+                          }}
+                          data-testid={`sidebar-cancel-call-btn-${c.id}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-destructive/30 bg-card px-2 py-0.5 text-[10px] font-semibold text-destructive hover:bg-destructive/10 cursor-pointer"
                         >
-                          Cancel
+                          <PhoneOff size={10} /> Cancel
                         </button>
                       </div>
                     )}
@@ -463,9 +507,85 @@ export default function CustomerProfileSidebar({
                         </button>
                       </div>
                     )}
+                    {cancelCallId === c.id && onUpdateScheduledCall && (
+                      <div className="pt-2 mt-1 border-t border-destructive/25 space-y-1.5">
+                        <label className="block space-y-1">
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-destructive">
+                            Cancel Reason * (shown to Admin)
+                          </span>
+                          <textarea
+                            rows={2}
+                            value={cancelCallReason}
+                            onChange={(e) => setCancelCallReason(e.target.value)}
+                            placeholder="Why are you cancelling this callback?"
+                            data-testid={`sidebar-cancel-reason-${c.id}`}
+                            className="w-full rounded-md border border-destructive/35 bg-card p-1.5 text-[11px] text-foreground outline-none focus:border-destructive"
+                          />
+                        </label>
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCancelCallId(null);
+                              setCancelCallReason("");
+                            }}
+                            className="h-6 rounded-md border border-border bg-card px-2 text-[10px] text-muted-foreground hover:text-foreground cursor-pointer"
+                          >
+                            Back
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy || cancelCallReason.trim().length < 3}
+                            onClick={async () => {
+                              await onUpdateScheduledCall(c.id, {
+                                status: "cancelled",
+                                cancelReason: cancelCallReason.trim(),
+                              });
+                              setCancelCallId(null);
+                              setCancelCallReason("");
+                            }}
+                            data-testid={`sidebar-confirm-cancel-${c.id}`}
+                            className="h-6 rounded-md bg-destructive px-2 text-[10px] font-semibold text-white hover:bg-destructive/90 disabled:opacity-40 cursor-pointer"
+                          >
+                            Confirm Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {/* Prominent Admin View of Cancelled Callbacks on this Ticket */}
+          {canManage && cancelledCalls.length > 0 && (
+            <div className="space-y-1.5 pt-1">
+              {cancelledCalls.slice(0, 2).map((cc) => (
+                <div
+                  key={cc.id}
+                  data-testid={`sidebar-admin-cancelled-${cc.id}`}
+                  className="rounded-xl border border-destructive/30 bg-destructive/[0.06] p-2.5 text-[11px] space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-1 text-destructive font-bold text-[10px] uppercase">
+                    <span className="inline-flex items-center gap-1">
+                      <ShieldAlert size={11} /> Callback Cancelled
+                    </span>
+                    {cc.cancelledAt && (
+                      <span className="font-normal normal-case text-muted-foreground">
+                        {formatCallDateTime(cc.cancelledAt)}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-foreground leading-snug">
+                    <strong>Reason:</strong> {cc.cancelReason || "No reason provided"}
+                  </p>
+                  <p className="text-[10px] text-muted-foreground">
+                    By {cc.cancelledByName || "Support Agent"}
+                    {cc.cancelledByRole ? ` (${cc.cancelledByRole.replaceAll("_", " ")})` : ""}
+                  </p>
+                </div>
+              ))}
             </div>
           )}
 
@@ -474,14 +594,36 @@ export default function CustomerProfileSidebar({
               <summary className="cursor-pointer font-semibold hover:text-foreground">
                 Past calls ({pastCalls.length})
               </summary>
-              <div className="mt-1.5 space-y-1">
+              <div className="mt-1.5 space-y-1.5">
                 {pastCalls.slice(0, 5).map((pc) => (
                   <div
                     key={pc.id}
-                    className="flex items-center justify-between gap-2 rounded-lg bg-muted/40 px-2 py-1 text-[10px]"
+                    className="rounded-lg bg-muted/40 px-2 py-1.5 text-[10px] space-y-0.5"
                   >
-                    <span className="truncate">{formatShortDate(pc.scheduledAt)}</span>
-                    <span className="uppercase font-semibold">{pc.status}</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate">
+                        {formatShortDate(
+                          pc.scheduledAt || pc.cancelledAt || pc.completedAt || pc.createdAt,
+                        )}
+                      </span>
+                      <span
+                        className={`uppercase font-semibold ${
+                          pc.status === "cancelled"
+                            ? "text-destructive"
+                            : pc.status === "completed"
+                              ? "text-success"
+                              : ""
+                        }`}
+                      >
+                        {pc.status}
+                      </span>
+                    </div>
+                    {pc.status === "cancelled" && pc.cancelReason && (
+                      <p className="text-[10px] text-foreground/90 leading-snug">
+                        Reason: {pc.cancelReason}
+                        {pc.cancelledByName ? ` — ${pc.cancelledByName}` : ""}
+                      </p>
+                    )}
                   </div>
                 ))}
               </div>
@@ -850,11 +992,24 @@ export default function CustomerProfileSidebar({
               Case activity ({events.length})
             </summary>
             <div className="mt-2 space-y-1 pl-2 border-l border-border">
-              {events.map((ev) => (
-                <div key={ev.id}>
-                  {formatShortDate(ev.created_at)} · {ev.action.replaceAll("_", " ")}
-                </div>
-              ))}
+              {events.map((ev) => {
+                const det =
+                  ev.details && typeof ev.details === "object"
+                    ? (ev.details as Record<string, unknown>)
+                    : null;
+                const cancelReasonText =
+                  ev.action === "call_cancelled" && det?.cancelReason
+                    ? ` — ${String(det.cancelReason)}`
+                    : "";
+                return (
+                  <div key={ev.id}>
+                    {formatShortDate(ev.created_at)} · {ev.action.replaceAll("_", " ")}
+                    {cancelReasonText && (
+                      <span className="text-destructive font-medium">{cancelReasonText}</span>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </details>
         )}

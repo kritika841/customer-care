@@ -33,6 +33,7 @@ import {
   Truck,
   Phone,
   PhoneCall,
+  PhoneOff,
   CalendarClock,
   Package,
   Coins,
@@ -58,6 +59,7 @@ import SupportLogsView from "../components/SupportLogsView";
 import SupportSettingsView from "../components/SupportSettingsView";
 import DelayedOrdersView from "../components/DelayedOrdersView";
 import ScheduledCallsView from "../components/ScheduledCallsView";
+import CancelCallModal from "../components/CancelCallModal";
 import SocialCommentsView from "../components/SocialCommentsView";
 import { SupportModals } from "../components/SupportModals";
 import { Button } from "../components/ui/button";
@@ -72,6 +74,7 @@ import {
   extractLegacyAttachmentUrls,
   fileToBase64Attachment,
   formatBytes,
+  formatCallDateTime,
   formatCostUsd,
   formatShortDate,
   formatTokensCompact,
@@ -164,6 +167,7 @@ export default function SupportPanel({
     proposedReply: string;
     version?: number;
   } | null>(null);
+  const [cancelCallTarget, setCancelCallTarget] = useState<ScheduledCallItem | null>(null);
   const [tokenInspectModal, setTokenInspectModal] = useState<{
     title: string;
     logs: InspectableTokenLog[];
@@ -1003,20 +1007,24 @@ export default function SupportPanel({
                 <Phone size={10} /> {t.resolved_customer_phone}
               </div>
             )}
-            {t.next_call_at && (() => {
+            {(t.next_call_id || t.next_call_at) && (() => {
+              const hasTime = Boolean(t.next_call_at);
               const ct = describeCallTiming(t.next_call_at);
               return (
                 <div
                   title={String(t.next_call_reason || "Scheduled customer call")}
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                    ct.tone === "overdue"
-                      ? "border-destructive/40 bg-destructive/15 text-destructive"
-                      : ct.tone === "soon"
-                        ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
-                        : "border-primary/35 bg-primary/10 text-primary"
+                    !hasTime
+                      ? "border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-300"
+                      : ct.tone === "overdue"
+                        ? "border-destructive/40 bg-destructive/15 text-destructive"
+                        : ct.tone === "soon"
+                          ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                          : "border-primary/35 bg-primary/10 text-primary"
                   }`}
                 >
-                  <PhoneCall size={9} /> Call: {ct.shortLabel}
+                  <PhoneCall size={9} />{" "}
+                  {hasTime ? `Call: ${ct.shortLabel}` : "Callback: Time TBD"}
                 </div>
               );
             })()}
@@ -1368,6 +1376,7 @@ export default function SupportPanel({
         delayedOrdersCount={Number(data.summary.delayed_shipments || 0)}
         scheduledCallsCount={Number(data.summary.scheduled_calls || 0)}
         overdueCallsCount={Number(data.summary.overdue_calls || 0)}
+        unreviewedCancelledCallsCount={Number(data.summary.unreviewed_cancelled_calls || 0)}
         securityPendingCount={Number(data.summary.security_pending || 0)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
@@ -1566,6 +1575,7 @@ export default function SupportPanel({
             <SupportErrorBoundary fallbackTitle="Call Schedule view failed to render">
               <ScheduledCallsView
                 canManage={canManage}
+                isAdmin={hasAdminRole}
                 onOpenTicket={(ticketId) => {
                   selectView("tickets");
                   openTicket(ticketId);
@@ -1872,20 +1882,26 @@ export default function SupportPanel({
                           <p className="text-xs text-muted-foreground line-clamp-2 leading-relaxed">
                             {cleanQuery}
                           </p>
-                          {t.next_call_at && (() => {
+                          {(t.next_call_id || t.next_call_at) && (() => {
+                            const hasTime = Boolean(t.next_call_at);
                             const ct = describeCallTiming(t.next_call_at);
                             return (
                               <span
                                 title={String(t.next_call_reason || "Scheduled customer call")}
                                 className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                                  ct.tone === "overdue"
-                                    ? "border-destructive/40 bg-destructive/15 text-destructive"
-                                    : ct.tone === "soon"
-                                      ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
-                                      : "border-primary/35 bg-primary/10 text-primary"
+                                  !hasTime
+                                    ? "border-purple-500/40 bg-purple-500/10 text-purple-700 dark:text-purple-300"
+                                    : ct.tone === "overdue"
+                                      ? "border-destructive/40 bg-destructive/15 text-destructive"
+                                      : ct.tone === "soon"
+                                        ? "border-amber-500/40 bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                                        : "border-primary/35 bg-primary/10 text-primary"
                                 }`}
                               >
-                                <PhoneCall size={9} /> Call: {ct.shortLabel} ({ct.relativeLabel})
+                                <PhoneCall size={9} />{" "}
+                                {hasTime
+                                  ? `Call: ${ct.shortLabel} (${ct.relativeLabel})`
+                                  : "Callback Scheduled · Time TBD"}
                               </span>
                             );
                           })()}
@@ -2165,77 +2181,139 @@ export default function SupportPanel({
             </div>
           </header>
 
-          {/* Scheduled Call Banner for this Ticket */}
+          {/* Scheduled Call Banner (or Admin Cancelled-Callback Notice) for this Ticket */}
           {(() => {
-            const ticketCalls = ((data.scheduledCalls || []) as ScheduledCallItem[]).filter(
-              (c) => c.status === "scheduled",
-            );
+            const allTicketCalls = (data.scheduledCalls || []) as ScheduledCallItem[];
+            const ticketCalls = allTicketCalls.filter((c) => c.status === "scheduled");
             const nextCall = ticketCalls[0];
-            if (!nextCall) return null;
-            const ct = describeCallTiming(nextCall.scheduledAt);
-            const bannerCls =
-              ct.tone === "overdue"
-                ? "border-destructive/40 bg-destructive/10 text-destructive"
-                : ct.tone === "soon"
-                  ? "border-amber-500/40 bg-amber-500/15 text-amber-900 dark:text-amber-200"
-                  : "border-primary/35 bg-primary/10 text-foreground";
+            if (nextCall) {
+              const hasTime = Boolean(nextCall.scheduledAt);
+              const ct = describeCallTiming(nextCall.scheduledAt);
+              const bannerCls = !hasTime
+                ? "border-purple-500/40 bg-purple-500/10 text-foreground"
+                : ct.tone === "overdue"
+                  ? "border-destructive/40 bg-destructive/10 text-destructive"
+                  : ct.tone === "soon"
+                    ? "border-amber-500/40 bg-amber-500/15 text-amber-900 dark:text-amber-200"
+                    : "border-primary/35 bg-primary/10 text-foreground";
+              return (
+                <div className="shrink-0 px-4 sm:px-6 pt-2.5 bg-muted/20 dark:bg-background">
+                  <div
+                    data-testid="ticket-scheduled-call-banner"
+                    className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2 text-xs ${bannerCls}`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <PhoneCall size={14} className="shrink-0" />
+                      <strong className="font-bold">
+                        {hasTime
+                          ? `Call Scheduled: ${ct.shortLabel}`
+                          : "Callback Scheduled — Time Not Set"}
+                      </strong>
+                      <span className="rounded-full bg-card/85 px-2 py-0.5 text-[10px] font-semibold text-foreground">
+                        {hasTime
+                          ? `${ct.relativeLabel} · ${nextCall.durationMinutes}m`
+                          : "Agent to set time"}
+                      </span>
+                      {nextCall.source === "ai_detected" && (
+                        <span className="inline-flex items-center gap-0.5 rounded-full border border-purple-500/35 bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold text-purple-700 dark:text-purple-300">
+                          <Sparkles size={9} /> AI Scheduled
+                        </span>
+                      )}
+                      {nextCall.customerPhone && (
+                        <a
+                          href={`tel:${nextCall.customerPhone.replace(/[^\d+]/g, "")}`}
+                          className="font-mono text-[11px] font-semibold underline"
+                        >
+                          {nextCall.customerPhone}
+                        </a>
+                      )}
+                      {nextCall.reason && (
+                        <span className="text-[11px] opacity-90 truncate max-w-[340px]">
+                          — {nextCall.reason}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        type="button"
+                        variant="primary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() =>
+                          void act("update_scheduled_call", {
+                            callId: nextCall.id,
+                            status: "completed",
+                          })
+                        }
+                        className="h-6 px-2.5 text-[11px] bg-success hover:bg-success/90 border-success text-white"
+                      >
+                        <CheckCircle2 size={11} /> Mark Done
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => setCancelCallTarget(nextCall)}
+                        data-testid="banner-cancel-call-btn"
+                        className="h-6 px-2 text-[11px] text-destructive hover:bg-destructive/10"
+                      >
+                        <PhoneOff size={11} /> Cancel
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          setSelected("");
+                          selectView("calls");
+                        }}
+                        className="h-6 px-2.5 text-[11px]"
+                      >
+                        <CalendarClock size={11} /> All Calls
+                      </Button>
+                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            const recentCancelled = canManage
+              ? allTicketCalls.find((c) => c.status === "cancelled")
+              : null;
+            if (!recentCancelled) return null;
             return (
               <div className="shrink-0 px-4 sm:px-6 pt-2.5 bg-muted/20 dark:bg-background">
                 <div
-                  data-testid="ticket-scheduled-call-banner"
-                  className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3.5 py-2 text-xs ${bannerCls}`}
+                  data-testid="ticket-cancelled-call-admin-banner"
+                  className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-destructive/35 bg-destructive/[0.06] px-3.5 py-2 text-xs text-foreground"
                 >
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <PhoneCall size={14} className="shrink-0" />
-                    <strong className="font-bold">
-                      Call Scheduled: {ct.shortLabel}
+                    <ShieldAlert size={14} className="shrink-0 text-destructive" />
+                    <strong className="font-bold text-destructive">
+                      Callback Cancelled by {recentCancelled.cancelledByName || "Support Agent"}
                     </strong>
-                    <span className="rounded-full bg-card/85 px-2 py-0.5 text-[10px] font-semibold text-foreground">
-                      {ct.relativeLabel} · {nextCall.durationMinutes}m
-                    </span>
-                    {nextCall.customerPhone && (
-                      <a
-                        href={`tel:${nextCall.customerPhone.replace(/[^\d+]/g, "")}`}
-                        className="font-mono text-[11px] font-semibold underline"
-                      >
-                        {nextCall.customerPhone}
-                      </a>
-                    )}
-                    {nextCall.reason && (
-                      <span className="text-[11px] opacity-90 truncate max-w-[340px]">
-                        — {nextCall.reason}
+                    {recentCancelled.cancelledAt && (
+                      <span className="text-[10px] text-muted-foreground">
+                        ({formatCallDateTime(recentCancelled.cancelledAt)})
                       </span>
                     )}
+                    <span className="text-xs text-foreground">
+                      — Reason: &ldquo;{recentCancelled.cancelReason || "No reason recorded"}&rdquo;
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    <Button
-                      type="button"
-                      variant="primary"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() =>
-                        void act("update_scheduled_call", {
-                          callId: nextCall.id,
-                          status: "completed",
-                        })
-                      }
-                      className="h-6 px-2.5 text-[11px] bg-success hover:bg-success/90 border-success text-white"
-                    >
-                      <CheckCircle2 size={11} /> Mark Done
-                    </Button>
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => {
-                        setSelected("");
-                        selectView("calls");
-                      }}
-                      className="h-6 px-2.5 text-[11px]"
-                    >
-                      <CalendarClock size={11} /> All Calls
-                    </Button>
-                  </div>
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      setSelected("");
+                      selectView("calls");
+                    }}
+                    className="h-6 px-2.5 text-[11px] shrink-0"
+                  >
+                    <CalendarClock size={11} /> Call Schedule
+                  </Button>
                 </div>
               </div>
             );
@@ -3326,6 +3404,7 @@ export default function SupportPanel({
                 user_id: String(a.user_id),
                 name: String(a.name || a.email || "Agent"),
               }))}
+              canManage={canManage}
               busy={busy}
               priorityBadgeClass={getPriorityBadgeStyle(ticket.priority)}
               formatShortDate={formatShortDate}
@@ -3365,6 +3444,21 @@ export default function SupportPanel({
       <OrderTrackingModal
         target={trackingTarget}
         onClose={() => setTrackingTarget(null)}
+      />
+
+      <CancelCallModal
+        key={cancelCallTarget?.id || "closed"}
+        call={cancelCallTarget}
+        busy={busy}
+        onClose={() => setCancelCallTarget(null)}
+        onConfirm={async (callId, cancelReason) => {
+          const ok = await act("update_scheduled_call", {
+            callId,
+            status: "cancelled",
+            cancelReason,
+          });
+          if (ok) setCancelCallTarget(null);
+        }}
       />
 
       <DeclineReplyModal

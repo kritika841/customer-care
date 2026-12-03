@@ -7,6 +7,7 @@ import { syncAndModerateSocialComments } from "../../../../lib/operations/social
 import { autoLinkTicketsToOrders, syncRecentShopifyFulfillmentsToOrders } from "../../../../lib/operations/rag";
 import { syncVelocityStatusesForOpenOrders } from "../../../../lib/operations/velocity";
 import { autoDraftPendingInboundTickets } from "../../../../lib/operations/ai-agent";
+import { scanAndScheduleAiCallbacks } from "../../../../lib/operations/scheduled-calls";
 import { errorResponse } from "../../../../lib/http";
 export const maxDuration = 300;
 async function GETHandler(r: Request) {
@@ -45,7 +46,8 @@ async function GETHandler(r: Request) {
     }).catch(() => null);
     const linked = await autoLinkTicketsToOrders(80).catch(() => null);
     const ai = await autoDraftPendingInboundTickets(15).catch(() => null);
-    return Response.json({ ok: true, gmail, meta, socialComments, shopify, velocity, linked, ai });
+    const aiCallbacks = await scanAndScheduleAiCallbacks(undefined, 60).catch(() => null);
+    return Response.json({ ok: true, gmail, meta, socialComments, shopify, velocity, linked, ai, aiCallbacks });
   } catch (e) {
     return errorResponse(e);
   }

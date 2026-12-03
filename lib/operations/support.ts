@@ -666,7 +666,7 @@ export async function supportData(
              FROM support_scheduled_calls sc
              WHERE sc.ticket_id = support_tickets.id
                AND sc.status = 'scheduled'
-             ORDER BY sc.scheduled_at ASC
+             ORDER BY sc.scheduled_at ASC NULLS LAST, sc.created_at ASC
              LIMIT 1
            ) next_call ON TRUE
            WHERE ${where}
@@ -1136,7 +1136,12 @@ export async function supportData(
   const [delayedShipmentsCount, callCounts, pendingSecurityReviewsCount, socialCommentsCount] =
     await Promise.all([
       getDelayedShipmentsQuickCount(7, 60).catch(() => 0),
-      getScheduledCallsQuickCount(u).catch(() => ({ scheduled: 0, overdue: 0 })),
+      getScheduledCallsQuickCount(u).catch(() => ({
+        scheduled: 0,
+        overdue: 0,
+        needsTiming: 0,
+        unreviewedCancelled: 0,
+      })),
       canManage ? getPendingSecurityReviewCount().catch(() => 0) : Promise.resolve(0),
       getSocialCommentsQuickCount().catch(() => ({
         pending: 0,
@@ -1162,6 +1167,8 @@ export async function supportData(
     delayed_shipments: delayedShipmentsCount,
     scheduled_calls: callCounts.scheduled,
     overdue_calls: callCounts.overdue,
+    needs_timing_calls: callCounts.needsTiming,
+    unreviewed_cancelled_calls: callCounts.unreviewedCancelled,
     security_pending: pendingSecurityReviewsCount,
     social_comments_pending: socialCommentsCount.needsReview,
     social_comments_auto_hidden: socialCommentsCount.autoHidden,

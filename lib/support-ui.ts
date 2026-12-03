@@ -347,6 +347,8 @@ export const emptySupportSnapshot = {
     delayed_shipments: 0,
     scheduled_calls: 0,
     overdue_calls: 0,
+    needs_timing_calls: 0,
+    unreviewed_cancelled_calls: 0,
     social_comments_pending: 0,
     social_comments_auto_hidden: 0,
   },
@@ -532,15 +534,23 @@ export function formatCallDateTime(iso: unknown): string {
 export function describeCallTiming(iso: unknown, nowMs = Date.now()): {
   shortLabel: string;
   relativeLabel: string;
-  tone: "overdue" | "soon" | "today" | "upcoming";
+  tone: "overdue" | "soon" | "today" | "upcoming" | "unscheduled";
 } {
   if (!iso) {
-    return { shortLabel: "", relativeLabel: "", tone: "upcoming" };
+    return {
+      shortLabel: "Time Not Set",
+      relativeLabel: "Agent to set time",
+      tone: "unscheduled",
+    };
   }
   const d = new Date(String(iso));
   const ms = d.getTime();
   if (Number.isNaN(ms)) {
-    return { shortLabel: "", relativeLabel: "", tone: "upcoming" };
+    return {
+      shortLabel: "Time Not Set",
+      relativeLabel: "Agent to set time",
+      tone: "unscheduled",
+    };
   }
   const diffMin = Math.round((ms - nowMs) / 60_000);
   const istDateFmt = new Intl.DateTimeFormat("en-CA", {

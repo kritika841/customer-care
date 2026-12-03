@@ -2088,6 +2088,292 @@ test("Exhaustive QA Suite: All 14 API Routes, All Modes/Actions, RBAC Matrix & R
       );
       assert.equal(delRes.status, 200);
     });
+
+    await t.test("11. AI untimed callback scheduling, agent cancellation with mandatory reason & Admin visibility", async () => {
+      // Create an inbound ticket requesting a callback WITHOUT specifying any time
+      const cbTicketRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: {
+            action: "create",
+            channel: "email",
+            subject: `AI Callback Auto-Schedule ${suffix}`,
+            email: `ai.callback.${suffix}@example.test`,
+            query: "Please call me back on 9876543299 regarding my order.",
+            requestKey: randomUUID(),
+          },
+        }),
+      );
+      assert.equal(cbTicketRes.status, 200);
+      const { id: cbTid } = (await cbTicketRes.json()) as { id: string };
+      createdTicketIds.push(cbTid);
+
+      // Run AI callback scanner -> must auto-schedule a call with scheduledAt = null (no preset time)
+      const scanRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: { action: "scan_ai_callbacks", limit: 80 },
+        }),
+      );
+      assert.equal(scanRes.status, 200);
+      const scanJson = (await scanRes.json()) as {
+        ok: boolean;
+        scheduled: number;
+        calls: Array<{
+          id: string;
+          ticketId: string;
+          scheduledAt: string | null;
+          source: string;
+          customerPhone: string;
+        }>;
+      };
+      assert.equal(scanJson.ok, true);
+      const aiCall = scanJson.calls.find((c) => c.ticketId === cbTid);
+      assert.ok(aiCall, "AI must automatically schedule a callback for callback-needing query");
+      assert.equal(aiCall.source, "ai_detected");
+      assert.equal(aiCall.scheduledAt, null, "AI-scheduled callback must not force a preset time");
+      assert.equal(aiCall.customerPhone, "9876543299");
+
+      // Verify needs_timing filter exposes the untimed AI-scheduled call
+      const needsTimeRes = await supportGET(
+        req(`/api/support?mode=scheduled_calls&status=needs_timing&q=${encodeURIComponent("9876543299")}`, {
+          cookie: agentCookie,
+        }),
+      );
+      assert.equal(needsTimeRes.status, 200);
+      const needsTimeJson = (await needsTimeRes.json()) as {
+        summary: { needsTiming: number };
+        calls: Array<{ id: string; scheduledAt: string | null }>;
+      };
+      assert.ok(needsTimeJson.summary.needsTiming >= 1);
+      assert.ok(needsTimeJson.calls.some((c) => c.id === aiCall.id && c.scheduledAt === null));
+
+      // Verify agent can set their own timing on the AI-scheduled call
+      const agentSetIso = new Date(Date.now() + 90 * 60_000).toISOString();
+      const setTimeRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: agentCookie,
+          body: {
+            action: "update_scheduled_call",
+            callId: aiCall.id,
+            scheduledAt: agentSetIso,
+          },
+        }),
+      );
+      assert.equal(setTimeRes.status, 200);
+      const setTimeJson = (await setTimeRes.json()) as {
+        call: { scheduledAt: string | null; assignedAgentId: string | null };
+      };
+      assert.ok(setTimeJson.call.scheduledAt, "Support agent must be able to set their own call timing");
+
+      // Cancelling WITHOUT a reason must be rejected with HTTP 400
+      const badCancelRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: agentCookie,
+          body: {
+            action: "update_scheduled_call",
+            callId: aiCall.id,
+            status: "cancelled",
+            cancelReason: "",
+          },
+        }),
+      );
+      assert.equal(badCancelRes.status, 400, "Cancelling without a reason must fail with 400");
+
+      // Support agent cancels WITH a reason
+      const cancelReason = `Customer confirmed issue resolved over email (${suffix})`;
+      const cancelRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: agentCookie,
+          body: {
+            action: "update_scheduled_call",
+            callId: aiCall.id,
+            status: "cancelled",
+            cancelReason,
+          },
+        }),
+      );
+      assert.equal(cancelRes.status, 200);
+      const cancelJson = (await cancelRes.json()) as {
+        call: {
+          status: string;
+          cancelReason: string;
+          cancelledByName: string;
+          cancelledAt: string | null;
+        };
+      };
+      assert.equal(cancelJson.call.status, "cancelled");
+      assert.equal(cancelJson.call.cancelReason, cancelReason);
+      assert.ok(cancelJson.call.cancelledByName);
+      assert.ok(cancelJson.call.cancelledAt);
+
+      // Admin sees cancelled call & exact agent reason in cancelledForAdmin + summary.unreviewedCancelled
+      const adminReportRes = await supportGET(
+        req(`/api/support?mode=scheduled_calls&status=cancelled&q=${encodeURIComponent(suffix)}`, {
+          cookie: adminCookie,
+        }),
+      );
+      assert.equal(adminReportRes.status, 200);
+      const adminReportJson = (await adminReportRes.json()) as {
+        summary: { cancelled: number; unreviewedCancelled: number };
+        calls: Array<{ id: string; cancelReason: string; cancelledByName: string }>;
+        cancelledForAdmin: Array<{ id: string; cancelReason: string; cancelledByName: string }>;
+      };
+      assert.ok(adminReportJson.summary.cancelled >= 1);
+      assert.ok(adminReportJson.summary.unreviewedCancelled >= 1);
+      assert.ok(
+        adminReportJson.cancelledForAdmin.some(
+          (c) => c.id === aiCall.id && c.cancelReason === cancelReason,
+        ),
+        "Admin report must expose cancelled callback and agent reason in cancelledForAdmin",
+      );
+      assert.ok(
+        adminReportJson.calls.some((c) => c.id === aiCall.id && c.cancelReason === cancelReason),
+      );
+
+      // Non-manager support agent cannot mark cancellation as admin-reviewed
+      const agentReviewRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: agentCookie,
+          body: {
+            action: "update_scheduled_call",
+            callId: aiCall.id,
+            markCancelReviewed: true,
+          },
+        }),
+      );
+      assert.equal(agentReviewRes.status, 403);
+
+      // Admin marks cancellation reviewed
+      const adminReviewRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: {
+            action: "update_scheduled_call",
+            callId: aiCall.id,
+            markCancelReviewed: true,
+          },
+        }),
+      );
+      assert.equal(adminReviewRes.status, 200);
+      const adminReviewJson = (await adminReviewRes.json()) as {
+        call: { cancelReviewedAt: string | null; cancelReviewedBy: string };
+      };
+      assert.ok(adminReviewJson.call.cancelReviewedAt);
+      assert.ok(adminReviewJson.call.cancelReviewedBy);
+
+      // Re-running AI callback scanner must NOT recreate the cancelled callback for the same message
+      const rescanRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: { action: "scan_ai_callbacks", limit: 80 },
+        }),
+      );
+      assert.equal(rescanRes.status, 200);
+      const rescanJson = (await rescanRes.json()) as {
+        calls: Array<{ ticketId: string }>;
+      };
+      assert.ok(
+        !rescanJson.calls.some((c) => c.ticketId === cbTid),
+        "Cancelled callback for the same message must not be recreated by AI scan",
+      );
+
+      // Manual schedule_call without scheduledAt must also succeed (timing optional)
+      const untimedManualRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: agentCookie,
+          body: {
+            action: "schedule_call",
+            customerName: `Untimed Manual ${suffix}`,
+            customerPhone: "9876500011",
+            reason: "Agent will pick timing later",
+          },
+        }),
+      );
+      assert.equal(untimedManualRes.status, 200);
+      const untimedManualJson = (await untimedManualRes.json()) as {
+        call: { id: string; scheduledAt: string | null; status: string };
+      };
+      assert.equal(untimedManualJson.call.scheduledAt, null);
+      assert.equal(untimedManualJson.call.status, "scheduled");
+
+      // Also verify ai_run_ticket directly schedules an untimed callback when AI evaluates a callback query
+      const aiRunTicketRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: {
+            action: "create",
+            channel: "email",
+            subject: `AI Run Callback ${suffix}`,
+            email: `ai.run.cb.${suffix}@example.test`,
+            query: "I need to speak with an executive, please arrange a callback on 9876543288.",
+            requestKey: randomUUID(),
+          },
+        }),
+      );
+      assert.equal(aiRunTicketRes.status, 200);
+      const { id: aiRunTid } = (await aiRunTicketRes.json()) as { id: string };
+      createdTicketIds.push(aiRunTid);
+
+      const runAiRes = await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: { action: "ai_run_ticket", ticketId: aiRunTid },
+        }),
+      );
+      assert.equal(runAiRes.status, 200);
+      const runAiJson = (await runAiRes.json()) as {
+        ok: boolean;
+        scheduledCall: {
+          id: string;
+          ticketId: string;
+          scheduledAt: string | null;
+          source: string;
+          status: string;
+          customerPhone: string;
+        } | null;
+      };
+      assert.ok(runAiJson.scheduledCall, "ai_run_ticket must automatically schedule a callback");
+      assert.equal(runAiJson.scheduledCall.ticketId, aiRunTid);
+      assert.equal(runAiJson.scheduledCall.source, "ai_detected");
+      assert.equal(runAiJson.scheduledCall.status, "scheduled");
+      assert.equal(runAiJson.scheduledCall.scheduledAt, null);
+      assert.equal(runAiJson.scheduledCall.customerPhone, "9876543288");
+
+      // Clean up test calls
+      await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: { action: "delete_scheduled_call", callId: runAiJson.scheduledCall.id },
+        }),
+      );
+      await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: { action: "delete_scheduled_call", callId: aiCall.id },
+        }),
+      );
+      await supportPOST(
+        req("/api/support", {
+          method: "POST",
+          cookie: adminCookie,
+          body: { action: "delete_scheduled_call", callId: untimedManualJson.call.id },
+        }),
+      );
+    });
   } finally {
     // Thorough cleanup so zero QA artifacts remain in the database
     await withRequestDatabase(async () => {
@@ -2118,7 +2404,7 @@ test("Exhaustive QA Suite: All 14 API Routes, All Modes/Actions, RBAC Matrix & R
         await db.prepare("DELETE FROM auth_users WHERE id = ?").bind(uid).run().catch(() => null);
       }
       await db
-        .prepare("DELETE FROM activity_logs WHERE message LIKE ? OR details::text LIKE ?")
+        .prepare("DELETE FROM activity_logs WHERE message LIKE ? OR details_json LIKE ?")
         .bind(`%${suffix}%`, `%${suffix}%`)
         .run()
         .catch(() => null);

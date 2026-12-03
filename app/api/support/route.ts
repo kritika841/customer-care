@@ -48,6 +48,7 @@ import {
   createScheduledCall,
   deleteScheduledCall,
   getScheduledCallsReport,
+  scanAndScheduleAiCallbacks,
   updateScheduledCall,
   type ScheduledCallStatus,
 } from "../../../lib/operations/scheduled-calls";
@@ -392,7 +393,7 @@ async function POSTHandler(r: Request) {
         actorId: u.id,
         forceCompact: b.forceCompact === true,
       });
-      const outcomeLabel =
+      const baseOutcomeLabel =
         result.decision.decision === "auto_reply"
           ? result.safeModeActive
             ? "AI generated a grounded reply draft (Safe Mode: not sent to customer)."
@@ -400,6 +401,9 @@ async function POSTHandler(r: Request) {
           : result.decision.decision === "human_action_required"
             ? `AI flagged ticket for human action (${result.decision.humanActionCategory || "escalation"}).`
             : "AI requested missing store context from admin.";
+      const outcomeLabel = result.scheduledCall
+        ? `${baseOutcomeLabel} Callback automatically scheduled (agent to set call timing).`
+        : baseOutcomeLabel;
       return Response.json({
         ok: true,
         ...result,
@@ -1383,7 +1387,7 @@ async function POSTHandler(r: Request) {
         customerPhone: b.customerPhone ? String(b.customerPhone) : "",
         customerEmail: b.customerEmail ? String(b.customerEmail) : "",
         orderCode: b.orderCode ? String(b.orderCode) : "",
-        scheduledAt: String(b.scheduledAt || ""),
+        scheduledAt: b.scheduledAt ? String(b.scheduledAt) : null,
         durationMinutes: b.durationMinutes != null ? Number(b.durationMinutes) : 15,
         reason: b.reason ? String(b.reason) : "",
         notes: b.notes ? String(b.notes) : "",
@@ -1393,14 +1397,31 @@ async function POSTHandler(r: Request) {
       return Response.json({
         ok: true,
         call,
-        notice: "Call scheduled successfully.",
+        notice: call.scheduledAt
+          ? "Call scheduled successfully."
+          : "Callback scheduled (support agent can set timing on their own).",
+      });
+    }
+
+    if (b.action === "scan_ai_callbacks") {
+      const limit = b.limit != null ? Number(b.limit) : 60;
+      const scanRes = await scanAndScheduleAiCallbacks(u, limit);
+      return Response.json({
+        ok: true,
+        ...scanRes,
+        notice:
+          scanRes.scheduled > 0
+            ? `AI scheduled ${scanRes.scheduled} new callback${scanRes.scheduled === 1 ? "" : "s"} across ${scanRes.scanned} open quer${scanRes.scanned === 1 ? "y" : "ies"} (timing left for support agents).`
+            : `Scanned ${scanRes.scanned} open quer${scanRes.scanned === 1 ? "y" : "ies"} — all detected callback requests are already scheduled.`,
       });
     }
 
     if (b.action === "update_scheduled_call") {
       const callId = String(b.callId || "").trim();
       const call = await updateScheduledCall(u, callId, {
-        ...(b.scheduledAt !== undefined ? { scheduledAt: String(b.scheduledAt) } : {}),
+        ...(b.scheduledAt !== undefined
+          ? { scheduledAt: b.scheduledAt ? String(b.scheduledAt) : null }
+          : {}),
         ...(b.durationMinutes !== undefined
           ? { durationMinutes: Number(b.durationMinutes) }
           : {}),
@@ -1409,6 +1430,10 @@ async function POSTHandler(r: Request) {
           : {}),
         ...(b.reason !== undefined ? { reason: String(b.reason) } : {}),
         ...(b.notes !== undefined ? { notes: String(b.notes) } : {}),
+        ...(b.cancelReason !== undefined ? { cancelReason: String(b.cancelReason) } : {}),
+        ...(b.markCancelReviewed !== undefined
+          ? { markCancelReviewed: Boolean(b.markCancelReviewed) }
+          : {}),
         ...(b.assignedAgentId !== undefined
           ? { assignedAgentId: b.assignedAgentId ? String(b.assignedAgentId) : null }
           : {}),
@@ -1416,11 +1441,12 @@ async function POSTHandler(r: Request) {
         ...(b.customerName !== undefined ? { customerName: String(b.customerName) } : {}),
         ...(b.orderCode !== undefined ? { orderCode: String(b.orderCode) } : {}),
       });
-      const statusMsg =
-        call.status === "completed"
+      const statusMsg = b.markCancelReviewed
+        ? "Cancellation marked as reviewed."
+        : call.status === "completed"
           ? "Call marked as completed."
           : call.status === "cancelled"
-            ? "Scheduled call cancelled."
+            ? "Callback request cancelled — reason recorded for Admin."
             : call.status === "missed"
               ? "Call marked as missed."
               : "Call schedule updated.";
@@ -1996,6 +2022,7 @@ async function POSTHandler(r: Request) {
       // Interactive Sync Now caps synchronous AI auto-drafts at 3 tickets to stay well under Nginx proxy timeouts;
       // background cron handles larger sweeps every 5 minutes.
       await autoDraftPendingInboundTickets(3).catch(() => null);
+      await scanAndScheduleAiCallbacks(u, 40).catch(() => null);
       await Promise.allSettled([flushOutbox(), flushMetaOutbox()]);
       void shopifyFulfillments;
       void velocitySync;

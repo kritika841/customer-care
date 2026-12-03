@@ -49,6 +49,7 @@ export default function SupportSidebar({
   delayedOrdersCount = 0,
   scheduledCallsCount = 0,
   overdueCallsCount = 0,
+  unreviewedCancelledCallsCount = 0,
   securityPendingCount = 0,
   mobileOpen = false,
   onCloseMobile,
@@ -64,6 +65,7 @@ export default function SupportSidebar({
   delayedOrdersCount?: number;
   scheduledCallsCount?: number;
   overdueCallsCount?: number;
+  unreviewedCancelledCallsCount?: number;
   securityPendingCount?: number;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
@@ -122,8 +124,16 @@ export default function SupportSidebar({
       label: "Call Schedule",
       href: "/?view=calls",
       icon: <PhoneCall size={17} className="shrink-0" />,
-      badge: scheduledCallsCount > 0 ? scheduledCallsCount : undefined,
-      badgeTone: overdueCallsCount > 0 ? "red" : "amber",
+      badge:
+        scheduledCallsCount > 0
+          ? scheduledCallsCount
+          : canManage && unreviewedCancelledCallsCount > 0
+            ? unreviewedCancelledCallsCount
+            : undefined,
+      badgeTone:
+        overdueCallsCount > 0 || (canManage && unreviewedCancelledCallsCount > 0)
+          ? "red"
+          : "amber",
       show: true,
     },
     {

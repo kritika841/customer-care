@@ -270,7 +270,9 @@ test.afterAll(async () => {
       await db.prepare("DELETE FROM support_tickets WHERE id = ?").bind(tid).run().catch(() => null);
     }
     await db
-      .prepare("DELETE FROM support_scheduled_calls WHERE customer_name LIKE 'E2E Call Customer %'")
+      .prepare(
+        "DELETE FROM support_scheduled_calls WHERE customer_name LIKE 'E2E Call Customer %' OR customer_name LIKE 'E2E Cancel Customer %'",
+      )
       .run()
       .catch(() => null);
     // Remove any manually created tickets/templates from this E2E suffix
@@ -763,6 +765,49 @@ test.describe("Full-Dashboard QA E2E Verification Suite", () => {
     page.once("dialog", (d) => void d.accept());
     await row.getByTitle("Delete call entry").click();
     await expect(page.getByText(`E2E Call Customer ${SUFFIX}`)).toBeHidden({ timeout: 10_000 });
+
+    // Schedule an untimed callback (no date/time), then cancel with a mandatory reason & verify Admin view
+    await page.getByTestId("open-schedule-call-btn").click();
+    await expect(form).toBeVisible();
+    await form.getByPlaceholder("e.g. 9955729365").fill("9876501133");
+    await form.getByPlaceholder("Customer name").fill(`E2E Cancel Customer ${SUFFIX}`);
+    await form.getByPlaceholder(/Confirm re-delivery/i).fill(`Untimed callback ${SUFFIX}`);
+    await form.getByTestId("submit-schedule-call-btn").click();
+
+    const cancelRow = page
+      .locator("[data-testid^='scheduled-call-row-']")
+      .filter({ hasText: `E2E Cancel Customer ${SUFFIX}` })
+      .first();
+    await expect(cancelRow).toBeVisible({ timeout: 15_000 });
+    await expect(cancelRow.getByText("Time Not Set")).toBeVisible();
+
+    // Open Cancel modal and confirm reason is mandatory before cancelling
+    await cancelRow.locator("[data-testid^='cancel-call-btn-']").click();
+    const cancelModal = page.getByTestId("cancel-call-modal");
+    await expect(cancelModal).toBeVisible();
+    await expect(cancelModal.getByTestId("confirm-cancel-call-btn")).toBeDisabled();
+    const e2eCancelReason = `Resolved via chat before call ${SUFFIX}`;
+    await cancelModal.getByTestId("cancel-call-reason-input").fill(e2eCancelReason);
+    await expect(cancelModal.getByTestId("confirm-cancel-call-btn")).toBeEnabled();
+    await cancelModal.getByTestId("confirm-cancel-call-btn").click();
+    await expect(cancelModal).toBeHidden({ timeout: 10_000 });
+
+    // Admin sees cancelled callback & exact agent reason prominently in Admin Cancelled Review panel
+    const adminCancelPanel = page.getByTestId("admin-cancelled-calls-panel");
+    await expect(adminCancelPanel).toBeVisible({ timeout: 10_000 });
+    await expect(adminCancelPanel.getByText(e2eCancelReason)).toBeVisible();
+
+    // Clean up cancelled E2E fixture cleanly
+    await page.getByTestId("call-filter-cancelled").click();
+    const cancelledRow = page
+      .locator("[data-testid^='scheduled-call-row-']")
+      .filter({ hasText: `E2E Cancel Customer ${SUFFIX}` })
+      .first();
+    await expect(cancelledRow).toBeVisible({ timeout: 10_000 });
+    await expect(cancelledRow.getByText(e2eCancelReason)).toBeVisible();
+    page.once("dialog", (d) => void d.accept());
+    await cancelledRow.getByTitle("Delete call entry").click();
+    await expect(page.getByText(`E2E Cancel Customer ${SUFFIX}`)).toBeHidden({ timeout: 10_000 });
 
     guards.assertZeroErrors();
   });
