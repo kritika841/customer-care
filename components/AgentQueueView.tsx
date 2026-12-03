@@ -243,7 +243,7 @@ export default function AgentQueueView({
                 title={String(ticket.next_call_reason || "Scheduled customer call")}
               >
                 <Phone size={11} />{" "}
-                {hasTime ? `Call: ${ct.shortLabel}` : "Callback Scheduled · Time TBD"}
+                {hasTime ? `Call: ${ct.shortLabel}` : "Callback Scheduled"}
               </span>
             );
           })()}

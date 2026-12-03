@@ -402,7 +402,7 @@ async function POSTHandler(r: Request) {
             ? `AI flagged ticket for human action (${result.decision.humanActionCategory || "escalation"}).`
             : "AI requested missing store context from admin.";
       const outcomeLabel = result.scheduledCall
-        ? `${baseOutcomeLabel} Callback automatically scheduled (agent to set call timing).`
+        ? `${baseOutcomeLabel} Callback automatically scheduled.`
         : baseOutcomeLabel;
       return Response.json({
         ok: true,
@@ -1397,9 +1397,7 @@ async function POSTHandler(r: Request) {
       return Response.json({
         ok: true,
         call,
-        notice: call.scheduledAt
-          ? "Call scheduled successfully."
-          : "Callback scheduled (support agent can set timing on their own).",
+        notice: "Callback scheduled successfully.",
       });
     }
 
@@ -1411,7 +1409,7 @@ async function POSTHandler(r: Request) {
         ...scanRes,
         notice:
           scanRes.scheduled > 0
-            ? `AI scheduled ${scanRes.scheduled} new callback${scanRes.scheduled === 1 ? "" : "s"} across ${scanRes.scanned} open quer${scanRes.scanned === 1 ? "y" : "ies"} (timing left for support agents).`
+            ? `AI scheduled ${scanRes.scheduled} new callback${scanRes.scheduled === 1 ? "" : "s"} across ${scanRes.scanned} open quer${scanRes.scanned === 1 ? "y" : "ies"}.`
             : `Scanned ${scanRes.scanned} open quer${scanRes.scanned === 1 ? "y" : "ies"} — all detected callback requests are already scheduled.`,
       });
     }

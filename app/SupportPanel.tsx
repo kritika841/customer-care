@@ -1024,7 +1024,7 @@ export default function SupportPanel({
                   }`}
                 >
                   <PhoneCall size={9} />{" "}
-                  {hasTime ? `Call: ${ct.shortLabel}` : "Callback: Time TBD"}
+                  {hasTime ? `Call: ${ct.shortLabel}` : "Callback Scheduled"}
                 </div>
               );
             })()}
@@ -1901,7 +1901,7 @@ export default function SupportPanel({
                                 <PhoneCall size={9} />{" "}
                                 {hasTime
                                   ? `Call: ${ct.shortLabel} (${ct.relativeLabel})`
-                                  : "Callback Scheduled · Time TBD"}
+                                  : "Callback Scheduled"}
                               </span>
                             );
                           })()}
@@ -2207,13 +2207,13 @@ export default function SupportPanel({
                       <strong className="font-bold">
                         {hasTime
                           ? `Call Scheduled: ${ct.shortLabel}`
-                          : "Callback Scheduled — Time Not Set"}
+                          : "Callback Scheduled"}
                       </strong>
-                      <span className="rounded-full bg-card/85 px-2 py-0.5 text-[10px] font-semibold text-foreground">
-                        {hasTime
-                          ? `${ct.relativeLabel} · ${nextCall.durationMinutes}m`
-                          : "Agent to set time"}
-                      </span>
+                      {hasTime && (
+                        <span className="rounded-full bg-card/85 px-2 py-0.5 text-[10px] font-semibold text-foreground">
+                          {`${ct.relativeLabel} · ${nextCall.durationMinutes}m`}
+                        </span>
+                      )}
                       {nextCall.source === "ai_detected" && (
                         <span className="inline-flex items-center gap-0.5 rounded-full border border-purple-500/35 bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold text-purple-700 dark:text-purple-300">
                           <Sparkles size={9} /> AI Scheduled

@@ -85,7 +85,6 @@ export default function ScheduledCallsView({
   const [statusFilter, setStatusFilter] = useState<
     | "all"
     | "scheduled"
-    | "needs_timing"
     | "overdue"
     | "today"
     | "completed"
@@ -327,7 +326,7 @@ export default function ScheduledCallsView({
             Call Schedule &amp; Arranged Callbacks
           </h1>
           <p className="text-xs text-muted-foreground mt-0.5">
-            AI automatically schedules a callback for every query needing a call (no preset timing). Support agents set their own call times, mark calls done, or cancel with a reason shown to admins.
+            AI automatically schedules callbacks for queries needing a call. Support agents call whenever they wish, mark calls done, or cancel with a reason shown to admins.
           </p>
         </div>
 
@@ -397,33 +396,18 @@ export default function ScheduledCallsView({
       )}
 
       {/* KPI Summary Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         <button
           type="button"
-          onClick={() => setStatusFilter("needs_timing")}
-          className={`panel p-3.5 text-left transition cursor-pointer hover:border-purple-500/50 ${
-            (summary?.needsTiming || 0) > 0 ? "border-purple-500/40 bg-purple-500/[0.04]" : ""
-          }`}
+          onClick={() => setStatusFilter("scheduled")}
+          className="panel p-3.5 text-left transition cursor-pointer hover:border-primary/50"
         >
           <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
-            <span>Needs Time Set</span>
-            <Sparkles
-              size={14}
-              className={
-                (summary?.needsTiming || 0) > 0
-                  ? "text-purple-600 dark:text-purple-400"
-                  : "text-muted-foreground"
-              }
-            />
+            <span>Scheduled</span>
+            <PhoneCall size={14} className="text-primary" />
           </div>
-          <p
-            className={`mt-1 text-2xl font-bold font-mono ${
-              (summary?.needsTiming || 0) > 0
-                ? "text-purple-700 dark:text-purple-300"
-                : "text-foreground"
-            }`}
-          >
-            {summary?.needsTiming ?? 0}
+          <p className="mt-1 text-2xl font-bold font-mono text-foreground">
+            {summary?.totalScheduled ?? 0}
           </p>
         </button>
 
@@ -457,24 +441,10 @@ export default function ScheduledCallsView({
         >
           <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
             <span>Today&apos;s Calls</span>
-            <CalendarClock size={14} className="text-primary" />
+            <CalendarClock size={14} className="text-sky-600 dark:text-sky-400" />
           </div>
           <p className="mt-1 text-2xl font-bold font-mono text-foreground">
             {summary?.dueToday ?? 0}
-          </p>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setStatusFilter("scheduled")}
-          className="panel p-3.5 text-left transition cursor-pointer hover:border-primary/50"
-        >
-          <div className="flex items-center justify-between text-[11px] font-semibold text-muted-foreground">
-            <span>All Scheduled</span>
-            <Clock size={14} className="text-sky-600 dark:text-sky-400" />
-          </div>
-          <p className="mt-1 text-2xl font-bold font-mono text-foreground">
-            {summary?.totalScheduled ?? 0}
           </p>
         </button>
 
@@ -710,7 +680,7 @@ export default function ScheduledCallsView({
                   : "border-border bg-card text-muted-foreground hover:border-primary hover:text-primary"
               }`}
             >
-              Set later (Agent decides)
+              Anytime
             </button>
             {(
               [
@@ -856,7 +826,6 @@ export default function ScheduledCallsView({
             [
               ["all", "All"],
               ["scheduled", `Scheduled (${summary?.totalScheduled ?? 0})`],
-              ["needs_timing", `Needs Time (${summary?.needsTiming ?? 0})`],
               ["overdue", `Overdue (${summary?.overdue ?? 0})`],
               ["today", `Today (${summary?.dueToday ?? 0})`],
               ["completed", `Completed (${summary?.completed ?? 0})`],
@@ -975,16 +944,20 @@ export default function ScheduledCallsView({
                     >
                       <p className="text-xs font-bold leading-tight">
                         {isActive
-                          ? timing.shortLabel
+                          ? hasTiming
+                            ? timing.shortLabel
+                            : "Callback"
                           : hasTiming
                             ? formatCallDateTime(call.scheduledAt)
-                            : fallbackDisplayTime || "No time set"}
+                            : fallbackDisplayTime || "Callback"}
                       </p>
                       <p className="text-[10px] font-semibold mt-0.5">
                         {isActive
                           ? hasTiming
                             ? `${timing.relativeLabel} · ${call.durationMinutes}m`
-                            : "Agent to set time"
+                            : call.createdAt
+                              ? formatShortDate(call.createdAt)
+                              : "Scheduled"
                           : call.status.toUpperCase()}
                       </p>
                     </div>
@@ -1117,17 +1090,15 @@ export default function ScheduledCallsView({
                               setEditDateTime(
                                 call.scheduledAt
                                   ? toDateTimeLocalValue(new Date(call.scheduledAt))
-                                  : computeQuickSlot("in1h"),
+                                  : "",
                               );
                               setEditNotes(call.notes || "");
                             }
                           }}
                           data-testid={`set-time-btn-${call.id}`}
-                          className={`h-7 px-2.5 text-[11px] ${
-                            !hasTiming ? "border-primary/45 text-primary hover:bg-primary/10" : ""
-                          }`}
+                          className="h-7 px-2.5 text-[11px]"
                         >
-                          <Clock size={11} /> {hasTiming ? "Reschedule" : "Set Time"}
+                          <Clock size={11} /> {hasTiming ? "Reschedule" : "Notes / Time"}
                         </Button>
                         <Button
                           type="button"

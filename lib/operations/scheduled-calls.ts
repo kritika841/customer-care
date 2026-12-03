@@ -1258,7 +1258,7 @@ export async function aiScheduleCallbackForTicket(params: {
     ? extractCallbackScheduleHint(params.text, params.referenceNow)
     : null;
   const notes = timingHint
-    ? `Customer mentioned timing: "${timingHint.matchedPhrase}" (support agent to set call time).`
+    ? `Customer mentioned timing preference: "${timingHint.matchedPhrase}".`
     : "";
 
   const reason = (

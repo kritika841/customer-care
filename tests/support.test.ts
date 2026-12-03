@@ -2249,11 +2249,11 @@ test("Callback timing extraction (IST) and call countdown formatting", async () 
   assert.equal(upcoming.tone, "upcoming");
   assert.match(upcoming.shortLabel, /^Tomorrow,/);
 
-  // Untimed AI-scheduled callbacks (no preset time — agent sets timing on their own)
+  // Untimed AI-scheduled callbacks (no preset time — agent calls whenever they wish)
   const untimed = describeCallTiming(null, ref.getTime());
   assert.equal(untimed.tone, "unscheduled");
-  assert.equal(untimed.shortLabel, "Time Not Set");
-  assert.match(untimed.relativeLabel, /Agent to set time/i);
+  assert.equal(untimed.shortLabel, "Callback Scheduled");
+  assert.equal(untimed.relativeLabel, "");
 });
 
 test("Multilingual callback intent detection (English, Hinglish, Hindi) and courier false-positive suppression", async () => {

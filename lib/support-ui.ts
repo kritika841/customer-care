@@ -538,8 +538,8 @@ export function describeCallTiming(iso: unknown, nowMs = Date.now()): {
 } {
   if (!iso) {
     return {
-      shortLabel: "Time Not Set",
-      relativeLabel: "Agent to set time",
+      shortLabel: "Callback Scheduled",
+      relativeLabel: "",
       tone: "unscheduled",
     };
   }
@@ -547,8 +547,8 @@ export function describeCallTiming(iso: unknown, nowMs = Date.now()): {
   const ms = d.getTime();
   if (Number.isNaN(ms)) {
     return {
-      shortLabel: "Time Not Set",
-      relativeLabel: "Agent to set time",
+      shortLabel: "Callback Scheduled",
+      relativeLabel: "",
       tone: "unscheduled",
     };
   }

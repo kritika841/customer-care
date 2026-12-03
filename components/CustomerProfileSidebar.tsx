@@ -281,7 +281,7 @@ export default function CustomerProfileSidebar({
                       : "border-border bg-card text-muted-foreground hover:border-primary"
                   }`}
                 >
-                  Set later
+                  Anytime
                 </button>
                 {(
                   [
@@ -408,11 +408,18 @@ export default function CustomerProfileSidebar({
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="font-bold flex items-center gap-1">
-                        <Clock size={12} /> {timing.shortLabel}
+                        {hasTiming ? <Clock size={12} /> : <PhoneCall size={12} />}{" "}
+                        {timing.shortLabel}
                       </span>
-                      <span className="rounded-full bg-card/80 px-2 py-0.5 text-[10px] font-semibold">
-                        {timing.relativeLabel}
-                      </span>
+                      {hasTiming && timing.relativeLabel ? (
+                        <span className="rounded-full bg-card/80 px-2 py-0.5 text-[10px] font-semibold">
+                          {timing.relativeLabel}
+                        </span>
+                      ) : c.createdAt ? (
+                        <span className="text-[10px] text-muted-foreground">
+                          {formatShortDate(c.createdAt)}
+                        </span>
+                      ) : null}
                     </div>
                     {c.customerPhone && (
                       <a
@@ -461,7 +468,7 @@ export default function CustomerProfileSidebar({
                           }}
                           className="rounded-md border border-border bg-card px-2 py-0.5 text-[10px] font-semibold text-foreground hover:bg-muted cursor-pointer"
                         >
-                          {hasTiming ? "Reschedule" : "Set Time"}
+                          {hasTiming ? "Reschedule" : "Optional Time"}
                         </button>
                         <button
                           type="button"

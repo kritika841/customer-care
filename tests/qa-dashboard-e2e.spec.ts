@@ -779,7 +779,7 @@ test.describe("Full-Dashboard QA E2E Verification Suite", () => {
       .filter({ hasText: `E2E Cancel Customer ${SUFFIX}` })
       .first();
     await expect(cancelRow).toBeVisible({ timeout: 15_000 });
-    await expect(cancelRow.getByText("Time Not Set")).toBeVisible();
+    await expect(cancelRow.getByText("Time Not Set")).toHaveCount(0);
 
     // Open Cancel modal and confirm reason is mandatory before cancelling
     await cancelRow.locator("[data-testid^='cancel-call-btn-']").click();
