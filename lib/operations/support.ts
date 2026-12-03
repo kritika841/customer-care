@@ -31,6 +31,7 @@ import {
   type ScheduledCallItem,
 } from "./scheduled-calls";
 import { getPendingSecurityReviewCount } from "./security-monitor";
+import { getSocialCommentsQuickCount } from "./social-comments";
 
 // Support records combine ticket, mailbox and user tables. Mutation inputs are
 // validated below; the workspace reads the selected row's dynamic columns.
@@ -1132,11 +1133,18 @@ export async function supportData(
     scheduledCalls = await getScheduledCallsForTicket(String(selectedTicket.id)).catch(() => []);
   }
 
-  const [delayedShipmentsCount, callCounts, pendingSecurityReviewsCount] = await Promise.all([
-    getDelayedShipmentsQuickCount(7, 60).catch(() => 0),
-    getScheduledCallsQuickCount(u).catch(() => ({ scheduled: 0, overdue: 0 })),
-    canManage ? getPendingSecurityReviewCount().catch(() => 0) : Promise.resolve(0),
-  ]);
+  const [delayedShipmentsCount, callCounts, pendingSecurityReviewsCount, socialCommentsCount] =
+    await Promise.all([
+      getDelayedShipmentsQuickCount(7, 60).catch(() => 0),
+      getScheduledCallsQuickCount(u).catch(() => ({ scheduled: 0, overdue: 0 })),
+      canManage ? getPendingSecurityReviewCount().catch(() => 0) : Promise.resolve(0),
+      getSocialCommentsQuickCount().catch(() => ({
+        pending: 0,
+        draftReady: 0,
+        autoHidden: 0,
+        needsReview: 0,
+      })),
+    ]);
 
   const summary = {
     ...(summaryRow || {
@@ -1155,6 +1163,8 @@ export async function supportData(
     scheduled_calls: callCounts.scheduled,
     overdue_calls: callCounts.overdue,
     security_pending: pendingSecurityReviewsCount,
+    social_comments_pending: socialCommentsCount.needsReview,
+    social_comments_auto_hidden: socialCommentsCount.autoHidden,
   };
 
   const [aiSettings, kbSummaryRow] = await Promise.all([

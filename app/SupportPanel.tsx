@@ -58,6 +58,7 @@ import SupportLogsView from "../components/SupportLogsView";
 import SupportSettingsView from "../components/SupportSettingsView";
 import DelayedOrdersView from "../components/DelayedOrdersView";
 import ScheduledCallsView from "../components/ScheduledCallsView";
+import SocialCommentsView from "../components/SocialCommentsView";
 import { SupportModals } from "../components/SupportModals";
 import { Button } from "../components/ui/button";
 import { useEntryDialog } from "./Modal";
@@ -111,7 +112,7 @@ export default function SupportPanel({
   userLabel?: string;
   userEmail?: string;
   userRole?: string;
-  initialView?: "tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs";
+  initialView?: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs";
   initialQuery?: string;
 }) {
   const [data, setData] = useState<Data>(empty);
@@ -176,7 +177,7 @@ export default function SupportPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs">(initialView);
+  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs">(initialView);
   const [listLayout, setListLayout] = useState<"grid" | "list">("list");
   const [selectedTickets, setSelectedTickets] = useState<string[]>([]);
   const [bulkAssignee, setBulkAssignee] = useState("");
@@ -480,7 +481,7 @@ export default function SupportPanel({
   }
 
   const selectView = useCallback(
-    (next: "tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => {
+    (next: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => {
       setViewMode(next);
       if (next === "tickets") {
         setQueue("all");
@@ -491,7 +492,7 @@ export default function SupportPanel({
         setChannelFilter("all");
         setPage(1);
         setSelected("");
-      } else if (next === "delays" || next === "calls" || next === "security") {
+      } else if (next === "comments" || next === "delays" || next === "calls" || next === "security") {
         setSelected("");
       }
       if (typeof window !== "undefined") {
@@ -1363,6 +1364,7 @@ export default function SupportPanel({
         nomenclature={{ singular: ticketSingular, plural: ticketPlural }}
         openCount={Number(data.summary.open || 0)}
         humanQueueCount={Number(data.summary.human_queue ?? data.summary.ai_needs_admin ?? 0)}
+        socialCommentsCount={Number(data.summary.social_comments_pending || 0)}
         delayedOrdersCount={Number(data.summary.delayed_shipments || 0)}
         scheduledCallsCount={Number(data.summary.scheduled_calls || 0)}
         overdueCallsCount={Number(data.summary.overdue_calls || 0)}
@@ -1538,6 +1540,14 @@ export default function SupportPanel({
                   )
                 }
                 onTrackOrder={(target) => setTrackingTarget(target)}
+              />
+            </SupportErrorBoundary>
+          ) : viewMode === "comments" ? (
+            <SupportErrorBoundary fallbackTitle="Social Comments view failed to render">
+              <SocialCommentsView
+                canManage={canManage}
+                approvalModeEnabled={approvalModeEnabled}
+                onRefreshDashboard={() => void load()}
               />
             </SupportErrorBoundary>
           ) : viewMode === "delays" ? (

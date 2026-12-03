@@ -73,6 +73,23 @@ import {
   scanAndFlagNoResponseDomains,
   unrestrictEmailDomain,
 } from "../../../lib/operations/email-domains";
+import {
+  analyzeAndModerateSocialComment,
+  analyzePendingSocialComments,
+  declineSocialCommentDraft,
+  deleteSimulatedSocialComments,
+  ignoreSocialComment,
+  likeSocialComment,
+  listSocialComments,
+  redraftSocialCommentReply,
+  replyToSocialComment,
+  setSocialCommentHidden,
+  simulateSocialComment,
+  syncAndModerateSocialComments,
+  updateSocialCommentSettings,
+  type AutoHideSensitivity,
+  type SocialPlatform,
+} from "../../../lib/operations/social-comments";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -203,6 +220,21 @@ async function GETHandler(r: Request) {
       });
       return Response.json({ ok: true, ...report });
     }
+    if (mode === "social_comments") {
+      const report = await listSocialComments({
+        platform: url.searchParams.get("platform") || "all",
+        status: url.searchParams.get("status") || "all",
+        sentiment: url.searchParams.get("sentiment") || "all",
+        postId: url.searchParams.get("postId") || "",
+        emojiOnly: url.searchParams.get("emojiOnly") === "1",
+        hasEmojis: url.searchParams.get("hasEmojis") === "1",
+        harmfulOnly: url.searchParams.get("harmfulOnly") === "1",
+        includePageReplies: url.searchParams.get("includePageReplies") === "1",
+        search: url.searchParams.get("q") || "",
+        limit: Number(url.searchParams.get("limit") || 100),
+      });
+      return Response.json({ ok: true, ...report });
+    }
     if (mode === "knowledge") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
       const category = url.searchParams.get("category") || "all";
@@ -320,7 +352,10 @@ async function POSTHandler(r: Request) {
         u.id,
         b.pageId ? String(b.pageId) : undefined,
       );
-      await syncMetaInboxes(30).catch(() => null);
+      await Promise.allSettled([
+        syncMetaInboxes(30),
+        syncAndModerateSocialComments({ lookbackDays: 30, actorId: u.id, analyzeLimit: 5 }),
+      ]);
       const missingNotice = connected.missingPermissions?.length
         ? ` Missing permissions on System Token: ${connected.missingPermissions.join(", ")}.`
         : "";
@@ -1665,6 +1700,234 @@ async function POSTHandler(r: Request) {
       });
     }
 
+    if (b.action === "social_comments_sync") {
+      const lookbackDays = Math.max(1, Math.min(90, Number(b.lookbackDays || 30)));
+      const res = await syncAndModerateSocialComments({
+        lookbackDays,
+        actorId: u.id,
+        analyzeLimit: Math.max(1, Math.min(30, Number(b.analyzeLimit || 15))),
+      });
+      const channelNotes = Object.entries(res.channels || {})
+        .filter(([, info]) => Boolean(info.error))
+        .map(([ch, info]) => `${ch}: ${info.error}`);
+      const mod = res.moderation;
+      const modSummary = mod.processed
+        ? ` AI analyzed ${mod.processed} (${mod.autoHidden} auto-hidden, ${mod.likedOnly} liked, ${mod.draftsReady} drafts, ${mod.replied} replied).`
+        : "";
+      return Response.json({
+        ...res,
+        ok: true,
+        notice: `Synced ${res.postsSynced} social post(s) & ${res.imported} new comment(s).${modSummary}`,
+        ...(channelNotes.length ? { warning: channelNotes.join(" | ") } : {}),
+      });
+    }
+
+    if (b.action === "social_comment_analyze") {
+      const commentId = String(b.commentId || "").trim();
+      if (commentId) {
+        const res = await analyzeAndModerateSocialComment({
+          commentId,
+          actorId: u.id,
+          forceReanalyze: true,
+          executeAutomation: b.executeAutomation !== false,
+        });
+        const actionLabel =
+          res.actionTaken === "auto_hidden" || res.actionTaken === "auto_hidden_and_escalated"
+            ? "AI detected negative/harmful intent and auto-hidden the comment."
+            : res.actionTaken === "liked_only"
+              ? "AI analyzed positive sentiment, liked the comment, and left it be."
+              : res.actionTaken === "auto_replied" || res.actionTaken === "auto_liked_and_replied"
+                ? "AI analyzed the comment and published a grounded reply."
+                : res.actionTaken === "ignored_leave_be"
+                  ? "AI classified the comment as neutral and left it be."
+                  : "AI analyzed sentiment, intent & post context and prepared a draft reply.";
+        return Response.json({
+          ok: true,
+          ...res,
+          notice: actionLabel,
+        });
+      }
+      const batch = await analyzePendingSocialComments({
+        limit: Math.max(1, Math.min(30, Number(b.limit || 15))),
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...batch,
+        notice:
+          batch.processed === 0
+            ? "All social comments are already analyzed."
+            : `Analyzed ${batch.processed} comment(s): ${batch.autoHidden} auto-hidden, ${batch.likedOnly} liked, ${batch.draftsReady} drafts ready, ${batch.replied} replied, ${batch.ignored} left be.`,
+      });
+    }
+
+    if (b.action === "social_comment_reply") {
+      const commentId = String(b.commentId || "").trim();
+      const replyText = String(b.replyText || "").trim();
+      if (!commentId) throw new HttpError(400, "Comment ID is required");
+      const res = await replyToSocialComment({
+        commentId,
+        replyText,
+        actorId: u.id,
+        alsoLike: Boolean(b.alsoLike),
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+        notice: res.liked
+          ? `Approved, liked & posted reply on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"}.`
+          : `Approved & posted reply on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"}.`,
+      });
+    }
+
+    if (b.action === "social_comment_decline") {
+      const commentId = String(b.commentId || "").trim();
+      if (!commentId) throw new HttpError(400, "Comment ID is required");
+      const res = await declineSocialCommentDraft({
+        commentId,
+        declineReason: b.declineReason ? String(b.declineReason) : "",
+        correctedReply: b.correctedReply ? String(b.correctedReply) : "",
+        hideAfterDecline: Boolean(b.hideAfterDecline),
+        alsoLike: Boolean(b.alsoLike),
+        actorId: u.id,
+        actorName: u.name || u.email,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+      });
+    }
+
+    if (b.action === "social_comment_redraft") {
+      const commentId = String(b.commentId || "").trim();
+      if (!commentId) throw new HttpError(400, "Comment ID is required");
+      const res = await redraftSocialCommentReply({
+        commentId,
+        declineReason: b.declineReason ? String(b.declineReason) : "",
+        instruction: b.instruction ? String(b.instruction) : "",
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+        notice: "Generated updated AI reply draft for your review (not sent yet).",
+      });
+    }
+
+    if (b.action === "social_comment_hide") {
+      const commentId = String(b.commentId || "").trim();
+      if (!commentId) throw new HttpError(400, "Comment ID is required");
+      const hide = b.hide !== false;
+      const res = await setSocialCommentHidden({
+        commentId,
+        hide,
+        reason: b.reason ? String(b.reason) : undefined,
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+        notice: hide
+          ? `Comment hidden on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"}.`
+          : `Comment unhidden on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"}.`,
+      });
+    }
+
+    if (b.action === "social_comment_like") {
+      const commentId = String(b.commentId || "").trim();
+      if (!commentId) throw new HttpError(400, "Comment ID is required");
+      const res = await likeSocialComment({
+        commentId,
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+      });
+    }
+
+    if (b.action === "social_comment_ignore") {
+      const commentId = String(b.commentId || "").trim();
+      if (!commentId) throw new HttpError(400, "Comment ID is required");
+      const res = await ignoreSocialComment({
+        commentId,
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+        notice: "Comment marked as left be / ignored.",
+      });
+    }
+
+    if (b.action === "social_comment_settings_update") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const updated = await updateSocialCommentSettings(
+        {
+          autoAnalyzeOnSync:
+            b.autoAnalyzeOnSync !== undefined ? Boolean(b.autoAnalyzeOnSync) : undefined,
+          autoHideNegativeHarmful:
+            b.autoHideNegativeHarmful !== undefined
+              ? Boolean(b.autoHideNegativeHarmful)
+              : undefined,
+          autoHideSensitivity:
+            b.autoHideSensitivity !== undefined
+              ? (String(b.autoHideSensitivity) as AutoHideSensitivity)
+              : undefined,
+          autoLikePositive:
+            b.autoLikePositive !== undefined ? Boolean(b.autoLikePositive) : undefined,
+          autoReplyEnabled:
+            b.autoReplyEnabled !== undefined ? Boolean(b.autoReplyEnabled) : undefined,
+          igLikeFallbackHeartReply:
+            b.igLikeFallbackHeartReply !== undefined
+              ? Boolean(b.igLikeFallbackHeartReply)
+              : undefined,
+          brandCommentPersona:
+            b.brandCommentPersona !== undefined ? String(b.brandCommentPersona) : undefined,
+        },
+        u.id,
+      );
+      return Response.json({
+        ok: true,
+        settings: updated,
+        notice: "Updated Social Comment AI moderation rules.",
+      });
+    }
+
+    if (b.action === "social_comment_simulate") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const platform: SocialPlatform =
+        String(b.platform || "instagram").toLowerCase() === "facebook"
+          ? "facebook"
+          : "instagram";
+      const res = await simulateSocialComment({
+        platform,
+        postCaption: String(b.postCaption || ""),
+        postMediaType: b.postMediaType ? String(b.postMediaType) : undefined,
+        externalPostId: b.externalPostId ? String(b.externalPostId) : undefined,
+        authorName: b.authorName ? String(b.authorName) : undefined,
+        authorUsername: b.authorUsername ? String(b.authorUsername) : undefined,
+        commentText: String(b.commentText || ""),
+        autoAnalyze: b.autoAnalyze !== false,
+        actorId: u.id,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+        notice: `Simulated ${platform === "instagram" ? "Instagram" : "Facebook"} comment (${res.actionTaken.replace(/_/g, " ")}).`,
+      });
+    }
+
+    if (b.action === "social_comment_clear_simulated") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required");
+      const cleared = await deleteSimulatedSocialComments();
+      return Response.json({
+        ok: true,
+        ...cleared,
+        notice: `Removed ${cleared.deletedComments} simulated comment(s) and ${cleared.deletedPosts} simulated post(s).`,
+      });
+    }
+
     if (b.action === "sync") {
       if (manager(u)) {
         await refreshAgents();
@@ -1684,6 +1947,11 @@ async function POSTHandler(r: Request) {
         error: err instanceof Error ? err.message : "Meta sync failed",
       }));
       await flushMetaOutbox().catch(() => null);
+      const socialCommentSync = await syncAndModerateSocialComments({
+        lookbackDays: 30,
+        actorId: u.id,
+        analyzeLimit: 5,
+      }).catch(() => null);
 
       // Enrich recent SELF FULFILLED / Velocity orders via Shopify Admin API + Velocity Tracking API and link unlinked tickets
       const shopifyFulfillments = await syncRecentShopifyFulfillmentsToOrders(120).catch(() => null);
@@ -1707,12 +1975,17 @@ async function POSTHandler(r: Request) {
         .filter(([, info]) => Boolean(info.error))
         .map(([ch, info]) => `${ch}: ${info.error}`);
 
+      const commentNoticePart = socialCommentSync?.imported
+        ? ` + ${socialCommentSync.imported} social comment${socialCommentSync.imported === 1 ? "" : "s"}`
+        : "";
+
       return Response.json({
         ok: true,
         gmailSynced: gmailOk,
         metaImported: metaResult.imported,
         threadsSynced: metaResult.threadsSynced ?? 0,
-        notice: `Synced 30-day DMs & Email (${metaResult.imported} new message${metaResult.imported === 1 ? "" : "s"} across ${metaResult.threadsSynced ?? 0} Meta threads).`,
+        socialCommentsImported: socialCommentSync?.imported ?? 0,
+        notice: `Synced 30-day DMs & Email (${metaResult.imported} new message${metaResult.imported === 1 ? "" : "s"} across ${metaResult.threadsSynced ?? 0} Meta threads${commentNoticePart}).`,
         ...(channelNotes.length ? { warning: channelNotes.join(" | ") } : {}),
       });
     }

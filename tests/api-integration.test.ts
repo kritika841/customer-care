@@ -989,6 +989,386 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
         });
       }
     });
+
+    await t.test("3.12 Separated IG/FB Social Comments: webhook separation, post-referenced emoji analysis, auto-hide & moderation API", async () => {
+      const prevGeminiKey = process.env.GEMINI_API_KEY;
+      const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
+      const prevDryRun = process.env.SUPPORT_TEST_DRY_RUN;
+      delete process.env.GEMINI_API_KEY;
+      delete process.env.ANTHROPIC_API_KEY;
+      process.env.SUPPORT_TEST_DRY_RUN = "true";
+
+      const createdCommentIds: string[] = [];
+      const createdPostIds: string[] = [];
+
+      try {
+        // Count existing support_tickets before webhook comments arrive to guarantee 100% separation!
+        let ticketsBefore = 0;
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          const row = await db
+            .prepare("SELECT COUNT(*)::int AS cnt FROM support_tickets")
+            .first<{ cnt: number }>();
+          ticketsBefore = Number(row?.cnt || 0);
+        });
+
+        // 1. Signed Instagram abusive comment webhook -> stored in support_social_comments ONLY & auto-hidden!
+        const igExtCommentId = `test_ig_abuse_${suffix}`;
+        const igExtPostId = `test_ig_post_${suffix}`;
+        const igPayload = JSON.stringify({
+          object: "instagram",
+          entry: [
+            {
+              id: "ig_account_satmi",
+              time: Math.floor(Date.now() / 1000),
+              changes: [
+                {
+                  field: "comments",
+                  value: {
+                    id: igExtCommentId,
+                    text: "Total scam fake brand worst garbage 🤮💩",
+                    from: { id: "ig_u_bad", username: "bad_actor_ig" },
+                    media: { id: igExtPostId, media_product_type: "REEL" },
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const igSig =
+          "sha256=" +
+          createHmac("sha256", process.env.META_APP_SECRET!).update(igPayload).digest("hex");
+        const igHookRes = await metaWebhookPOST(
+          makeAuthedRequest("/api/support/meta/webhook", {
+            method: "POST",
+            rawBody: igPayload,
+            headers: { "x-hub-signature-256": igSig },
+          }),
+        );
+        assert.equal(igHookRes.status, 200);
+        const igHookJson = (await igHookRes.json()) as {
+          ok: boolean;
+          processed: number;
+          commentsProcessed: number;
+          commentIds: string[];
+          commentModeration?: { processed: number; autoHidden: number };
+        };
+        assert.equal(igHookJson.ok, true);
+        assert.equal(igHookJson.processed, 0); // Zero DM tickets created!
+        assert.equal(igHookJson.commentsProcessed, 1);
+        assert.equal(igHookJson.commentModeration?.autoHidden, 1);
+        createdCommentIds.push(`ig_cmt:${igExtCommentId}`);
+        createdPostIds.push(`ig_post:${igExtPostId}`);
+
+        // 2. Signed Facebook positive hype emoji comment webhook -> liked & left be!
+        const fbExtCommentId = `test_fb_hype_${suffix}`;
+        const fbExtPostId = `test_fb_post_${suffix}`;
+        const fbPayload = JSON.stringify({
+          object: "page",
+          entry: [
+            {
+              id: "fb_page_satmi",
+              changes: [
+                {
+                  field: "feed",
+                  value: {
+                    item: "comment",
+                    verb: "add",
+                    comment_id: fbExtCommentId,
+                    post_id: fbExtPostId,
+                    parent_id: fbExtPostId,
+                    message: "🔥🔥😍😍",
+                    from: { id: "fb_u_fan", name: "Priya Kapoor" },
+                    created_time: Math.floor(Date.now() / 1000),
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        const fbSig =
+          "sha256=" +
+          createHmac("sha256", process.env.META_APP_SECRET!).update(fbPayload).digest("hex");
+        const fbHookRes = await metaWebhookPOST(
+          makeAuthedRequest("/api/support/meta/webhook", {
+            method: "POST",
+            rawBody: fbPayload,
+            headers: { "x-hub-signature-256": fbSig },
+          }),
+        );
+        assert.equal(fbHookRes.status, 200);
+        const fbHookJson = (await fbHookRes.json()) as {
+          ok: boolean;
+          processed: number;
+          commentsProcessed: number;
+          commentModeration?: { processed: number; likedOnly: number };
+        };
+        assert.equal(fbHookJson.processed, 0);
+        assert.equal(fbHookJson.commentsProcessed, 1);
+        assert.equal(fbHookJson.commentModeration?.likedOnly, 1);
+        createdCommentIds.push(`fb_cmt:${fbExtCommentId}`);
+        createdPostIds.push(`fb_post:${fbExtPostId}`);
+
+        // Verify ZERO rows were added to support_tickets!
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          const row = await db
+            .prepare("SELECT COUNT(*)::int AS cnt FROM support_tickets")
+            .first<{ cnt: number }>();
+          assert.equal(Number(row?.cnt || 0), ticketsBefore);
+        });
+
+        // 3. Simulate FB Flash Sale + playful 💸😭 (post-referenced positive, NOT auto-hidden!)
+        const simSaleRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: managerCookie,
+            body: {
+              action: "social_comment_simulate",
+              platform: "facebook",
+              postMediaType: "POST",
+              postCaption: "Festive Flash Sale is LIVE! Flat 25% OFF on Satmi skincare combos tonight.",
+              authorName: "Riya Sharma",
+              commentText: "💸😭",
+              autoAnalyze: true,
+            },
+          }),
+        );
+        assert.equal(simSaleRes.status, 200);
+        const simSaleJson = (await simSaleRes.json()) as {
+          ok: boolean;
+          comment: {
+            id: string;
+            postId: string;
+            sentiment: string;
+            emojiOnly: boolean;
+            emojiIntentAnalysis: string;
+            isHidden: boolean;
+            aiReplyDraft: string;
+          };
+        };
+        assert.equal(simSaleJson.comment.sentiment, "positive");
+        assert.equal(simSaleJson.comment.emojiOnly, true);
+        assert.equal(simSaleJson.comment.isHidden, false);
+        assert.ok(simSaleJson.comment.emojiIntentAnalysis.length > 15);
+        assert.ok(simSaleJson.comment.aiReplyDraft.length > 10);
+        createdCommentIds.push(simSaleJson.comment.id);
+        if (simSaleJson.comment.postId) createdPostIds.push(simSaleJson.comment.postId);
+
+        // 4. Filter GET ?mode=social_comments by platform & harmfulOnly
+        const igOnlyRes = await supportGET(
+          makeAuthedRequest("/api/support?mode=social_comments&platform=instagram&harmfulOnly=1", {
+            cookie: agentCookie,
+          }),
+        );
+        assert.equal(igOnlyRes.status, 200);
+        const igOnlyJson = (await igOnlyRes.json()) as {
+          ok: boolean;
+          comments: Array<{ id: string; platform: string; isHidden: boolean; moderationStatus: string }>;
+        };
+        const abusiveItem = igOnlyJson.comments.find((c) => c.id === `ig_cmt:${igExtCommentId}`);
+        assert.ok(abusiveItem);
+        assert.equal(abusiveItem.platform, "instagram");
+        assert.equal(abusiveItem.isHidden, true);
+        assert.equal(abusiveItem.moderationStatus, "auto_hidden");
+        assert.ok(igOnlyJson.comments.every((c) => c.platform === "instagram"));
+
+        // 5. Manual reply, unhide, and RBAC checks
+        const replyRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: agentCookie,
+            body: {
+              action: "social_comment_reply",
+              commentId: simSaleJson.comment.id,
+              replyText: "So excited for you to grab the sale! Shop via our bio link 💛",
+              alsoLike: true,
+            },
+          }),
+        );
+        assert.equal(replyRes.status, 200);
+        const replyJson = (await replyRes.json()) as {
+          ok: boolean;
+          comment: { moderationStatus: string; replyStatus: string; isLiked: boolean };
+        };
+        assert.equal(replyJson.comment.moderationStatus, "replied");
+        assert.equal(replyJson.comment.replyStatus, "sent");
+        assert.equal(replyJson.comment.isLiked, true);
+
+        const unhideRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: managerCookie,
+            body: {
+              action: "social_comment_hide",
+              commentId: `ig_cmt:${igExtCommentId}`,
+              hide: false,
+            },
+          }),
+        );
+        assert.equal(unhideRes.status, 200);
+        const unhideJson = (await unhideRes.json()) as {
+          ok: boolean;
+          comment: { isHidden: boolean; moderationStatus: string };
+        };
+        assert.equal(unhideJson.comment.isHidden, false);
+        assert.equal(unhideJson.comment.moderationStatus, "unhidden");
+
+        // RBAC: agent cannot update moderation settings or run simulator; viewer gets 403 on list
+        const agentSettingsRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: agentCookie,
+            body: { action: "social_comment_settings_update", autoHideSensitivity: "strict" },
+          }),
+        );
+        assert.equal(agentSettingsRes.status, 403);
+
+        const viewerListRes = await supportGET(
+          makeAuthedRequest("/api/support?mode=social_comments", { cookie: viewerCookie }),
+        );
+        assert.equal(viewerListRes.status, 403);
+
+        // 6. Strict Approval Mode lock: even when comment auto_reply_enabled=TRUE,
+        // if dashboard Approval Mode is ON, AI MUST NOT auto-send — it must stage draft_ready
+        // for human Approve & Send, Redraft, or Decline!
+        let prevApprovalMode = true;
+        let prevAutoReply = false;
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          const aiRow = await db
+            .prepare("SELECT approval_mode_enabled FROM support_ai_settings WHERE id = 'default'")
+            .first<{ approval_mode_enabled?: boolean }>();
+          prevApprovalMode = aiRow?.approval_mode_enabled !== false;
+          const scRow = await db
+            .prepare("SELECT auto_reply_enabled FROM support_social_comment_settings WHERE id = 'default'")
+            .first<{ auto_reply_enabled?: boolean }>();
+          prevAutoReply = scRow?.auto_reply_enabled === true;
+          await db
+            .prepare("UPDATE support_ai_settings SET approval_mode_enabled = TRUE WHERE id = 'default'")
+            .run();
+          await db
+            .prepare("UPDATE support_social_comment_settings SET auto_reply_enabled = TRUE WHERE id = 'default'")
+            .run();
+        });
+
+        try {
+          const approvalSimRes = await supportPOST(
+            makeAuthedRequest("/api/support", {
+              method: "POST",
+              cookie: managerCookie,
+              body: {
+                action: "social_comment_simulate",
+                platform: "instagram",
+                postCaption: "Satmi Daily Barrier Moisturizer — fragrance-free hydration!",
+                authorUsername: "@curious_buyer",
+                commentText: "Price please? Is this good for dry skin?",
+                autoAnalyze: true,
+              },
+            }),
+          );
+          assert.equal(approvalSimRes.status, 200);
+          const approvalSimJson = (await approvalSimRes.json()) as {
+            ok: boolean;
+            comment: {
+              id: string;
+              postId: string;
+              moderationStatus: string;
+              replyStatus: string;
+              replyText: string;
+              aiReplyDraft: string;
+            };
+          };
+          createdCommentIds.push(approvalSimJson.comment.id);
+          if (approvalSimJson.comment.postId) createdPostIds.push(approvalSimJson.comment.postId);
+
+          // MUST NOT auto-send in Approval Mode!
+          assert.equal(approvalSimJson.comment.moderationStatus, "draft_ready");
+          assert.equal(approvalSimJson.comment.replyStatus, "draft");
+          assert.equal(approvalSimJson.comment.replyText, "");
+          assert.ok(approvalSimJson.comment.aiReplyDraft.length > 10);
+
+          // Redraft with human guidance — still MUST stay draft_ready (never auto-sent)
+          const redraftRes = await supportPOST(
+            makeAuthedRequest("/api/support", {
+              method: "POST",
+              cookie: managerCookie,
+              body: {
+                action: "social_comment_redraft",
+                commentId: approvalSimJson.comment.id,
+                declineReason: "Mention free shipping over Rs 999",
+                instruction: "Yes, it is ideal for dry skin and ships free on orders above Rs 999! Check the link in bio.",
+              },
+            }),
+          );
+          assert.equal(redraftRes.status, 200);
+          const redraftJson = (await redraftRes.json()) as {
+            ok: boolean;
+            replyDraft: string;
+            comment: { moderationStatus: string; replyStatus: string; replyText: string };
+          };
+          assert.match(redraftJson.replyDraft, /999/);
+          assert.equal(redraftJson.comment.moderationStatus, "draft_ready");
+          assert.equal(redraftJson.comment.replyStatus, "draft");
+          assert.equal(redraftJson.comment.replyText, "");
+
+          // Decline & Discard — clears draft and sends NOTHING publicly!
+          const declineDiscardRes = await supportPOST(
+            makeAuthedRequest("/api/support", {
+              method: "POST",
+              cookie: managerCookie,
+              body: {
+                action: "social_comment_decline",
+                commentId: approvalSimJson.comment.id,
+                declineReason: "Prefer not to reply publicly to this one",
+              },
+            }),
+          );
+          assert.equal(declineDiscardRes.status, 200);
+          const declineDiscardJson = (await declineDiscardRes.json()) as {
+            ok: boolean;
+            outcome: string;
+            comment: {
+              moderationStatus: string;
+              replyStatus: string;
+              replyText: string;
+              aiReplyDraft: string;
+            };
+          };
+          assert.equal(declineDiscardJson.outcome, "discarded_ignored");
+          assert.equal(declineDiscardJson.comment.moderationStatus, "ignored");
+          assert.equal(declineDiscardJson.comment.replyStatus, "none");
+          assert.equal(declineDiscardJson.comment.replyText, "");
+          assert.equal(declineDiscardJson.comment.aiReplyDraft, "");
+        } finally {
+          await withRequestDatabase(async () => {
+            const db = await operationsDb();
+            await db
+              .prepare("UPDATE support_ai_settings SET approval_mode_enabled = ? WHERE id = 'default'")
+              .bind(prevApprovalMode)
+              .run();
+            await db
+              .prepare("UPDATE support_social_comment_settings SET auto_reply_enabled = ? WHERE id = 'default'")
+              .bind(prevAutoReply)
+              .run();
+          });
+        }
+      } finally {
+        if (prevGeminiKey !== undefined) process.env.GEMINI_API_KEY = prevGeminiKey;
+        if (prevAnthropicKey !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
+        if (prevDryRun !== undefined) process.env.SUPPORT_TEST_DRY_RUN = prevDryRun;
+        else delete process.env.SUPPORT_TEST_DRY_RUN;
+        await withRequestDatabase(async () => {
+          const db = await operationsDb();
+          for (const cid of createdCommentIds) {
+            await db.prepare("DELETE FROM support_social_comments WHERE id = ?").bind(cid).run();
+          }
+          for (const pid of createdPostIds) {
+            await db.prepare("DELETE FROM support_social_posts WHERE id = ?").bind(pid).run();
+          }
+        });
+      }
+    });
   } finally {
     // Clean up all Layer 3 test fixtures
     await withRequestDatabase(async () => {

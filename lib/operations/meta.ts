@@ -5,6 +5,7 @@ import { operationsDb } from "./schema";
 import { assignWaitingTickets, mailbox, supportEvent } from "./support";
 import { checkAiLiveOutboundGate } from "./ai-gate";
 import { computeSlaDueAt } from "./sla";
+import { extractEmojisFromText } from "./social-comment-utils";
 
 const GRAPH_BASE = "https://graph.facebook.com/v21.0";
 const IG_GRAPH_BASE = "https://graph.instagram.com/v21.0";
@@ -411,14 +412,24 @@ export async function connectMetaToken(
   }
 
   try {
-    await fetch(
-      `${GRAPH_BASE}/${encodeURIComponent(pageInfo.id)}/subscribed_apps?subscribed_fields=messages`,
+    const subRes = await fetch(
+      `${GRAPH_BASE}/${encodeURIComponent(pageInfo.id)}/subscribed_apps?subscribed_fields=messages,feed`,
       {
         method: "POST",
         headers: { Authorization: `Bearer ${pageAccessToken}` },
         signal: AbortSignal.timeout(10000),
       }
     );
+    if (!subRes.ok) {
+      await fetch(
+        `${GRAPH_BASE}/${encodeURIComponent(pageInfo.id)}/subscribed_apps?subscribed_fields=messages`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${pageAccessToken}` },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+    }
   } catch {
     // Non-fatal if pages_manage_metadata is absent
   }
@@ -1353,12 +1364,29 @@ export function verifyMetaSignature(rawBody: string, signatureHeader: string | n
 }
 
 /**
- * Ingests real-time webhook events from Meta Messenger & Instagram Direct.
+ * Structured social comment event parsed from a Meta webhook payload
+ * (Instagram `comments` field or Facebook Page `feed` comment field).
  */
-export async function ingestMetaWebhook(payload: {
+export type ParsedMetaWebhookCommentEvent = {
+  platform: "instagram" | "facebook";
+  verb: "add" | "edited" | "hide" | "unhide" | "remove";
+  externalCommentId: string;
+  externalPostId: string;
+  parentCommentId: string;
+  authorId: string;
+  authorName: string;
+  authorUsername: string;
+  text: string;
+  commentedAt: string;
+  pageOrIgId: string;
+  mediaProductType?: string;
+};
+
+export type MetaWebhookPayload = {
   object?: string;
   entry?: Array<{
     id?: string;
+    time?: number;
     messaging?: Array<{
       sender?: { id?: string };
       recipient?: { id?: string };
@@ -1370,25 +1398,750 @@ export async function ingestMetaWebhook(payload: {
         attachments?: Array<{ type?: string; payload?: { url?: string } }>;
       };
     }>;
+    changes?: Array<{
+      field?: string;
+      value?: Record<string, unknown>;
+    }>;
   }>;
-}) {
+};
+
+/**
+ * Pure parser for Instagram and Facebook comment webhooks (`entry[].changes[]`).
+ * Kept completely separate from DM `messaging` events so comments never mix into DM tickets.
+ */
+export function parseMetaWebhookComments(
+  payload: MetaWebhookPayload
+): ParsedMetaWebhookCommentEvent[] {
+  const events: ParsedMetaWebhookCommentEvent[] = [];
+  const obj = String(payload?.object || "").toLowerCase();
+  if (obj !== "instagram" && obj !== "page") return events;
+
+  for (const entry of payload.entry || []) {
+    const pageOrIgId = String(entry.id || "");
+    for (const change of entry.changes || []) {
+      const field = String(change.field || "").toLowerCase();
+      const val = (change.value || {}) as Record<string, unknown>;
+
+      // Instagram comment webhook: object === "instagram", field === "comments"
+      if (obj === "instagram" && field === "comments") {
+        const commentId = String(val.id || "").trim();
+        if (!commentId) continue;
+        const from = (val.from || {}) as { id?: string; username?: string; name?: string };
+        const media = (val.media || {}) as { id?: string; media_product_type?: string };
+        const authorUsername = from.username
+          ? `@${String(from.username).replace(/^@/, "")}`
+          : "";
+        const tsNum = Number(val.timestamp || entry.time || 0);
+        const commentedAt =
+          tsNum > 0
+            ? new Date(tsNum < 1e12 ? tsNum * 1000 : tsNum).toISOString()
+            : new Date().toISOString();
+
+        events.push({
+          platform: "instagram",
+          verb: "add",
+          externalCommentId: commentId,
+          externalPostId: String(media.id || val.media_id || "").trim(),
+          parentCommentId: String(val.parent_id || "").trim(),
+          authorId: String(from.id || "").trim(),
+          authorName: String(from.name || from.username || authorUsername || "Instagram User"),
+          authorUsername: authorUsername || String(from.name || ""),
+          text: String(val.text || "").trim(),
+          commentedAt,
+          pageOrIgId,
+          mediaProductType: media.media_product_type ? String(media.media_product_type) : undefined,
+        });
+      }
+
+      // Facebook Page feed comment webhook: object === "page", field === "feed", item === "comment"
+      if (obj === "page" && field === "feed" && String(val.item || "").toLowerCase() === "comment") {
+        const commentId = String(val.comment_id || val.id || "").trim();
+        if (!commentId) continue;
+        const verbRaw = String(val.verb || "add").toLowerCase();
+        const verb: ParsedMetaWebhookCommentEvent["verb"] =
+          verbRaw === "edited"
+            ? "edited"
+            : verbRaw === "hide"
+              ? "hide"
+              : verbRaw === "unhide"
+                ? "unhide"
+                : verbRaw === "remove" || verbRaw === "delete"
+                  ? "remove"
+                  : "add";
+        const from = (val.from || {}) as { id?: string; name?: string };
+        const tsNum = Number(val.created_time || entry.time || 0);
+        const commentedAt =
+          tsNum > 0
+            ? new Date(tsNum < 1e12 ? tsNum * 1000 : tsNum).toISOString()
+            : new Date().toISOString();
+        const postId = String(val.post_id || "").trim();
+        const rawParentId = String(val.parent_id || "").trim();
+        // On FB webhooks, parent_id equals post_id for top-level comments; only treat as parent comment if different
+        const parentCommentId = rawParentId && rawParentId !== postId ? rawParentId : "";
+
+        events.push({
+          platform: "facebook",
+          verb,
+          externalCommentId: commentId,
+          externalPostId: postId,
+          parentCommentId,
+          authorId: String(from.id || "").trim(),
+          authorName: String(from.name || "Facebook User"),
+          authorUsername: String(from.name || ""),
+          text: String(val.message || "").trim(),
+          commentedAt,
+          pageOrIgId,
+        });
+      }
+    }
+  }
+
+  return events;
+}
+
+export function isDryRunSocialCommentId(externalCommentId: string): boolean {
+  return (
+    process.env.SUPPORT_TEST_DRY_RUN === "true" ||
+    /^(?:sim_|test_|e2e_|demo_|fixture_)/i.test(String(externalCommentId || "").trim())
+  );
+}
+
+async function getSocialAccountCredentials(platform: "instagram" | "facebook") {
+  const db = await operationsDb();
+  const row = await db
+    .prepare("SELECT * FROM support_social_accounts WHERE channel = ? AND encrypted_access_token <> ''")
+    .bind(platform)
+    .first<Record<string, unknown>>();
+  if (!row) return null;
+  const accessToken = decryptToken(String(row.encrypted_access_token));
+  const pageId = String(row.page_id || row.account_id || "");
+  const accountId = String(row.account_id || pageId);
+  const isIgLogin = platform === "instagram" && pageId === "ig_login";
+  return {
+    platform,
+    accountId,
+    pageId,
+    accountName: String(row.account_name || platform),
+    username: String(row.username || ""),
+    accessToken,
+    isIgLogin,
+    baseUrl: isIgLogin ? IG_GRAPH_BASE : GRAPH_BASE,
+  };
+}
+
+export async function fetchMetaPostContext(
+  platform: "instagram" | "facebook",
+  externalPostId: string
+): Promise<{
+  caption: string;
+  mediaType: string;
+  mediaUrl: string;
+  permalink: string;
+  postedAt: string | null;
+} | null> {
+  if (!externalPostId || isDryRunSocialCommentId(externalPostId)) return null;
+  const creds = await getSocialAccountCredentials(platform).catch(() => null);
+  if (!creds) return null;
+
+  try {
+    if (platform === "instagram") {
+      const data = await graphGet<{
+        caption?: string;
+        media_type?: string;
+        media_url?: string;
+        thumbnail_url?: string;
+        permalink?: string;
+        timestamp?: string;
+      }>(
+        `/${encodeURIComponent(externalPostId)}?fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp`,
+        creds.accessToken,
+        creds.baseUrl,
+        15000
+      );
+      return {
+        caption: String(data.caption || "").trim(),
+        mediaType: String(data.media_type || ""),
+        mediaUrl: String(data.thumbnail_url || data.media_url || ""),
+        permalink: String(data.permalink || ""),
+        postedAt: data.timestamp ? new Date(data.timestamp).toISOString() : null,
+      };
+    }
+
+    const data = await graphGet<{
+      message?: string;
+      story?: string;
+      permalink_url?: string;
+      full_picture?: string;
+      created_time?: string;
+      attachments?: { data?: Array<{ media_type?: string; description?: string; title?: string }> };
+    }>(
+      `/${encodeURIComponent(externalPostId)}?fields=id,message,story,permalink_url,full_picture,created_time,attachments{media_type,title,description}`,
+      creds.accessToken,
+      GRAPH_BASE,
+      15000
+    );
+    const att = data.attachments?.data?.[0];
+    const caption = [data.message, data.story, att?.title, att?.description]
+      .map((s) => String(s || "").trim())
+      .filter(Boolean)
+      .join(" — ");
+    return {
+      caption,
+      mediaType: String(att?.media_type || "POST").toUpperCase(),
+      mediaUrl: String(data.full_picture || ""),
+      permalink: String(data.permalink_url || ""),
+      postedAt: data.created_time ? new Date(data.created_time).toISOString() : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Hides or unhides a public comment on Instagram or Facebook via Meta Graph API.
+ */
+export async function hideMetaComment(
+  platform: "instagram" | "facebook",
+  externalCommentId: string,
+  hide = true
+): Promise<{ ok: boolean; dryRun?: boolean; error?: string }> {
+  if (!externalCommentId) {
+    return { ok: false, error: "Missing external comment ID" };
+  }
+  if (isDryRunSocialCommentId(externalCommentId)) {
+    return { ok: true, dryRun: true };
+  }
+
+  const creds = await getSocialAccountCredentials(platform);
+  if (!creds) {
+    return {
+      ok: false,
+      error: `${platform === "instagram" ? "Instagram" : "Facebook"} account is not connected in Settings.`,
+    };
+  }
+
+  try {
+    const endpoint = `${creds.baseUrl}/${encodeURIComponent(externalCommentId)}`;
+    const body = platform === "instagram" ? { hide } : { is_hidden: hide };
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${creds.accessToken}`,
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      error?: { message?: string };
+    };
+    if (!res.ok || data.error) {
+      return {
+        ok: false,
+        error: redactMetaError(
+          data.error?.message || `Meta comment ${hide ? "hide" : "unhide"} failed (${res.status})`
+        ),
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: redactMetaError(err instanceof Error ? err.message : "Meta hide request failed"),
+    };
+  }
+}
+
+/**
+ * Posts a public reply to an Instagram or Facebook comment via Meta Graph API.
+ */
+export async function replyToMetaComment(
+  platform: "instagram" | "facebook",
+  externalCommentId: string,
+  message: string
+): Promise<{ ok: boolean; replyExternalId?: string; dryRun?: boolean; error?: string }> {
+  const cleanMsg = String(message || "").trim();
+  if (!externalCommentId || !cleanMsg) {
+    return { ok: false, error: "Comment ID and reply text are required" };
+  }
+  if (isDryRunSocialCommentId(externalCommentId)) {
+    return { ok: true, dryRun: true, replyExternalId: `sim_reply_${randomUUID().slice(0, 8)}` };
+  }
+
+  const creds = await getSocialAccountCredentials(platform);
+  if (!creds) {
+    return {
+      ok: false,
+      error: `${platform === "instagram" ? "Instagram" : "Facebook"} account is not connected in Settings.`,
+    };
+  }
+
+  try {
+    const edge = platform === "instagram" ? "replies" : "comments";
+    const endpoint = `${creds.baseUrl}/${encodeURIComponent(externalCommentId)}/${edge}`;
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${creds.accessToken}`,
+      },
+      body: JSON.stringify({ message: cleanMsg }),
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      id?: string;
+      error?: { message?: string };
+    };
+    if (!res.ok || data.error) {
+      return {
+        ok: false,
+        error: redactMetaError(data.error?.message || `Meta comment reply failed (${res.status})`),
+      };
+    }
+    return { ok: true, replyExternalId: String(data.id || "") };
+  } catch (err) {
+    return {
+      ok: false,
+      error: redactMetaError(err instanceof Error ? err.message : "Meta reply request failed"),
+    };
+  }
+}
+
+/**
+ * Likes a Facebook comment via Graph API (`POST /{comment_id}/likes`).
+ * Note: Meta's Instagram Graph API does not currently expose a public comment-like endpoint;
+ * on live Instagram comments this returns `{ ok: true, status: "not_supported_by_ig_api" }` cleanly.
+ */
+export async function likeMetaComment(
+  platform: "instagram" | "facebook",
+  externalCommentId: string
+): Promise<{
+  ok: boolean;
+  status: "liked" | "not_supported_by_ig_api" | "failed";
+  dryRun?: boolean;
+  error?: string;
+}> {
+  if (!externalCommentId) {
+    return { ok: false, status: "failed", error: "Missing comment ID" };
+  }
+  if (isDryRunSocialCommentId(externalCommentId)) {
+    return { ok: true, status: "liked", dryRun: true };
+  }
+
+  if (platform === "instagram") {
+    return {
+      ok: true,
+      status: "not_supported_by_ig_api",
+      error:
+        "Meta's Instagram Graph API does not allow liking IG comments programmatically; marked acknowledged in dashboard.",
+    };
+  }
+
+  const creds = await getSocialAccountCredentials("facebook");
+  if (!creds) {
+    return {
+      ok: false,
+      status: "failed",
+      error: "Facebook account is not connected in Settings.",
+    };
+  }
+
+  try {
+    const endpoint = `${GRAPH_BASE}/${encodeURIComponent(externalCommentId)}/likes`;
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${creds.accessToken}` },
+      signal: AbortSignal.timeout(15000),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      error?: { message?: string };
+    };
+    if (!res.ok || data.error) {
+      return {
+        ok: false,
+        status: "failed",
+        error: redactMetaError(data.error?.message || `Facebook comment like failed (${res.status})`),
+      };
+    }
+    return { ok: true, status: "liked" };
+  } catch (err) {
+    return {
+      ok: false,
+      status: "failed",
+      error: redactMetaError(err instanceof Error ? err.message : "Facebook like request failed"),
+    };
+  }
+}
+
+type GraphIgComment = {
+  id: string;
+  text?: string;
+  username?: string;
+  from?: { id?: string; username?: string };
+  timestamp?: string;
+  hidden?: boolean;
+  replies?: {
+    data?: Array<{
+      id: string;
+      text?: string;
+      username?: string;
+      from?: { id?: string; username?: string };
+      timestamp?: string;
+      hidden?: boolean;
+    }>;
+  };
+};
+
+type GraphFbComment = {
+  id: string;
+  message?: string;
+  from?: { id?: string; name?: string };
+  created_time?: string;
+  is_hidden?: boolean;
+  user_likes?: boolean;
+  comments?: {
+    data?: Array<{
+      id: string;
+      message?: string;
+      from?: { id?: string; name?: string };
+      created_time?: string;
+      is_hidden?: boolean;
+      user_likes?: boolean;
+    }>;
+  };
+};
+
+/**
+ * Syncs Instagram media comments and Facebook Page post comments from the last `lookbackDays`
+ * directly into the separated `support_social_posts` and `support_social_comments` tables
+ * (never touching `support_tickets`).
+ */
+export async function syncMetaSocialComments(lookbackDays = SYNC_LOOKBACK_DAYS): Promise<{
+  ok: boolean;
+  postsSynced: number;
+  imported: number;
+  newCommentIds: string[];
+  channels: Record<string, { posts: number; imported: number; error: string }>;
+}> {
+  const db = await operationsDb();
+  let accounts = await db
+    .prepare("SELECT * FROM support_social_accounts WHERE encrypted_access_token <> ''")
+    .all<Record<string, unknown>>();
+
+  if (!accounts.results.length && getConfiguredMetaSystemToken()) {
+    await ensureMetaSystemConnection("system").catch(() => null);
+    accounts = await db
+      .prepare("SELECT * FROM support_social_accounts WHERE encrypted_access_token <> ''")
+      .all<Record<string, unknown>>();
+  }
+
+  const cutoffMs = Date.now() - Math.max(1, lookbackDays) * 86400_000;
+  let postsSynced = 0;
+  let imported = 0;
+  const newCommentIds: string[] = [];
+  const channels: Record<string, { posts: number; imported: number; error: string }> = {};
+
+  for (const account of accounts.results) {
+    const platform = String(account.channel) as "facebook" | "instagram";
+    const pageId = String(account.page_id || account.account_id || "");
+    const selfAccountId = String(account.account_id || pageId);
+    const selfUsername = String(account.username || "").replace(/^@/, "").toLowerCase();
+    if (!pageId) continue;
+
+    let channelPosts = 0;
+    let channelImported = 0;
+
+    try {
+      const accessToken = decryptToken(String(account.encrypted_access_token));
+      const isIgLogin = platform === "instagram" && pageId === "ig_login";
+      const base = isIgLogin ? IG_GRAPH_BASE : GRAPH_BASE;
+
+      if (platform === "instagram") {
+        const mediaOwner = isIgLogin ? "me" : encodeURIComponent(selfAccountId);
+        if (!isIgLogin && !selfAccountId) {
+          channels[platform] = {
+            posts: 0,
+            imported: 0,
+            error: "Instagram Business Account ID is not linked yet.",
+          };
+          continue;
+        }
+        const mediaRes = await graphGet<{
+          data?: Array<{
+            id: string;
+            caption?: string;
+            media_type?: string;
+            media_url?: string;
+            thumbnail_url?: string;
+            permalink?: string;
+            timestamp?: string;
+            comments?: { data?: GraphIgComment[] };
+          }>;
+        }>(
+          `/${mediaOwner}/media?limit=25&fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,comments.limit(50){id,text,username,from,timestamp,hidden,replies.limit(20){id,text,username,from,timestamp,hidden}}`,
+          accessToken,
+          base,
+          25000
+        );
+
+        for (const media of mediaRes.data || []) {
+          if (!media.id) continue;
+          const postDbId = `ig_post:${media.id}`;
+          const postedAt = media.timestamp ? new Date(media.timestamp).toISOString() : null;
+
+          await db
+            .prepare(
+              `INSERT INTO support_social_posts (
+                 id, platform, external_post_id, caption, media_type, media_url, permalink, posted_at, updated_at
+               ) VALUES (?, 'instagram', ?, ?, ?, ?, ?, ?::timestamptz, NOW())
+               ON CONFLICT (platform, external_post_id) DO UPDATE SET
+                 caption = COALESCE(NULLIF(EXCLUDED.caption, ''), support_social_posts.caption),
+                 media_type = COALESCE(NULLIF(EXCLUDED.media_type, ''), support_social_posts.media_type),
+                 media_url = COALESCE(NULLIF(EXCLUDED.media_url, ''), support_social_posts.media_url),
+                 permalink = COALESCE(NULLIF(EXCLUDED.permalink, ''), support_social_posts.permalink),
+                 posted_at = COALESCE(EXCLUDED.posted_at, support_social_posts.posted_at),
+                 updated_at = NOW()`
+            )
+            .bind(
+              postDbId,
+              media.id,
+              String(media.caption || "").trim(),
+              String(media.media_type || ""),
+              String(media.thumbnail_url || media.media_url || ""),
+              String(media.permalink || ""),
+              postedAt
+            )
+            .run();
+          channelPosts++;
+          postsSynced++;
+
+          const flatComments: Array<{ item: GraphIgComment; parentId: string }> = [];
+          for (const c of media.comments?.data || []) {
+            flatComments.push({ item: c, parentId: "" });
+            for (const rep of c.replies?.data || []) {
+              flatComments.push({ item: rep, parentId: c.id });
+            }
+          }
+
+          for (const { item: c, parentId } of flatComments) {
+            if (!c.id) continue;
+            const ts = c.timestamp ? Date.parse(c.timestamp) : Date.now();
+            if (ts && ts < cutoffMs) continue;
+            const rawUser = String(c.username || c.from?.username || "").replace(/^@/, "");
+            const authorId = String(c.from?.id || "");
+            const isFromPage =
+              (Boolean(authorId) && (authorId === selfAccountId || authorId === pageId)) ||
+              (Boolean(rawUser) && Boolean(selfUsername) && rawUser.toLowerCase() === selfUsername);
+            const commentDbId = `ig_cmt:${c.id}`;
+            const commentedAt = c.timestamp ? new Date(c.timestamp).toISOString() : new Date().toISOString();
+
+            const existing = await db
+              .prepare("SELECT id FROM support_social_comments WHERE platform='instagram' AND external_comment_id=?")
+              .bind(c.id)
+              .first<{ id: string }>();
+
+            if (!existing) {
+              const commentText = String(c.text || "").trim();
+              const emojiMeta = extractEmojisFromText(commentText);
+              await db
+                .prepare(
+                  `INSERT INTO support_social_comments (
+                     id, platform, external_comment_id, post_id, external_post_id, parent_comment_id,
+                     author_id, author_name, author_username, is_from_page, comment_text,
+                     has_emojis, emoji_only, emojis_extracted,
+                     is_hidden, moderation_status, commented_at, updated_at
+                   ) VALUES (?, 'instagram', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?::timestamptz, NOW())
+                   ON CONFLICT (platform, external_comment_id) DO NOTHING`
+                )
+                .bind(
+                  commentDbId,
+                  c.id,
+                  postDbId,
+                  media.id,
+                  parentId,
+                  authorId,
+                  rawUser ? `@${rawUser}` : "Instagram User",
+                  rawUser ? `@${rawUser}` : "",
+                  isFromPage,
+                  commentText,
+                  emojiMeta.hasEmojis,
+                  emojiMeta.emojiOnly,
+                  JSON.stringify(emojiMeta.emojis),
+                  Boolean(c.hidden),
+                  isFromPage ? "ignored" : c.hidden ? "hidden_manual" : "pending",
+                  commentedAt
+                )
+                .run();
+              channelImported++;
+              imported++;
+              if (!isFromPage) newCommentIds.push(commentDbId);
+            }
+          }
+        }
+      } else {
+        const postsRes = await graphGet<{
+          data?: Array<{
+            id: string;
+            message?: string;
+            story?: string;
+            permalink_url?: string;
+            full_picture?: string;
+            created_time?: string;
+            comments?: { data?: GraphFbComment[] };
+          }>;
+        }>(
+          `/${encodeURIComponent(pageId)}/posts?limit=25&fields=id,message,story,permalink_url,full_picture,created_time,comments.limit(50){id,message,from,created_time,is_hidden,user_likes,comments.limit(20){id,message,from,created_time,is_hidden,user_likes}}`,
+          accessToken,
+          GRAPH_BASE,
+          25000
+        );
+
+        for (const post of postsRes.data || []) {
+          if (!post.id) continue;
+          const postDbId = `fb_post:${post.id}`;
+          const postedAt = post.created_time ? new Date(post.created_time).toISOString() : null;
+          const caption = [post.message, post.story]
+            .map((s) => String(s || "").trim())
+            .filter(Boolean)
+            .join(" — ");
+
+          await db
+            .prepare(
+              `INSERT INTO support_social_posts (
+                 id, platform, external_post_id, caption, media_type, media_url, permalink, posted_at, updated_at
+               ) VALUES (?, 'facebook', ?, ?, 'POST', ?, ?, ?::timestamptz, NOW())
+               ON CONFLICT (platform, external_post_id) DO UPDATE SET
+                 caption = COALESCE(NULLIF(EXCLUDED.caption, ''), support_social_posts.caption),
+                 media_url = COALESCE(NULLIF(EXCLUDED.media_url, ''), support_social_posts.media_url),
+                 permalink = COALESCE(NULLIF(EXCLUDED.permalink, ''), support_social_posts.permalink),
+                 posted_at = COALESCE(EXCLUDED.posted_at, support_social_posts.posted_at),
+                 updated_at = NOW()`
+            )
+            .bind(
+              postDbId,
+              post.id,
+              caption,
+              String(post.full_picture || ""),
+              String(post.permalink_url || ""),
+              postedAt
+            )
+            .run();
+          channelPosts++;
+          postsSynced++;
+
+          const flatComments: Array<{ item: GraphFbComment; parentId: string }> = [];
+          for (const c of post.comments?.data || []) {
+            flatComments.push({ item: c, parentId: "" });
+            for (const rep of c.comments?.data || []) {
+              flatComments.push({ item: rep, parentId: c.id });
+            }
+          }
+
+          for (const { item: c, parentId } of flatComments) {
+            if (!c.id) continue;
+            const ts = c.created_time ? Date.parse(c.created_time) : Date.now();
+            if (ts && ts < cutoffMs) continue;
+            const authorId = String(c.from?.id || "");
+            const authorName = String(c.from?.name || "Facebook User");
+            const isFromPage = Boolean(authorId) && (authorId === pageId || authorId === selfAccountId);
+            const commentDbId = `fb_cmt:${c.id}`;
+            const commentedAt = c.created_time
+              ? new Date(c.created_time).toISOString()
+              : new Date().toISOString();
+
+            const existing = await db
+              .prepare("SELECT id FROM support_social_comments WHERE platform='facebook' AND external_comment_id=?")
+              .bind(c.id)
+              .first<{ id: string }>();
+
+            if (!existing) {
+              const commentText = String(c.message || "").trim();
+              const emojiMeta = extractEmojisFromText(commentText);
+              await db
+                .prepare(
+                  `INSERT INTO support_social_comments (
+                     id, platform, external_comment_id, post_id, external_post_id, parent_comment_id,
+                     author_id, author_name, author_username, is_from_page, comment_text,
+                     has_emojis, emoji_only, emojis_extracted,
+                     is_hidden, is_liked, like_status, moderation_status, commented_at, updated_at
+                   ) VALUES (?, 'facebook', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?::timestamptz, NOW())
+                   ON CONFLICT (platform, external_comment_id) DO NOTHING`
+                )
+                .bind(
+                  commentDbId,
+                  c.id,
+                  postDbId,
+                  post.id,
+                  parentId,
+                  authorId,
+                  authorName,
+                  authorName,
+                  isFromPage,
+                  commentText,
+                  emojiMeta.hasEmojis,
+                  emojiMeta.emojiOnly,
+                  JSON.stringify(emojiMeta.emojis),
+                  Boolean(c.is_hidden),
+                  Boolean(c.user_likes),
+                  c.user_likes ? "liked" : "none",
+                  isFromPage ? "ignored" : c.is_hidden ? "hidden_manual" : "pending",
+                  commentedAt
+                )
+                .run();
+              channelImported++;
+              imported++;
+              if (!isFromPage) newCommentIds.push(commentDbId);
+            }
+          }
+        }
+      }
+
+      channels[platform] = { posts: channelPosts, imported: channelImported, error: "" };
+    } catch (e) {
+      channels[platform] = {
+        posts: channelPosts,
+        imported: channelImported,
+        error: redactMetaError(e instanceof Error ? e.message : "Comment sync failed"),
+      };
+    }
+  }
+
+  return { ok: true, postsSynced, imported, newCommentIds, channels };
+}
+
+/**
+ * Ingests real-time webhook events from Meta Messenger & Instagram Direct DMs
+ * AND separately routes Instagram/Facebook post comments into `support_social_comments`.
+ */
+export async function ingestMetaWebhook(payload: MetaWebhookPayload) {
   const channel: "instagram" | "facebook" | null =
     payload.object === "instagram"
       ? "instagram"
       : payload.object === "page"
         ? "facebook"
         : null;
-  if (!channel) return { processed: 0, ticketIds: [] as string[] };
+  if (!channel) {
+    return {
+      processed: 0,
+      ticketIds: [] as string[],
+      commentsProcessed: 0,
+      commentIds: [] as string[],
+    };
+  }
 
   const db = await operationsDb();
   await ensureDefaultMailboxRow();
   let processed = 0;
   const ticketIds: string[] = [];
+  let commentsProcessed = 0;
+  const commentIds: string[] = [];
 
   const socialRow = await db
-    .prepare("SELECT encrypted_access_token FROM support_social_accounts WHERE channel = ?")
+    .prepare("SELECT account_id, page_id, username, encrypted_access_token FROM support_social_accounts WHERE channel = ?")
     .bind(channel)
-    .first<{ encrypted_access_token?: string }>();
+    .first<{ account_id?: string; page_id?: string; username?: string; encrypted_access_token?: string }>();
   const channelToken = socialRow?.encrypted_access_token
     ? (() => {
         try {
@@ -1398,6 +2151,145 @@ export async function ingestMetaWebhook(payload: {
         }
       })()
     : "";
+
+  // 1. Route Instagram/Facebook Comments into the dedicated social comments tables (NEVER into support_tickets)
+  const parsedCommentEvents = parseMetaWebhookComments(payload);
+  const selfAccountId = String(socialRow?.account_id || "");
+  const selfPageId = String(socialRow?.page_id || "");
+  const selfUsername = String(socialRow?.username || "").replace(/^@/, "").toLowerCase();
+
+  for (const ev of parsedCommentEvents) {
+    const commentDbId = `${ev.platform === "instagram" ? "ig_cmt" : "fb_cmt"}:${ev.externalCommentId}`;
+    const postDbId = ev.externalPostId
+      ? `${ev.platform === "instagram" ? "ig_post" : "fb_post"}:${ev.externalPostId}`
+      : null;
+
+    if (ev.verb === "hide" || ev.verb === "unhide") {
+      await db
+        .prepare(
+          `UPDATE support_social_comments
+           SET is_hidden = ?,
+               moderation_status = CASE WHEN ? THEN 'hidden_manual' ELSE 'unhidden' END,
+               updated_at = NOW()
+           WHERE platform = ? AND external_comment_id = ?`
+        )
+        .bind(ev.verb === "hide", ev.verb === "hide", ev.platform, ev.externalCommentId)
+        .run()
+        .catch(() => null);
+      commentsProcessed++;
+      continue;
+    }
+
+    if (ev.verb === "remove") {
+      await db
+        .prepare(
+          `UPDATE support_social_comments
+           SET is_hidden = TRUE,
+               moderation_status = 'ignored',
+               hidden_reason = 'Removed on platform',
+               updated_at = NOW()
+           WHERE platform = ? AND external_comment_id = ?`
+        )
+        .bind(ev.platform, ev.externalCommentId)
+        .run()
+        .catch(() => null);
+      commentsProcessed++;
+      continue;
+    }
+
+    if (postDbId && ev.externalPostId) {
+      const existingPost = await db
+        .prepare("SELECT id, caption FROM support_social_posts WHERE id = ?")
+        .bind(postDbId)
+        .first<{ id: string; caption: string }>();
+
+      if (!existingPost || !existingPost.caption) {
+        const fetched = await fetchMetaPostContext(ev.platform, ev.externalPostId).catch(() => null);
+        await db
+          .prepare(
+            `INSERT INTO support_social_posts (
+               id, platform, external_post_id, caption, media_type, media_url, permalink, posted_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?::timestamptz, NOW())
+             ON CONFLICT (platform, external_post_id) DO UPDATE SET
+               caption = COALESCE(NULLIF(EXCLUDED.caption, ''), support_social_posts.caption),
+               media_type = COALESCE(NULLIF(EXCLUDED.media_type, ''), support_social_posts.media_type),
+               media_url = COALESCE(NULLIF(EXCLUDED.media_url, ''), support_social_posts.media_url),
+               permalink = COALESCE(NULLIF(EXCLUDED.permalink, ''), support_social_posts.permalink),
+               posted_at = COALESCE(EXCLUDED.posted_at, support_social_posts.posted_at),
+               updated_at = NOW()`
+          )
+          .bind(
+            postDbId,
+            ev.platform,
+            ev.externalPostId,
+            fetched?.caption || "",
+            fetched?.mediaType || ev.mediaProductType || "",
+            fetched?.mediaUrl || "",
+            fetched?.permalink || "",
+            fetched?.postedAt || null
+          )
+          .run();
+      }
+    }
+
+    const cleanAuthorUser = ev.authorUsername.replace(/^@/, "").toLowerCase();
+    const isFromPage =
+      (Boolean(ev.authorId) &&
+        (ev.authorId === ev.pageOrIgId || ev.authorId === selfAccountId || ev.authorId === selfPageId)) ||
+      (Boolean(cleanAuthorUser) && Boolean(selfUsername) && cleanAuthorUser === selfUsername);
+
+    const existingComment = await db
+      .prepare("SELECT id, moderation_status FROM support_social_comments WHERE platform = ? AND external_comment_id = ?")
+      .bind(ev.platform, ev.externalCommentId)
+      .first<{ id: string; moderation_status: string }>();
+
+    const emojiMeta = extractEmojisFromText(ev.text);
+
+    await db
+      .prepare(
+        `INSERT INTO support_social_comments (
+           id, platform, external_comment_id, post_id, external_post_id, parent_comment_id,
+           author_id, author_name, author_username, is_from_page, comment_text,
+           has_emojis, emoji_only, emojis_extracted,
+           moderation_status, commented_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::timestamptz, NOW())
+         ON CONFLICT (platform, external_comment_id) DO UPDATE SET
+           comment_text = EXCLUDED.comment_text,
+           has_emojis = EXCLUDED.has_emojis,
+           emoji_only = EXCLUDED.emoji_only,
+           emojis_extracted = EXCLUDED.emojis_extracted,
+           moderation_status = CASE WHEN ? = 'edited' AND NOT support_social_comments.is_from_page THEN 'pending' ELSE support_social_comments.moderation_status END,
+           updated_at = NOW()`
+      )
+      .bind(
+        commentDbId,
+        ev.platform,
+        ev.externalCommentId,
+        postDbId,
+        ev.externalPostId,
+        ev.parentCommentId,
+        ev.authorId,
+        ev.authorName,
+        ev.authorUsername,
+        isFromPage,
+        ev.text,
+        emojiMeta.hasEmojis,
+        emojiMeta.emojiOnly,
+        JSON.stringify(emojiMeta.emojis),
+        isFromPage ? "ignored" : "pending",
+        ev.commentedAt,
+        ev.verb
+      )
+      .run();
+
+    commentsProcessed++;
+    const shouldAnalyze =
+      !isFromPage &&
+      (!existingComment || ev.verb === "edited" || existingComment.moderation_status === "pending");
+    if (shouldAnalyze) {
+      commentIds.push(commentDbId);
+    }
+  }
 
   for (const entry of payload.entry || []) {
     const pageOrIgId = String(entry.id || "");
@@ -1542,5 +2434,5 @@ export async function ingestMetaWebhook(payload: {
     }
   }
 
-  return { processed, ticketIds };
+  return { processed, ticketIds, commentsProcessed, commentIds };
 }

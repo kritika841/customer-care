@@ -3,6 +3,7 @@ import { errorResponse as requestErrorResponse } from "../../../../lib/http";
 import { timingSafeEqual } from "node:crypto";
 import { runSupport } from "../../../../lib/operations/gmail";
 import { syncMetaInboxes, flushMetaOutbox } from "../../../../lib/operations/meta";
+import { syncAndModerateSocialComments } from "../../../../lib/operations/social-comments";
 import { autoLinkTicketsToOrders, syncRecentShopifyFulfillmentsToOrders } from "../../../../lib/operations/rag";
 import { syncVelocityStatusesForOpenOrders } from "../../../../lib/operations/velocity";
 import { autoDraftPendingInboundTickets } from "../../../../lib/operations/ai-agent";
@@ -27,6 +28,14 @@ async function GETHandler(r: Request) {
       error: err instanceof Error ? err.message : "Meta sync skipped",
     }));
     await flushMetaOutbox().catch(() => null);
+    const socialComments = await syncAndModerateSocialComments({
+      lookbackDays: 30,
+      actorId: "cron",
+      analyzeLimit: 25,
+    }).catch((err) => ({
+      ok: false,
+      error: err instanceof Error ? err.message : "Social comments sync skipped",
+    }));
     const shopify = await syncRecentShopifyFulfillmentsToOrders(150).catch(() => null);
     const velocity = await syncVelocityStatusesForOpenOrders({
       limit: 250,
@@ -36,7 +45,7 @@ async function GETHandler(r: Request) {
     }).catch(() => null);
     const linked = await autoLinkTicketsToOrders(80).catch(() => null);
     const ai = await autoDraftPendingInboundTickets(15).catch(() => null);
-    return Response.json({ ok: true, gmail, meta, shopify, velocity, linked, ai });
+    return Response.json({ ok: true, gmail, meta, socialComments, shopify, velocity, linked, ai });
   } catch (e) {
     return errorResponse(e);
   }

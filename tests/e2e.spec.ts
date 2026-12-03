@@ -782,3 +782,69 @@ test("5. Token Spend observability, 1-click Order Tracking modal, and Customer 3
 
   guards.assertZeroErrors();
 });
+
+test("6. Separated Social Comments view: post-referenced emoji analysis, auto-hide & moderation controls", async ({
+  page,
+}) => {
+  const guards = attachStrictPageGuards(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await signInThroughUi(page, ADMIN_USER.email);
+
+  // Navigate to the separated Social Comments view via left sidebar
+  const mainNav = page.getByRole("navigation", { name: "Main navigation" });
+  await mainNav.getByRole("button", { name: /Social Comments/i }).click();
+  const view = page.getByTestId("social-comments-view");
+  await expect(view).toBeVisible();
+  await expect(view).toContainText("Separated from DMs & Tickets");
+  await expect(view.getByTestId("comments-approval-mode-banner")).toContainText(
+    "Approval Mode is ON",
+  );
+
+  // Open Test Comment / Emoji simulator
+  await view.getByTestId("toggle-comment-simulator").click();
+  const sim = view.getByTestId("social-comment-simulator");
+  await expect(sim).toBeVisible();
+
+  // 1. Run preset: IG Post + Hostile Emojis -> Auto-Hidden by AI!
+  await sim.getByRole("button", { name: /IG Post \+ Hostile Emojis/i }).click();
+  await sim.getByRole("button", { name: /Run AI/i }).click();
+  await expect(view).toContainText("Auto-Hidden by AI", { timeout: 15000 });
+  await expect(view).toContainText("Post-Referenced Emoji Intent Analysis");
+
+  // 2. Run preset: FB Sale + Playful 💸😭 -> Staged as Draft Ready in Approval Mode (NOT auto-sent!)
+  await sim.getByRole("button", { name: /FB Sale \+ Playful/i }).click();
+  await sim.getByRole("button", { name: /Run AI/i }).click();
+  await expect(view).toContainText("💸😭", { timeout: 15000 });
+  await expect(view).toContainText("Riya Sharma");
+  await expect(view).toContainText("AI Proposed Public Reply — Awaiting Your Approval");
+
+  // Decline the AI draft and discard without sending!
+  const saleCard = view.locator("article", { hasText: "Riya Sharma" }).first();
+  await saleCard.getByRole("button", { name: /^Decline$/i }).click();
+  await saleCard.getByRole("button", { name: /Decline & Discard/i }).click();
+  await expect(view).toContainText(/Declined and discarded AI draft/i, { timeout: 15000 });
+
+  // 3. Run preset: FB Product Question -> Approve & Send directly from the dashboard!
+  await sim.getByRole("button", { name: /FB Product Question/i }).click();
+  await sim.getByRole("button", { name: /Run AI/i }).click();
+  const questionCard = view.locator("article", { hasText: "Meera Nair" }).first();
+  await expect(questionCard).toBeVisible({ timeout: 15000 });
+  await questionCard.getByRole("button", { name: /Approve & Send/i }).click();
+  await expect(view).toContainText(/Approved & posted reply on Facebook/i, { timeout: 15000 });
+  await expect(questionCard).toContainText("Published Reply");
+
+  // 3. Open AI Rules panel and verify moderation controls render
+  await view.getByTestId("toggle-comment-rules").click();
+  const rulesPanel = view.getByTestId("social-comment-rules-panel");
+  await expect(rulesPanel).toBeVisible();
+  await expect(rulesPanel).toContainText(
+    "Auto-Hide Negative, Abusive, Malicious & Harmful Comments",
+  );
+  await rulesPanel.getByRole("button", { name: "Cancel" }).click();
+
+  // 4. Clean up simulated test comments via Clear Simulated button
+  await sim.getByRole("button", { name: /Clear Simulated/i }).click();
+  await expect(view).toContainText(/Removed \d+ simulated comment/i, { timeout: 15000 });
+
+  guards.assertZeroErrors();
+});

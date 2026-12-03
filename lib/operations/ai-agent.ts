@@ -175,7 +175,8 @@ export async function recordAiTokenUsage(params: {
     | "memory_command"
     | "simulation"
     | "domain_scan"
-    | "security_monitor";
+    | "security_monitor"
+    | "social_comment";
   provider: string;
   model: string;
   usage: AiTokenUsage;

@@ -3,6 +3,10 @@ import { withRequestDatabase } from "../../../../../lib/database";
 import { errorResponse, HttpError } from "../../../../../lib/http";
 import { ingestMetaWebhook, verifyMetaSignature } from "../../../../../lib/operations/meta";
 import { autoDraftPendingInboundTickets } from "../../../../../lib/operations/ai-agent";
+import {
+  analyzePendingSocialComments,
+  getSocialCommentSettings,
+} from "../../../../../lib/operations/social-comments";
 
 export const dynamic = "force-dynamic";
 
@@ -48,7 +52,27 @@ export async function POST(request: Request) {
           return null;
         });
       }
-      return Response.json({ ok: true, ...result });
+      let commentModeration: Awaited<ReturnType<typeof analyzePendingSocialComments>> | null = null;
+      if (result.commentIds?.length) {
+        const commentSettings = await getSocialCommentSettings().catch(() => null);
+        if (!commentSettings || commentSettings.autoAnalyzeOnSync) {
+          commentModeration = await analyzePendingSocialComments({
+            limit: 15,
+            commentIds: result.commentIds,
+            actorId: "meta_webhook",
+          }).catch((err) => {
+            console.warn("Meta webhook comment moderation failed", {
+              error: err instanceof Error ? err.message : String(err),
+            });
+            return null;
+          });
+        }
+      }
+      return Response.json({
+        ok: true,
+        ...result,
+        ...(commentModeration ? { commentModeration } : {}),
+      });
     } catch (error) {
       return errorResponse(error);
     }

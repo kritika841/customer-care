@@ -948,13 +948,21 @@ export default function SupportSettingsView({
               </span>
               <div>
                 <h3 className="text-sm font-semibold text-foreground">
-                  Facebook &amp; Instagram DMs
+                  Facebook &amp; Instagram DMs &amp; Comments
                 </h3>
                 <p className="text-xs text-muted-foreground">
                   {[
                     fb?.connected ? `FB: ${fb.account_name}` : "FB offline",
                     ig?.connected ? `IG: ${ig.username}` : "IG offline",
                   ].join(" · ")}
+                </p>
+                <p className="text-[11px] text-muted-foreground mt-0.5">
+                  Comments are separated into the Social Comments tab. For live comment sync/hide/reply,
+                  grant <code className="text-[10px]">instagram_manage_comments</code>,{" "}
+                  <code className="text-[10px]">pages_read_engagement</code> &amp;{" "}
+                  <code className="text-[10px]">pages_manage_engagement</code> and subscribe Meta
+                  webhooks to <code className="text-[10px]">comments</code> +{" "}
+                  <code className="text-[10px]">feed</code>.
                 </p>
               </div>
             </div>

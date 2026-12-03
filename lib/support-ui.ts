@@ -347,6 +347,8 @@ export const emptySupportSnapshot = {
     delayed_shipments: 0,
     scheduled_calls: 0,
     overdue_calls: 0,
+    social_comments_pending: 0,
+    social_comments_auto_hidden: 0,
   },
   agents: [],
   availableAgents: 0,

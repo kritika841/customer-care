@@ -9,6 +9,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Inbox,
+  MessageCircle,
   MessageSquareWarning,
   PackageX,
   PhoneCall,
@@ -22,6 +23,7 @@ import {
 export type SidebarNavSection =
   | "tickets"
   | "queue"
+  | "comments"
   | "delays"
   | "calls"
   | "security"
@@ -43,6 +45,7 @@ export default function SupportSidebar({
   nomenclature = { singular: "Ticket", plural: "Tickets" },
   openCount = 0,
   humanQueueCount = 0,
+  socialCommentsCount = 0,
   delayedOrdersCount = 0,
   scheduledCallsCount = 0,
   overdueCallsCount = 0,
@@ -57,13 +60,14 @@ export default function SupportSidebar({
   nomenclature?: TicketNomenclature;
   openCount?: number;
   humanQueueCount?: number;
+  socialCommentsCount?: number;
   delayedOrdersCount?: number;
   scheduledCallsCount?: number;
   overdueCallsCount?: number;
   securityPendingCount?: number;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
-  onSelectView?: (view: "tickets" | "queue" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => void;
+  onSelectView?: (view: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const pluralLabel = nomenclature.plural.trim() || "Tickets";
@@ -92,6 +96,15 @@ export default function SupportSidebar({
       href: "/?view=queue",
       icon: <MessageSquareWarning size={17} className="shrink-0" />,
       badge: humanQueueCount > 0 ? humanQueueCount : undefined,
+      badgeTone: "amber",
+      show: true,
+    },
+    {
+      key: "comments",
+      label: "Social Comments",
+      href: "/?view=comments",
+      icon: <MessageCircle size={17} className="shrink-0" />,
+      badge: socialCommentsCount > 0 ? socialCommentsCount : undefined,
       badgeTone: "amber",
       show: true,
     },
@@ -305,6 +318,7 @@ export default function SupportSidebar({
                         item.key as
                           | "tickets"
                           | "queue"
+                          | "comments"
                           | "delays"
                           | "calls"
                           | "security"
