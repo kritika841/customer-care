@@ -1,6 +1,6 @@
 import { logActivity, withRequestDatabase } from "../../../../../lib/database";
-import { errorResponse } from "../../../../../lib/http";
-import { access } from "../../../../../lib/operations/access";
+import { errorResponse, HttpError } from "../../../../../lib/http";
+import { access, manager } from "../../../../../lib/operations/access";
 import {
   buildDelayedOrdersCsv,
   buildDelayedOrdersXlsx,
@@ -14,6 +14,9 @@ export async function GET(r: Request) {
   return withRequestDatabase(async () => {
     try {
       const u = await access(r, "support");
+      if (!manager(u)) {
+        throw new HttpError(403, "Manager access required to export delayed orders");
+      }
       const url = new URL(r.url);
       const format = (url.searchParams.get("format") || "xlsx").toLowerCase();
       const minDays = Number(url.searchParams.get("minDays") || 7);

@@ -355,16 +355,31 @@ export function isAutomatedSupportNoise(
   return false;
 }
 
+const TRUSTED_CONTACT_RELAY_SENDERS = new Set([
+  "mailer@shopify.com",
+  "notifications@shopify.com",
+  "noreply@satmi.in",
+  "no-reply@satmi.in",
+  "contact@satmi.in",
+  "store@satmi.in",
+]);
+
 export function extractReplyToEmail(
   headers: Map<string, string>,
   fromEmail: string,
   subject = "",
 ): string {
+  const cleanFrom = String(fromEmail || "").trim().toLowerCase();
+  // Only honor Reply-To as the customer's address when From is a trusted store contact-form relay.
+  // Arbitrary external senders must NOT be able to impersonate a customer via Reply-To.
+  if (!TRUSTED_CONTACT_RELAY_SENDERS.has(cleanFrom)) {
+    return "";
+  }
   const rawReplyTo = headers.get("reply-to") || "";
   const replyTo = emailAddress(rawReplyTo);
   if (
     replyTo &&
-    replyTo !== fromEmail &&
+    replyTo !== cleanFrom &&
     replyTo !== mailbox().toLowerCase() &&
     !isAutomatedSupportNoise(new Map(), replyTo, subject)
   ) {
@@ -375,7 +390,8 @@ export function extractReplyToEmail(
 
 export function isInboundEmailAuthVerified(headers: Map<string, string>): boolean {
   const authResults = (headers.get("authentication-results") || "").toLowerCase();
-  if (!authResults) return true;
+  // Fail closed when Authentication-Results header is absent
+  if (!authResults) return false;
   if (/\b(?:dkim|spf|dmarc)=(?:fail|softfail|permerror|temperror)\b/.test(authResults)) {
     return false;
   }
@@ -424,17 +440,22 @@ async function importThread(
         m.labelIds?.includes("TRASH")
       )
         continue;
-      const headers = new Map<string, string>(
-        (m.payload?.headers || []).map((h: { name: string; value: string }) => [
-          h.name.toLowerCase(),
-          h.value,
-        ]),
-      );
+      // Preserve the FIRST (topmost, MTA-prepended) header value so lower sender-forged headers
+      // (especially Authentication-Results) cannot overwrite Gmail's authoritative verdict.
+      const headers = new Map<string, string>();
+      for (const h of (m.payload?.headers || []) as Array<{ name: string; value: string }>) {
+        const key = String(h.name || "").toLowerCase();
+        if (key && !headers.has(key)) {
+          headers.set(key, h.value);
+        }
+      }
       const from = emailAddress(headers.get("from") || "");
       const subj = headers.get("subject") || "(No subject)";
       const replyTo = extractReplyToEmail(headers, from, subj);
       const effectiveCustomerEmail = replyTo || from;
-      const authVerified = isInboundEmailAuthVerified(headers);
+      // Web contact-form relays (e.g. mailer@shopify.com) carry user-typed Reply-To addresses
+      // without verifying ownership of that email, so require 2FA phone verification on those threads.
+      const authVerified = replyTo ? false : isInboundEmailAuthVerified(headers);
       const outbound =
         m.labelIds?.includes("SENT") || from === mailbox().toLowerCase();
       if (!ticket && outbound) continue;
@@ -476,7 +497,8 @@ async function importThread(
         if (outbound) {
           await sql`UPDATE support_tickets SET updated_at=GREATEST(updated_at,${msgIso}::timestamptz),first_response_at=COALESCE(first_response_at,${msgIso}::timestamptz),version=version+1 WHERE id=${ticket.id}`;
         } else {
-          await sql`UPDATE support_tickets SET reply_to_email=CASE WHEN ${replyTo}<>'' THEN ${replyTo} ELSE reply_to_email END, customer_email=CASE WHEN ${replyTo}<>'' THEN ${replyTo} ELSE customer_email END, inbound_auth_verified=${authVerified}, updated_at=GREATEST(updated_at,${msgIso}::timestamptz),last_inbound_at=GREATEST(COALESCE(last_inbound_at,${msgIso}::timestamptz),${msgIso}::timestamptz),status=CASE WHEN status IN ('resolved','waiting') THEN 'open' ELSE status END,resolved_at=CASE WHEN status='resolved' THEN NULL ELSE resolved_at END,sla_due_at=COALESCE(sla_due_at, ${computeSlaDueAt(msgIso, String(ticket.priority || "normal"))}::timestamptz),version=version+1 WHERE id=${ticket.id}`;
+          // Never overwrite an existing ticket's customer_email or escalate inbound_auth_verified via Reply-To
+          await sql`UPDATE support_tickets SET reply_to_email=CASE WHEN ${replyTo}<>'' AND COALESCE(reply_to_email,'')='' THEN ${replyTo} ELSE reply_to_email END, inbound_auth_verified=CASE WHEN inbound_auth_verified=FALSE THEN FALSE ELSE ${authVerified} END, updated_at=GREATEST(updated_at,${msgIso}::timestamptz),last_inbound_at=GREATEST(COALESCE(last_inbound_at,${msgIso}::timestamptz),${msgIso}::timestamptz),status=CASE WHEN status IN ('resolved','waiting') THEN 'open' ELSE status END,resolved_at=CASE WHEN status='resolved' THEN NULL ELSE resolved_at END,sla_due_at=COALESCE(sla_due_at, ${computeSlaDueAt(msgIso, String(ticket.priority || "normal"))}::timestamptz),version=version+1 WHERE id=${ticket.id}`;
         }
       }
     }
@@ -834,6 +856,28 @@ export async function flushOutbox() {
     }
   }
 }
+let googleJwksCache: { keys: Array<{ kid: string } & Record<string, unknown>>; expiresAt: number; fetchedAt: number } | null = null;
+
+async function fetchGoogleJwks(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && googleJwksCache && googleJwksCache.expiresAt > now) {
+    return googleJwksCache.keys;
+  }
+  if (forceRefresh && googleJwksCache && now - googleJwksCache.fetchedAt < 15_000) {
+    return googleJwksCache.keys;
+  }
+  const res = await fetch("https://www.googleapis.com/oauth2/v3/certs", {
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new HttpError(401, "Could not verify push identity");
+  const maxAgeMatch = (res.headers.get("cache-control") || "").match(/max-age=(\d+)/i);
+  const ttlSec = Math.max(60, Math.min(3600, Number(maxAgeMatch?.[1] || 600)));
+  const payload = (await res.json()) as { keys?: Array<{ kid: string } & Record<string, unknown>> };
+  const keys = Array.isArray(payload.keys) ? payload.keys : [];
+  googleJwksCache = { keys, fetchedAt: now, expiresAt: now + ttlSec * 1000 };
+  return keys;
+}
+
 export async function verifyPush(request: Request) {
   const jwt =
     request.headers.get("authorization")?.replace(/^Bearer /i, "") || "";
@@ -843,10 +887,12 @@ export async function verifyPush(request: Request) {
   let header,claims;
   try{header=JSON.parse(Buffer.from(parts[0],"base64url").toString());claims=JSON.parse(Buffer.from(parts[1],"base64url").toString());if(!header||!claims)throw Error();}catch{throw new HttpError(401,"Invalid push identity");}
   if (header.alg !== "RS256") throw new HttpError(401, "Invalid push identity");
-  const certs = await fetch("https://www.googleapis.com/oauth2/v3/certs", {
-    signal: AbortSignal.timeout(10000),
-  }).then((r) => r.json());
-  const jwk = certs.keys.find((k: { kid: string }) => k.kid === header.kid);
+  let keys = await fetchGoogleJwks(false);
+  let jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    keys = await fetchGoogleJwks(true);
+    jwk = keys.find((k) => k.kid === header.kid);
+  }
   if (
     !jwk ||
     !verify(
@@ -863,7 +909,9 @@ export async function verifyPush(request: Request) {
     claims.email_verified !== true ||
     typeof claims.exp !== "number" ||
     !Number.isFinite(claims.exp) ||
-    claims.exp * 1000 < Date.now()
+    claims.exp * 1000 < Date.now() ||
+    (claims.nbf !== undefined &&
+      (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf) || claims.nbf * 1000 > Date.now() + 60_000))
   )
     throw new HttpError(401, "Invalid push identity");
 }

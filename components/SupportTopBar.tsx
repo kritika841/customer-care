@@ -35,7 +35,7 @@ export default function SupportTopBar({
   nomenclature?: TicketNomenclature;
   searchValue?: string;
   onSearchChange?: (next: string) => void;
-  onSelectView?: (view: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => void;
+  onSelectView?: (view: TopNavSection) => void;
   onOpenMobileMenu?: () => void;
   onOpenNewTicket?: () => void;
   onSync?: () => void;

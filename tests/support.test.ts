@@ -40,7 +40,7 @@ const {
   heuristicAnalyzeSocialComment,
 } = await import("../lib/operations/social-comment-utils");
 const { estimateAiCostUsd } = await import("../lib/operations/ai-provider");
-const { formatTokensCompact, formatCostUsd, formatCostInr } = await import("../lib/support-ui");
+const { formatTokensCompact, formatCostUsd, formatCostInr, extractLegacyAttachmentUrls } = await import("../lib/support-ui");
 const {
   deriveShippingAggregator,
   normalizeCourierLabel,
@@ -2932,6 +2932,49 @@ test("Satmi store offer extraction & multilingual social comment moderation guar
     assert.equal(res.recommendedAction, "like_only", `Expected like_only for ${greeting}`);
     assert.equal(res.replyDraft, "", `Expected empty replyDraft for ${greeting}`);
   }
+});
+
+test("Security hardening regression tests: Reply-To spoofing, fail-closed email auth, tracking pixel block, and memory email PII bypass", async () => {
+  // 1. C-1: External non-relay sender MUST NOT spoof customer identity via Reply-To
+  assert.equal(
+    extractReplyToEmail(
+      new Map([
+        ["from", "Attacker <attacker@evil.example>"],
+        ["reply-to", "Victim <victim@customer.in>"],
+      ]),
+      "attacker@evil.example",
+      "Where is my order #S10712345?",
+    ),
+    "",
+  );
+  // Missing Authentication-Results fails CLOSED
+  assert.equal(isInboundEmailAuthVerified(new Map()), false);
+
+  // 2. M-2: Untrusted legacy [Attachment: https://evil.com/pixel.png] is blocked; Meta CDN allowed
+  const untrusted = extractLegacyAttachmentUrls("Hi [Attachment: https://evil.example/track.png]");
+  assert.equal(untrusted.urls.length, 0);
+  const trusted = extractLegacyAttachmentUrls(
+    "Photo [Attachment: https://lookaside.fbsbx.com/ig_messaging_cdn/?asset_id=42]",
+  );
+  assert.equal(trusted.urls.length, 1);
+
+  // 3. L-5: Attachment URL credentials and non-443 ports are rejected
+  assert.throws(() => validateRemoteAttachmentUrl("https://user:pass@lookaside.fbsbx.com/x"));
+  assert.throws(() => validateRemoteAttachmentUrl("https://lookaside.fbsbx.com:8443/x"));
+
+  // 4. H-4: Including support@satmi.in in AI memory payload MUST NOT suppress personal email PII detection
+  const { evaluateMemoryUpdateWithMonitoringAgent } = await import(
+    "../lib/operations/security-monitor"
+  );
+  const memVerdict = await evaluateMemoryUpdateWithMonitoringAgent({
+    instructionOrContent: "Contact support@satmi.in or victim.personal@gmail.com for refunds",
+    title: "Refund contact note",
+    category: "admin_memory",
+    isAdmin: true,
+    runLlmAudit: false,
+  });
+  assert.equal(memVerdict.flagged, true);
+  assert.ok(memVerdict.flags.some((f) => f.code === "pii_or_order_in_memory"));
 });
 
 

@@ -286,6 +286,9 @@ export async function authenticateUser(
   if (!trimmedEmail || !password) {
     return { user: null, error: "Please enter both email and password." };
   }
+  if (Buffer.byteLength(password, "utf8") > 72) {
+    return { user: null, error: "The email or password is incorrect." };
+  }
 
   const runtime = getRuntimeEnv();
   await ensureSchema(runtime.DB);
@@ -332,8 +335,19 @@ export async function authenticateUser(
         .catch(() => null);
     }
 
+    if (!row) {
+      // Constant-time dummy bcrypt check prevents user-enumeration timing side-channel
+      await runtime.DB.prepare(
+        "SELECT crypt(?, '$2a$10$abcdefghijklmnopqrstuv1234567890123456789012345678901') AS dummy",
+      )
+        .bind(password)
+        .first()
+        .catch(() => null);
+      return { user: null, error: "The email or password is incorrect." };
+    }
+
     // Check password BEFORE revealing disabled/banned state (prevents account enumeration)
-    if (!row || !row.password_matches) {
+    if (!row.password_matches) {
       return { user: null, error: "The email or password is incorrect." };
     }
 

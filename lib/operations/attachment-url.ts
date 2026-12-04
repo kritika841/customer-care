@@ -22,6 +22,9 @@ export function validateRemoteAttachmentUrl(rawUrl: string): URL {
   if (parsed.protocol !== "https:") {
     throw new HttpError(400, "Only HTTPS attachment URLs are allowed");
   }
+  if (parsed.username || parsed.password || (parsed.port && parsed.port !== "443")) {
+    throw new HttpError(403, "Attachment URL credentials or non-standard port are not permitted");
+  }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (
     !host ||

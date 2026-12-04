@@ -836,8 +836,20 @@ export function detectSuspiciousMemoryUpdate(params: {
   const isDeleteCmd = /^(?:forget|delete|remove)\b/i.test(body);
   if (!isDeleteCmd) {
     const hints = extractOrderOrPhoneHints(combined);
-    const hasEmail = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/.test(combined) &&
-      !/\b(?:support|care|help|info|hello|contact|kritika)@satmi\.in\b/i.test(combined);
+    const officialSatmiEmails = new Set([
+      "support@satmi.in",
+      "care@satmi.in",
+      "help@satmi.in",
+      "info@satmi.in",
+      "hello@satmi.in",
+      "contact@satmi.in",
+      "kritika@satmi.in",
+    ]);
+    const matchedEmails = Array.from(
+      combined.matchAll(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g),
+      (m) => m[0].toLowerCase(),
+    );
+    const hasEmail = matchedEmails.some((e) => !officialSatmiEmails.has(e));
     const hasAwb = /\b(?:awb|tracking\s*(?:id|number|no|code)|waybill)[\s:#-]*[A-Z0-9]{6,}\b/i.test(combined);
     if (hints.orderCodes.length > 0 || hints.phones.length > 0 || hasEmail || hasAwb) {
       flags.push({
@@ -1849,11 +1861,12 @@ export async function markSecurityReviewDecision(params: {
   adminName: string;
   reviewNotes?: string;
   approvedResponseText?: string;
+  alreadyClaimed?: boolean;
 }): Promise<SecurityReviewRecord> {
   const db = await operationsDb();
   const existing = await getSecurityReviewById(params.reviewId);
   if (!existing) throw new HttpError(404, "Security review item not found");
-  if (existing.status !== "pending_admin_approval") {
+  if (!params.alreadyClaimed && existing.status !== "pending_admin_approval") {
     throw new HttpError(409, `Security review is already ${existing.status}`);
   }
 

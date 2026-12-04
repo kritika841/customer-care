@@ -59,7 +59,8 @@ export async function recordLoginFailure(
 ): Promise<void> {
   const runtime = getRuntimeEnv();
   await ensureSchema(runtime.DB);
-  const now = Date.now();
+  const windowSec = Math.max(1, Math.round(windowMs / 1000));
+  const lockoutSec = Math.max(1, Math.round(lockoutMs / 1000));
 
   for (const rule of rules) {
     const key = typeof rule === "string" ? rule : rule.key;
@@ -67,33 +68,39 @@ export async function recordLoginFailure(
       typeof rule === "string"
         ? defaultMaxAttempts
         : Math.max(1, Number(rule.maxAttempts ?? defaultMaxAttempts));
-    const existing = await runtime.DB.prepare(
-      "SELECT attempts, first_attempt_at FROM auth_login_attempts WHERE key = ?",
-    )
-      .bind(key)
-      .first<{ attempts: number; first_attempt_at: string }>()
-      .catch(() => null);
 
-    const firstMs = existing?.first_attempt_at
-      ? new Date(existing.first_attempt_at).getTime()
-      : 0;
-    const withinWindow = firstMs > 0 && now - firstMs < windowMs;
-    const nextAttempts = withinWindow ? Number(existing?.attempts || 0) + 1 : 1;
-    const lockedUntil =
-      nextAttempts >= maxAttempts ? new Date(now + lockoutMs).toISOString() : null;
-    const firstAttemptIso = withinWindow
-      ? new Date(firstMs).toISOString()
-      : new Date(now).toISOString();
-
+    // Atomic single-statement upsert prevents concurrent burst TOCTOU overwrites
     await runtime.DB.prepare(
       `INSERT INTO auth_login_attempts (key, attempts, first_attempt_at, locked_until)
-       VALUES (?, ?, ?::timestamptz, ?::timestamptz)
+       VALUES (
+         ?,
+         1,
+         NOW(),
+         CASE WHEN 1 >= ? THEN NOW() + (? * INTERVAL '1 second') ELSE NULL END
+       )
        ON CONFLICT (key) DO UPDATE SET
-         attempts = EXCLUDED.attempts,
-         first_attempt_at = EXCLUDED.first_attempt_at,
-         locked_until = EXCLUDED.locked_until`,
+         attempts = CASE
+           WHEN auth_login_attempts.first_attempt_at + (? * INTERVAL '1 second') > NOW()
+             THEN auth_login_attempts.attempts + 1
+           ELSE 1
+         END,
+         first_attempt_at = CASE
+           WHEN auth_login_attempts.first_attempt_at + (? * INTERVAL '1 second') > NOW()
+             THEN auth_login_attempts.first_attempt_at
+           ELSE NOW()
+         END,
+         locked_until = CASE
+           WHEN (
+             CASE
+               WHEN auth_login_attempts.first_attempt_at + (? * INTERVAL '1 second') > NOW()
+                 THEN auth_login_attempts.attempts + 1
+               ELSE 1
+             END
+           ) >= ? THEN NOW() + (? * INTERVAL '1 second')
+           ELSE NULL
+         END`,
     )
-      .bind(key, nextAttempts, firstAttemptIso, lockedUntil)
+      .bind(key, maxAttempts, lockoutSec, windowSec, windowSec, windowSec, maxAttempts, lockoutSec)
       .run()
       .catch(() => null);
   }
@@ -123,35 +130,33 @@ export async function consumeRateLimit(
 ): Promise<{ allowed: boolean; retryAfterSeconds: number }> {
   const runtime = getRuntimeEnv();
   await ensureSchema(runtime.DB);
-  const now = Date.now();
+  const winSec = Math.max(1, Math.round(windowSeconds));
+
+  // Atomic single-statement upsert eliminates TOCTOU race under burst traffic
   const row = await runtime.DB.prepare(
-    "SELECT hits, window_start FROM api_rate_limits WHERE key = ?",
+    `INSERT INTO api_rate_limits (key, hits, window_start)
+     VALUES (?, 1, NOW())
+     ON CONFLICT (key) DO UPDATE SET
+       hits = CASE
+         WHEN api_rate_limits.window_start + (? * INTERVAL '1 second') > NOW()
+           THEN api_rate_limits.hits + 1
+         ELSE 1
+       END,
+       window_start = CASE
+         WHEN api_rate_limits.window_start + (? * INTERVAL '1 second') > NOW()
+           THEN api_rate_limits.window_start
+         ELSE NOW()
+       END
+     RETURNING hits, window_start`,
   )
-    .bind(key)
+    .bind(key, winSec, winSec)
     .first<{ hits: number; window_start: string }>()
     .catch(() => null);
 
-  const windowMs = windowSeconds * 1000;
-  const startMs = row?.window_start ? new Date(row.window_start).getTime() : 0;
-  const activeWindow = startMs > 0 && now - startMs < windowMs;
-  const nextHits = activeWindow ? Number(row?.hits || 0) + 1 : 1;
-  const nextStartIso = activeWindow
-    ? new Date(startMs).toISOString()
-    : new Date(now).toISOString();
-
-  await runtime.DB.prepare(
-    `INSERT INTO api_rate_limits (key, hits, window_start)
-     VALUES (?, ?, ?::timestamptz)
-     ON CONFLICT (key) DO UPDATE SET
-       hits = EXCLUDED.hits,
-       window_start = EXCLUDED.window_start`,
-  )
-    .bind(key, nextHits, nextStartIso)
-    .run()
-    .catch(() => null);
-
+  const nextHits = Number(row?.hits || 1);
   if (nextHits > maxHits) {
-    const remaining = Math.max(1, Math.ceil((startMs + windowMs - now) / 1000));
+    const startMs = row?.window_start ? new Date(row.window_start).getTime() : Date.now();
+    const remaining = Math.max(1, Math.ceil((startMs + winSec * 1000 - Date.now()) / 1000));
     return { allowed: false, retryAfterSeconds: remaining };
   }
   return { allowed: true, retryAfterSeconds: 0 };

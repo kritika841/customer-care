@@ -31,10 +31,13 @@ export default async function Home({
                     ? "settings"
                     : canManage && params.view === "logs"
                       ? "logs"
-                      : "tickets";
+                      : admin && params.view === "users"
+                        ? "users"
+                        : "tickets";
 
   return (
     <SupportDashboard
+      userId={user.id}
       userLabel={user.name}
       userEmail={user.email}
       userRole={user.role}

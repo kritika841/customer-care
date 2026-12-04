@@ -113,21 +113,71 @@ async function GETHandler(r: Request) {
     }
     if (mode === "track_order") {
       const ticketId = (url.searchParams.get("ticketId") || "").trim();
-      if (!manager(u)) {
-        if (!ticketId) throw new HttpError(403, "Manager access or assigned ticket context required");
-        const db = await operationsDb();
-        await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
-      }
       const rawOrderId = url.searchParams.get("orderId");
       const parsedOrderId = rawOrderId ? Number(rawOrderId) : null;
       const safeOrderId =
         parsedOrderId !== null && Number.isInteger(parsedOrderId) && parsedOrderId > 0
           ? parsedOrderId
           : null;
+      const reqAwb = (url.searchParams.get("awb") || "").trim();
+      const reqOrderCode = (url.searchParams.get("orderCode") || "").trim();
+      if (!manager(u)) {
+        if (!ticketId) throw new HttpError(403, "Manager access or assigned ticket context required");
+        const db = await operationsDb();
+        await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
+        // Scope non-manager tracking lookups strictly to orders associated with the assigned ticket
+        const tk = await db
+          .prepare(
+            `SELECT t.order_id, t.customer_email, t.associated_phone,
+                    COALESCE(o.channel_order_id, '') AS order_code,
+                    COALESCE(o.awb, '') AS order_awb
+             FROM support_tickets t
+             LEFT JOIN orders o ON o.id = t.order_id
+             WHERE t.id = ? LIMIT 1`,
+          )
+          .bind(ticketId)
+          .first<Record<string, unknown>>();
+        if (!tk) throw new HttpError(404, "Ticket not found");
+        const linkedOrderId = tk.order_id ? Number(tk.order_id) : null;
+        const linkedCode = String(tk.order_code || "").replace(/^#/, "").trim().toUpperCase();
+        const linkedAwb = String(tk.order_awb || "").trim().toUpperCase();
+        const tkEmail = String(tk.customer_email || "").trim().toLowerCase();
+        const tkPhone10 = String(tk.associated_phone || "").replace(/[^0-9]/g, "").slice(-10);
+
+        const matchesLinkedDirectly =
+          (safeOrderId !== null && linkedOrderId !== null && safeOrderId === linkedOrderId) ||
+          (reqOrderCode !== "" &&
+            linkedCode !== "" &&
+            reqOrderCode.replace(/^#/, "").trim().toUpperCase() === linkedCode) ||
+          (reqAwb !== "" && linkedAwb !== "" && reqAwb.toUpperCase() === linkedAwb);
+
+        if (!matchesLinkedDirectly) {
+          // Allow only if the target order belongs to this ticket's verified email or phone
+          const targetRow = await db
+            .prepare(
+              `SELECT customer_email, customer_phone FROM orders
+               WHERE (?::int IS NOT NULL AND id = ?::int)
+                  OR (? <> '' AND UPPER(REPLACE(channel_order_id, '#', '')) = UPPER(REPLACE(?, '#', '')))
+                  OR (? <> '' AND UPPER(awb) = UPPER(?))
+               LIMIT 1`,
+            )
+            .bind(safeOrderId, safeOrderId, reqOrderCode, reqOrderCode, reqAwb, reqAwb)
+            .first<{ customer_email?: string; customer_phone?: string }>()
+            .catch(() => null);
+          const targetEmail = String(targetRow?.customer_email || "").trim().toLowerCase();
+          const targetPhone10 = String(targetRow?.customer_phone || "").replace(/[^0-9]/g, "").slice(-10);
+          const ownedByTicketCustomer =
+            (tkEmail.includes("@") && targetEmail === tkEmail) ||
+            (tkPhone10.length === 10 && targetPhone10.length === 10 && targetPhone10 === tkPhone10);
+          if (!ownedByTicketCustomer) {
+            throw new HttpError(403, "Order does not belong to this assigned ticket");
+          }
+        }
+      }
       const tracking = await fetchLiveOrderTrackingInfo({
-        awb: url.searchParams.get("awb") || undefined,
+        awb: reqAwb || undefined,
         orderId: safeOrderId,
-        orderCode: url.searchParams.get("orderCode") || undefined,
+        orderCode: reqOrderCode || undefined,
       });
       if (!tracking) throw new HttpError(404, "No tracking details found for this order");
       return Response.json({ ok: true, tracking });
@@ -488,6 +538,27 @@ async function POSTHandler(r: Request) {
         });
       }
 
+      // Atomically claim the security review before executing side effects (prevents TOCTOU double-execution
+      // while respecting the PostgreSQL status CHECK constraint without requiring a schema migration)
+      const secDb = await operationsDb();
+      const claimed = await secDb
+        .prepare(
+          `UPDATE support_security_reviews
+           SET status = 'approved',
+               reviewed_by = ?,
+               reviewed_by_name = ?,
+               reviewed_at = NOW(),
+               updated_at = NOW()
+           WHERE id = ? AND status = 'pending_admin_approval'
+           RETURNING id`,
+        )
+        .bind(u.id, u.name || u.email, reviewId)
+        .first<{ id: string }>();
+      if (!claimed) {
+        throw new HttpError(409, "Security review was already processed by another request");
+      }
+
+      try {
       // Admin APPROVED this review item
       if (review.reviewKind === "response_approval" && review.ticketId) {
         const approvedBody = String(b.approvedResponse || review.flaggedResponse || "").trim();
@@ -525,6 +596,7 @@ async function POSTHandler(r: Request) {
           adminName: u.name || u.email,
           reviewNotes,
           approvedResponseText: approvedBody,
+          alreadyClaimed: true,
         });
         return Response.json({
           ...replyRes,
@@ -558,6 +630,7 @@ async function POSTHandler(r: Request) {
             adminId: u.id,
             adminName: u.name || u.email,
             reviewNotes,
+            alreadyClaimed: true,
           });
           return Response.json({
             ok: true,
@@ -593,6 +666,7 @@ async function POSTHandler(r: Request) {
           adminId: u.id,
           adminName: u.name || u.email,
           reviewNotes,
+          alreadyClaimed: true,
         });
         return Response.json({
           ok: true,
@@ -608,12 +682,29 @@ async function POSTHandler(r: Request) {
         adminId: u.id,
         adminName: u.name || u.email,
         reviewNotes,
+        alreadyClaimed: true,
       });
       return Response.json({
         ok: true,
         review: updated,
         notice: "Security review item marked approved.",
       });
+      } catch (approveErr) {
+        await secDb
+          .prepare(
+            `UPDATE support_security_reviews
+             SET status = 'pending_admin_approval',
+                 reviewed_by = '',
+                 reviewed_by_name = '',
+                 reviewed_at = NULL,
+                 updated_at = NOW()
+             WHERE id = ? AND status = 'approved'`,
+          )
+          .bind(reviewId)
+          .run()
+          .catch(() => null);
+        throw approveErr;
+      }
     }
 
     if (b.action === "ai_memory_propose") {
@@ -1676,6 +1767,34 @@ async function POSTHandler(r: Request) {
 
     if (b.action === "ai_settings_update") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
+      // Admin-only governance fields: prevent managers from overriding global system prompts,
+      // disabling safety escalation policies, or enabling unattended live outbound autonomy.
+      const touchesAdminOnlyAiFields =
+        b.brandPersonaPrompt !== undefined ||
+        b.humanActionPolicies !== undefined ||
+        b.liveOutboundEnabled !== undefined ||
+        b.operatingMode !== undefined;
+      if (touchesAdminOnlyAiFields && !admin(u)) {
+        throw new HttpError(
+          403,
+          "Administrator access required to modify AI persona prompt, live outbound mode, or escalation safety policies",
+        );
+      }
+      if (b.brandPersonaPrompt !== undefined && String(b.brandPersonaPrompt).trim()) {
+        const personaVerdict = await evaluateMemoryUpdateWithMonitoringAgent({
+          instructionOrContent: String(b.brandPersonaPrompt),
+          title: "Brand AI Persona Prompt",
+          category: "admin_memory",
+          isAdmin: true,
+          runLlmAudit: false,
+        });
+        if (personaVerdict.flagged && personaVerdict.severity === "critical") {
+          throw new HttpError(
+            400,
+            `Blocked unsafe AI persona prompt (${personaVerdict.summary})`,
+          );
+        }
+      }
       const updated = await updateAiSettings(
         {
           operatingMode: b.operatingMode as AiOperatingMode | undefined,
@@ -1727,6 +1846,7 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "social_comments_sync") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required to sync social comments");
       const lookbackDays =
         b.lookbackDays !== undefined && Number(b.lookbackDays) > 0
           ? Math.min(3650, Number(b.lookbackDays))
@@ -1782,6 +1902,7 @@ async function POSTHandler(r: Request) {
           notice: actionLabel,
         });
       }
+      if (!manager(u)) throw new HttpError(403, "Manager access required for batch comment analysis");
       const reanalyzeDrafts = Boolean(b.reanalyzeDrafts);
       const batch = await analyzePendingSocialComments({
         limit: Math.max(1, Math.min(60, Number(b.limit || 30))),
@@ -1801,6 +1922,7 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "social_comment_revert_ai_hides") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required to revert AI-hidden comments");
       const res = await revertAllAiHiddenComments(u.id);
       return Response.json({
         ok: true,
@@ -1916,6 +2038,12 @@ async function POSTHandler(r: Request) {
 
     if (b.action === "social_comment_settings_update") {
       if (!manager(u)) throw new HttpError(403, "Manager access required");
+      if ((b.brandCommentPersona !== undefined || b.autoReplyEnabled !== undefined) && !admin(u)) {
+        throw new HttpError(
+          403,
+          "Administrator access required to modify public comment persona or unattended auto-reply",
+        );
+      }
       const updated = await updateSocialCommentSettings(
         {
           autoAnalyzeOnSync:
@@ -1983,9 +2111,8 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "sync") {
-      if (manager(u)) {
-        await refreshAgents();
-      }
+      if (!manager(u)) throw new HttpError(403, "Manager access required to trigger full workspace sync");
+      await refreshAgents();
       let gmailOk = false;
       try {
         await syncMailbox();
@@ -2046,9 +2173,11 @@ async function POSTHandler(r: Request) {
     }
 
     // Defense-in-depth Security Monitor gate on direct `reply` action before sending to customer
-    if (b.action === "reply" && b.ticketId && String(b.body || "").trim()) {
+    // (applies even to attachment-only replies so agents cannot bypass PHONE_MISMATCH / UNVERIFIED locks)
+    if (b.action === "reply" && b.ticketId) {
       const replyTicketId = String(b.ticketId).trim();
       const replyBody = String(b.body || "").trim();
+      const candidateForMonitor = replyBody || "[Attachment-only outbound reply]";
       const dbCheck = await operationsDb();
       await dbCheck.transaction((sql) => ticketAccess(sql, replyTicketId, u, false));
       const replySecSnap = await inspectTicketOrderSecurity(replyTicketId);
@@ -2057,7 +2186,7 @@ async function POSTHandler(r: Request) {
           sourceAction: "agent_reply",
           ticketId: replyTicketId,
           customerQuery: replySecSnap.latestCustomerQuery,
-          candidateResponse: replyBody,
+          candidateResponse: candidateForMonitor,
           phoneMismatchDetected: replySecSnap.phoneMismatchDetected,
           phoneMismatchReason: replySecSnap.phoneMismatchReason,
           customerVerified: replySecSnap.customerVerified,
@@ -2065,7 +2194,7 @@ async function POSTHandler(r: Request) {
           restrictedOrders: replySecSnap.restrictedOrders,
           ticketTags: replySecSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: replySecSnap.hasPendingPhoneMismatchEscalation,
-          runLlmAudit: true,
+          runLlmAudit: Boolean(replyBody),
         });
         if (replyVerdict.flagged) {
           const review = await createSecurityReview({
@@ -2079,7 +2208,7 @@ async function POSTHandler(r: Request) {
             actorName: u.name || u.email,
             actorRole: u.role,
             customerQuery: replySecSnap.latestCustomerQuery,
-            flaggedResponse: replyBody,
+            flaggedResponse: candidateForMonitor,
           });
           return Response.json({
             ok: true,

@@ -1060,14 +1060,31 @@ export async function supportData(
         }
       }
 
+      // Security: NEVER auto-link an unverified order in a GET handler based solely on untrusted
+      // order codes mentioned in inbound messages (which would bypass UNVERIFIED 2FA protection).
+      // Only persist an automatic link when the order strictly matches the ticket's verified email
+      // (with inbound_auth_verified !== false) or the ticket's already-verified associated_phone.
       if (!selectedTicket.order_id && enrichedRows[0]?.id) {
-        const matchedId = Number(enrichedRows[0].id);
-        await db
-          .prepare("UPDATE support_tickets SET order_id = COALESCE(order_id, ?) WHERE id = ?")
-          .bind(matchedId, id)
-          .run()
-          .catch(() => null);
-        selectedTicket.order_id = matchedId;
+        const candidate = enrichedRows[0];
+        const candEmail = String(candidate.customer_email || "").trim().toLowerCase();
+        const candPhone10 = String(candidate.customer_phone || "").replace(/[^0-9]/g, "").slice(-10);
+        const ticketPhone10 = String(resolvedPhone || "").replace(/[^0-9]/g, "").slice(-10);
+        const ticketEmail = String(resolvedEmail || "").trim().toLowerCase();
+        const emailAuthOk = selectedTicket.inbound_auth_verified !== false;
+        const verifiedByEmail =
+          emailAuthOk && Boolean(ticketEmail) && ticketEmail.includes("@") && candEmail === ticketEmail;
+        const verifiedByPhone =
+          ticketPhone10.length === 10 && candPhone10.length === 10 && candPhone10 === ticketPhone10;
+
+        if (verifiedByEmail || verifiedByPhone) {
+          const matchedId = Number(candidate.id);
+          await db
+            .prepare("UPDATE support_tickets SET order_id = COALESCE(order_id, ?) WHERE id = ?")
+            .bind(matchedId, id)
+            .run()
+            .catch(() => null);
+          selectedTicket.order_id = matchedId;
+        }
       }
 
       orders = enrichedRows.map((o) => ({

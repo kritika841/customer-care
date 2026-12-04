@@ -156,34 +156,35 @@ export function isSameOrigin(request: Request) {
   const origin = request.headers.get("origin");
   const referer = request.headers.get("referer");
   const trustedOrigin = getTrustedAppOrigin(request);
-  const host = request.headers.get("x-forwarded-host") || request.headers.get("host");
+  const trustProxy = process.env.TRUST_PROXY_HOST === "true";
+  const host = trustProxy
+    ? request.headers.get("x-forwarded-host") || request.headers.get("host")
+    : request.headers.get("host");
   const isProd = process.env.NODE_ENV === "production";
+  const cleanHost = host ? host.split(",")[0].trim() : "";
+  const isLoopbackHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(cleanHost);
+
+  const matchesHostOrigin = (candidateOrigin: string): boolean => {
+    if (!cleanHost) return false;
+    const protocol =
+      (trustProxy ? request.headers.get("x-forwarded-proto") : null) ||
+      (isProd && !isLoopbackHost ? "https" : "http");
+    if (candidateOrigin === `${protocol}://${cleanHost}`) return true;
+    if (candidateOrigin === `https://${cleanHost}`) return true;
+    if ((!isProd || isLoopbackHost) && candidateOrigin === `http://${cleanHost}`) return true;
+    return false;
+  };
 
   if (origin) {
     if (origin === trustedOrigin) return true;
-    if (host) {
-      const cleanHost = host.split(",")[0].trim();
-      const protocol =
-        request.headers.get("x-forwarded-proto") || (isProd ? "https" : "http");
-      if (origin === `${protocol}://${cleanHost}`) return true;
-      if (!isProd && (origin === `http://${cleanHost}` || origin === `https://${cleanHost}`)) {
-        return true;
-      }
-    }
-    return false;
+    return matchesHostOrigin(origin);
   }
 
   if (referer) {
     try {
       const refOrigin = new URL(referer).origin;
       if (refOrigin === trustedOrigin) return true;
-      if (host) {
-        const cleanHost = host.split(",")[0].trim();
-        if (refOrigin === `https://${cleanHost}` || (!isProd && refOrigin === `http://${cleanHost}`)) {
-          return true;
-        }
-      }
-      return false;
+      return matchesHostOrigin(refOrigin);
     } catch {
       return false;
     }

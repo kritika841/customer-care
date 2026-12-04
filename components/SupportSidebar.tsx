@@ -69,7 +69,7 @@ export default function SupportSidebar({
   securityPendingCount?: number;
   mobileOpen?: boolean;
   onCloseMobile?: () => void;
-  onSelectView?: (view: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => void;
+  onSelectView?: (view: SidebarNavSection) => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const pluralLabel = nomenclature.plural.trim() || "Tickets";
@@ -317,26 +317,14 @@ export default function SupportSidebar({
                 </>
               );
 
-              if (item.key !== "users" && onSelectView) {
+              if (onSelectView) {
                 return (
                   <button
                     key={item.key}
                     type="button"
                     title={isCollapsed ? item.label : undefined}
                     onClick={() => {
-                      onSelectView(
-                        item.key as
-                          | "tickets"
-                          | "queue"
-                          | "comments"
-                          | "delays"
-                          | "calls"
-                          | "security"
-                          | "ai"
-                          | "insights"
-                          | "settings"
-                          | "logs",
-                      );
+                      onSelectView(item.key);
                       onCloseMobile?.();
                     }}
                     className={baseCls}

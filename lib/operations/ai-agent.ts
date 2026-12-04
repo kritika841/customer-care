@@ -1910,9 +1910,9 @@ Return JSON with fields:
       ragChunks: ragChunkTraces,
       orders: storeContext.orders.slice(0, 8).map((o) => ({
         orderCode: o.channelOrderId,
-        status: o.status,
-        awb: o.awb || undefined,
-        total: o.total,
+        status: ordersVerified ? o.status : "[UNVERIFIED - REDACTED]",
+        awb: ordersVerified ? o.awb || undefined : undefined,
+        total: ordersVerified ? o.total : 0,
         verified: ordersVerified,
       })),
       pinnedFacts: {
@@ -2510,7 +2510,10 @@ export async function runAiAgentOnTicket(params: {
         callbackSignal.needed,
     );
     if (shouldScheduleCallback) {
-      const primaryOrder = storeContext.orders[0];
+      // Security: never copy an unverified/mismatched order's customer phone or name into scheduled calls!
+      const isOrderVerifiedForCallback =
+        storeContext.customerVerified !== false && !storeContext.phoneMismatchDetected;
+      const primaryOrder = isOrderVerifiedForCallback ? storeContext.orders[0] : undefined;
       const extractedPhone = storeContext.extractedHints.phones[0] || "";
       const cbReason =
         decision.callbackReason ||

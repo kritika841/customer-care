@@ -39,12 +39,6 @@ function validatePassword(password: string): string | null {
   return null;
 }
 
-function messageOf(error: unknown, fallback: string) {
-  if (error && typeof error === "object" && "message" in error)
-    return String(error.message || fallback);
-  return fallback;
-}
-
 async function hasSupabaseAuthTables(db: ReturnType<typeof getRuntimeEnv>["DB"]): Promise<boolean> {
   const row = await db
     .prepare("SELECT to_regclass('auth.users') AS tbl")
@@ -154,7 +148,7 @@ async function handleGET(request: Request) {
 
     return Response.json({ users, total: users.length, currentUserId: access.user.id });
   } catch (error) {
-    return Response.json({ error: messageOf(error, "Could not load users") }, { status: 500 });
+    return errorResponse(error);
   }
 }
 

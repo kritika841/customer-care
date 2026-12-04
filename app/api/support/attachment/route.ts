@@ -124,6 +124,7 @@ async function GETHandler(r: Request) {
           "Content-Disposition": `${disposition}; filename*=UTF-8''${encodeURIComponent(fileName)}`,
           "Cache-Control": "no-store",
           "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; sandbox",
         },
       });
     }
@@ -150,6 +151,7 @@ async function GETHandler(r: Request) {
           "Content-Disposition": `${remoteDisposition}; filename*=UTF-8''${encodeURIComponent(fileName)}`,
           "Cache-Control": "private, max-age=300",
           "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "default-src 'none'; sandbox",
         },
       });
     }
@@ -169,6 +171,7 @@ async function GETHandler(r: Request) {
         "Content-Disposition": `${disposition}; filename*=UTF-8''${encodeURIComponent(fileName)}`,
         "Cache-Control": "no-store",
         "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
       },
     });
   } catch (e) {

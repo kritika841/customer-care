@@ -1168,7 +1168,7 @@ export default function SocialCommentsView({
                   required
                   value={simCommentText}
                   onChange={(e) => setSimCommentText(e.target.value)}
-                  className="h-9 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs"
+                  className="h-9 min-w-0 flex-1 rounded-lg border border-input bg-background px-2.5 text-xs"
                   placeholder="Type comment or emojis e.g. 🔥😍 or 🤮💩"
                 />
                 <Button
@@ -1490,7 +1490,7 @@ export default function SocialCommentsView({
                           Referenced {c.platform === "instagram" ? "IG" : "FB"}{" "}
                           {c.post.mediaType || "POST"}
                         </span>
-                        {c.post.permalink && (
+                        {c.post.permalink && /^https?:\/\//i.test(c.post.permalink) && (
                           <a
                             href={c.post.permalink}
                             target="_blank"

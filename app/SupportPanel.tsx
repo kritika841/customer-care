@@ -61,6 +61,7 @@ import DelayedOrdersView from "../components/DelayedOrdersView";
 import ScheduledCallsView from "../components/ScheduledCallsView";
 import CancelCallModal from "../components/CancelCallModal";
 import SocialCommentsView from "../components/SocialCommentsView";
+import AdminUsers from "./admin/users/AdminUsers";
 import { SupportModals } from "../components/SupportModals";
 import { Button } from "../components/ui/button";
 import { useEntryDialog } from "./Modal";
@@ -104,6 +105,7 @@ const empty = emptySupportSnapshot;
 export default function SupportPanel({
   active,
   isAdmin = false,
+  userId = "",
   userLabel = "Kritika Singh",
   userEmail = "admin@satmi.in",
   userRole = "admin",
@@ -112,10 +114,11 @@ export default function SupportPanel({
 }: {
   active: boolean;
   isAdmin?: boolean;
+  userId?: string;
   userLabel?: string;
   userEmail?: string;
   userRole?: string;
-  initialView?: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs";
+  initialView?: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs" | "users";
   initialQuery?: string;
 }) {
   const [data, setData] = useState<Data>(empty);
@@ -181,7 +184,7 @@ export default function SupportPanel({
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs">(initialView);
+  const [viewMode, setViewMode] = useState<"tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs" | "users">(initialView);
   const [listLayout, setListLayout] = useState<"grid" | "list">("list");
   const [selectedTickets, setSelectedTickets] = useState<string[]>([]);
   const [bulkAssignee, setBulkAssignee] = useState("");
@@ -485,7 +488,7 @@ export default function SupportPanel({
   }
 
   const selectView = useCallback(
-    (next: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs") => {
+    (next: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs" | "users") => {
       setViewMode(next);
       if (next === "tickets") {
         setQueue("all");
@@ -496,11 +499,12 @@ export default function SupportPanel({
         setChannelFilter("all");
         setPage(1);
         setSelected("");
-      } else if (next === "comments" || next === "delays" || next === "calls" || next === "security") {
+      } else if (next === "comments" || next === "delays" || next === "calls" || next === "security" || next === "users") {
         setSelected("");
       }
       if (typeof window !== "undefined") {
         const url = new URL(window.location.href);
+        url.pathname = "/";
         if (next === "tickets") {
           url.searchParams.delete("view");
         } else {
@@ -1645,6 +1649,10 @@ export default function SupportPanel({
                 onRefresh={() => void loadLogs()}
                 onBack={() => selectView("tickets")}
               />
+            </SupportErrorBoundary>
+          ) : viewMode === "users" && hasAdminRole ? (
+            <SupportErrorBoundary fallbackTitle="User management failed to render">
+              <AdminUsers currentUserId={userId} />
             </SupportErrorBoundary>
           ) : (
             /* VIEW: AI-FIRST AUTONOMOUS TICKET INBOX */
@@ -3447,7 +3455,7 @@ export default function SupportPanel({
       />
 
       <CancelCallModal
-        key={cancelCallTarget?.id || "closed"}
+        key={cancelCallTarget?.id || "cancel-call-closed"}
         call={cancelCallTarget}
         busy={busy}
         onClose={() => setCancelCallTarget(null)}
@@ -3462,7 +3470,7 @@ export default function SupportPanel({
       />
 
       <DeclineReplyModal
-        key={declineTarget?.id || "closed"}
+        key={declineTarget?.id || "decline-closed"}
         ticket={declineTarget}
         isAdmin={hasAdminRole}
         busy={busy}

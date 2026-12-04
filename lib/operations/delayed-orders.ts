@@ -374,9 +374,11 @@ export async function getDelayedOrdersReport(
              'NEW', 'NEW ORDER', 'INVOICED', 'CONFIRMED', 'SELF FULFILLED', 'SELF FULFILED', ''
            )
            AND (COALESCE(shipped_at, '') <> '' OR COALESCE(awb, '') <> '')
+           ${isManager ? "" : "AND id IN (SELECT order_id FROM support_tickets WHERE order_id IS NOT NULL AND assignee_id = ?)"}
          ORDER BY COALESCE(NULLIF(shipped_at, ''), NULLIF(order_date, ''), created_at) ASC
          LIMIT 5000`,
       )
+      .bind(...(isManager ? [] : [u.id]))
       .all<Record<string, unknown>>(),
     db
       .prepare(
@@ -1053,15 +1055,17 @@ export function buildDelayedOrdersXlsx(
   const summaryRows: Array<Array<string | number>> = Array.from(groupCounts.values())
     .sort((a, b) => b.count - a.count)
     .map((g) => [
-      g.aggregator,
-      g.courier,
+      sanitizeSpreadsheetCell(g.aggregator),
+      sanitizeSpreadsheetCell(g.courier),
       g.count,
       Number(g.value.toFixed(2)),
       g.maxDays,
     ]);
   summaryRows.push([
     "TOTAL",
-    `Filter: >= ${meta.minDays} days · Aggregator: ${meta.aggregator} · Exported by ${meta.exportedBy} on ${new Date().toLocaleDateString("en-IN")}`,
+    sanitizeSpreadsheetCell(
+      `Filter: >= ${meta.minDays} days · Aggregator: ${meta.aggregator} · Exported by ${meta.exportedBy} on ${new Date().toLocaleDateString("en-IN")}`,
+    ),
     orders.length,
     Number(orders.reduce((s, o) => s + o.total, 0).toFixed(2)),
     orders.reduce((m, o) => Math.max(m, o.daysSinceShipped), 0),

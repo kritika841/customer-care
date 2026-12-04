@@ -270,6 +270,29 @@ export function cleanTicketPreviewText(raw: string, fallback = ""): string {
   return base || fallback;
 }
 
+const ALLOWED_LEGACY_ATTACHMENT_SUFFIXES = [
+  "fbcdn.net",
+  "cdninstagram.com",
+  "fbsbx.com",
+  "facebook.com",
+  "instagram.com",
+  "satmi.in",
+];
+
+function isTrustedLegacyAttachmentUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return ALLOWED_LEGACY_ATTACHMENT_SUFFIXES.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`),
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function extractLegacyAttachmentUrls(body: string): {
   cleanBody: string;
   urls: string[];
@@ -280,7 +303,7 @@ export function extractLegacyAttachmentUrls(body: string): {
       const parts = inner
         .split(",")
         .map((s) => s.trim())
-        .filter((s) => /^https?:\/\//i.test(s));
+        .filter((s) => isTrustedLegacyAttachmentUrl(s));
       urls.push(...parts);
       return parts.length ? "" : _match;
     })

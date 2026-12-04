@@ -3,6 +3,7 @@
 import SupportPanel from "./SupportPanel";
 
 export default function SupportDashboard({
+  userId = "",
   userLabel,
   userEmail,
   userRole,
@@ -10,17 +11,19 @@ export default function SupportDashboard({
   initialView = "tickets",
   initialQuery = "",
 }: {
+  userId?: string;
   userLabel: string;
   userEmail: string;
   userRole: string;
   isAdmin: boolean;
-  initialView?: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs";
+  initialView?: "tickets" | "queue" | "comments" | "delays" | "calls" | "security" | "ai" | "insights" | "settings" | "logs" | "users";
   initialQuery?: string;
 }) {
   return (
     <SupportPanel
       active={true}
       isAdmin={isAdmin}
+      userId={userId}
       userLabel={userLabel}
       userEmail={userEmail}
       userRole={userRole}

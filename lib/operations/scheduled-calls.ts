@@ -743,7 +743,9 @@ export async function createScheduledCall(
   let customerPhone = String(input.customerPhone || "").trim();
   let customerEmail = String(input.customerEmail || "").trim();
   let orderCode = String(input.orderCode || "").trim();
-  let assignedAgentId = input.assignedAgentId ? String(input.assignedAgentId).trim() : null;
+  const isMgr = manager(u);
+  let assignedAgentId =
+    isMgr && input.assignedAgentId ? String(input.assignedAgentId).trim() : null;
 
   if (ticketId) {
     const tk = await db
@@ -758,6 +760,10 @@ export async function createScheduledCall(
       .bind(ticketId)
       .first<Record<string, unknown>>();
     if (!tk) throw new HttpError(404, "Ticket not found");
+    // Enforce ticket-level RBAC so support_agents cannot read/mutate other agents' tickets
+    if (!isMgr && String(tk.assignee_id || "") !== u.id) {
+      throw new HttpError(403, "You can only schedule calls for tickets assigned to you");
+    }
     if (!customerName) {
       customerName = String(
         tk.customer_name || tk.external_username || tk.customer_email || "",
@@ -990,7 +996,13 @@ export async function updateScheduledCall(
   let nextAgentId = existing.assigned_agent_id ? String(existing.assigned_agent_id) : null;
   let nextAgentName = String(existing.assigned_agent_name || "");
   if (patch.assignedAgentId !== undefined) {
+    if (!manager(u) && patch.assignedAgentId && patch.assignedAgentId !== u.id) {
+      throw new HttpError(403, "Manager access required to reassign calls to another agent");
+    }
     if (!patch.assignedAgentId) {
+      if (!manager(u) && nextAgentId && nextAgentId !== u.id) {
+        throw new HttpError(403, "Manager access required to unassign another agent's call");
+      }
       nextAgentId = null;
       nextAgentName = "";
     } else {

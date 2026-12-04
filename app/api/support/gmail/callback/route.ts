@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { withRequestDatabase } from "../../../../../lib/database";
 import { errorResponse as requestErrorResponse } from "../../../../../lib/http";
 import { after } from "next/server";
@@ -31,7 +32,13 @@ async function GETHandler(r: Request) {
     if (!saved)
       throw new HttpError(400, "Connection request expired. Start again.");
     const state = JSON.parse(saved);
-    if (url.searchParams.get("state") !== state.state || state.user !== u.id)
+    const actualState = Buffer.from(String(url.searchParams.get("state") || ""));
+    const expectedState = Buffer.from(String(state.state || ""));
+    const stateMatches =
+      actualState.length > 0 &&
+      actualState.length === expectedState.length &&
+      timingSafeEqual(actualState, expectedState);
+    if (!stateMatches || state.user !== u.id)
       throw new HttpError(400, "Invalid connection state");
     const code = url.searchParams.get("code");
     if (!code) throw new HttpError(400, "Google authorization was cancelled");
