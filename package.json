@@ -21,6 +21,7 @@
     "local:db": "node --import tsx scripts/local-db.ts",
     "check:support": "node --env-file=.env.local --import tsx scripts/check-operations-config.ts",
     "apply:support": "node --env-file=.env.local --import tsx scripts/apply-operations.ts",
+    "backfill:gmail": "node --env-file=.env.local --import tsx scripts/backfill-gmail.ts",
     "scheduler": "node --env-file=.env.local scripts/scheduler.mjs"
   },
   "dependencies": {

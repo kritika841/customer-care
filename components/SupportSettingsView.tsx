@@ -7,6 +7,7 @@ import {
   ArrowLeft,
   Ban,
   CheckCircle2,
+  History,
   Mail,
   Plus,
   RefreshCw,
@@ -920,6 +921,29 @@ export default function SupportSettingsView({
             </span>
           </div>
 
+          <div className="text-[11px] text-muted-foreground space-y-1">
+            <p>
+              Imports both received customer emails and outbound emails sent directly from{" "}
+              <code className="text-[10px]">{String(data.connection.email || "support@satmi.in")}</code>.
+            </p>
+            {data.connection.connected && (
+              <p>
+                {data.connection.import_since
+                  ? `History window: since ${String(data.connection.import_since)}`
+                  : "History window: past 180 days"}
+                {" · "}
+                {data.connection.import_complete === false
+                  ? "Backfill in progress (auto-continuing)"
+                  : "Up to date"}
+              </p>
+            )}
+            {Boolean(data.connection.last_error) && (
+              <p className="text-amber-700 dark:text-amber-300">
+                {String(data.connection.last_error)}
+              </p>
+            )}
+          </div>
+
           <div className="flex flex-wrap items-center gap-2">
             {adminAccess && data.configured && (
               <a
@@ -937,6 +961,17 @@ export default function SupportSettingsView({
             >
               <RefreshCw size={13} className={busy ? "spin" : ""} /> Sync Now
             </Button>
+            {data.connection.connected && (
+              <Button
+                variant="secondary"
+                size="sm"
+                data-testid="gmail-backfill-6m-btn"
+                disabled={busy}
+                onClick={() => void onAct("gmail_backfill", { days: 180 })}
+              >
+                <History size={13} /> Backfill 6-Month History
+              </Button>
+            )}
           </div>
         </article>
 

@@ -380,6 +380,7 @@ export const emptySupportSnapshot = {
   messages: [],
   events: [],
   orders: [],
+  customerHistory: [],
   templates: [],
   customer: { name: "", email: "", phone: "", city: "", state: "", tags: [] },
   customer360: computeCustomer360([], 0),

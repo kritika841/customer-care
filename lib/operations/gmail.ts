@@ -401,6 +401,124 @@ export function isInboundEmailAuthVerified(headers: Map<string, string>): boolea
   return false;
 }
 
+export const DEFAULT_GMAIL_IMPORT_DAYS = 180;
+
+export function computeGmailImportSince(
+  days = DEFAULT_GMAIL_IMPORT_DAYS,
+  nowMs = Date.now(),
+): string {
+  const safeDays = Number.isFinite(days)
+    ? Math.max(1, Math.min(730, Math.floor(days)))
+    : DEFAULT_GMAIL_IMPORT_DAYS;
+  return new Date(nowMs - safeDays * 86_400_000)
+    .toISOString()
+    .slice(0, 10)
+    .replaceAll("-", "/");
+}
+
+export function splitEmailAddressList(raw: string): string[] {
+  const input = String(raw || "").trim();
+  if (!input) return [];
+  const entries: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let angleDepth = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (ch === '"' && input[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === "<") angleDepth++;
+      else if (ch === ">" && angleDepth > 0) angleDepth--;
+      else if (ch === "," && angleDepth === 0) {
+        if (current.trim()) entries.push(current.trim());
+        current = "";
+        continue;
+      }
+    }
+    current += ch;
+  }
+  if (current.trim()) entries.push(current.trim());
+  return entries;
+}
+
+export function extractOutboundCustomer(
+  headers: Map<string, string>,
+  subject: string,
+  mailboxEmail: string,
+  labelIds?: string[],
+  restrictedDomains: string[] = [],
+): { email: string; displayName: string } | null {
+  const cleanMailbox = String(mailboxEmail || "").trim().toLowerCase();
+  const candidates = [
+    ...splitEmailAddressList(headers.get("to") || ""),
+    ...splitEmailAddressList(headers.get("cc") || ""),
+  ];
+  for (const rawEntry of candidates) {
+    const addr = emailAddress(rawEntry);
+    if (!addr || addr === cleanMailbox) continue;
+    if (restrictedDomains.length && matchesRestrictedDomain(addr, restrictedDomains)) {
+      continue;
+    }
+    if (isAutomatedSupportNoise(headers, addr, subject, labelIds, restrictedDomains)) {
+      continue;
+    }
+    return {
+      email: addr,
+      displayName: rawEntry.trim() || addr,
+    };
+  }
+  return null;
+}
+
+type RawGmailMessage = {
+  id: string;
+  internalDate?: string;
+  labelIds?: string[];
+  snippet?: string;
+  payload?: Part;
+};
+
+type ParsedThreadMessage = {
+  raw: RawGmailMessage;
+  headers: Map<string, string>;
+  from: string;
+  subject: string;
+  replyTo: string;
+  effectiveCustomerEmail: string;
+  authVerified: boolean;
+  outbound: boolean;
+  msgMs: number;
+  msgIso: string;
+  mid: string;
+};
+
+const OUTBOUND_HISTORICAL_RESOLVE_MS = 14 * 86_400_000;
+const INBOUND_HISTORICAL_RESOLVE_MS = 30 * 86_400_000;
+
+export function determineInitialImportedTicketState(params: {
+  latestIsOutbound: boolean;
+  latestMsgMs: number;
+  nowMs?: number;
+}): { status: "open" | "waiting" | "resolved"; resolvedAtIso: string | null } {
+  const nowMs = params.nowMs ?? Date.now();
+  const ageMs = Math.max(0, nowMs - params.latestMsgMs);
+  const latestIso = new Date(params.latestMsgMs).toISOString();
+  if (params.latestIsOutbound) {
+    if (ageMs > OUTBOUND_HISTORICAL_RESOLVE_MS) {
+      return { status: "resolved", resolvedAtIso: latestIso };
+    }
+    return { status: "waiting", resolvedAtIso: null };
+  }
+  if (ageMs > INBOUND_HISTORICAL_RESOLVE_MS) {
+    return { status: "resolved", resolvedAtIso: latestIso };
+  }
+  return { status: "open", resolvedAtIso: null };
+}
+
 async function importThread(
   threadId: string,
   token: string,
@@ -410,16 +528,67 @@ async function importThread(
     "threads/" + encodeURIComponent(threadId) + "?format=full",
     token,
   );
-  const ms = (thread.messages || []).sort(
-    (a: { internalDate: string }, b: { internalDate: string }) =>
-      Number(a.internalDate) - Number(b.internalDate),
+  const ms = ((thread.messages || []) as RawGmailMessage[]).sort(
+    (a, b) => Number(a.internalDate || 0) - Number(b.internalDate || 0),
   );
+  const mbLower = mailbox().toLowerCase();
+  const parsed: ParsedThreadMessage[] = [];
+  for (const m of ms) {
+    if (
+      m.labelIds?.includes("DRAFT") ||
+      m.labelIds?.includes("SPAM") ||
+      m.labelIds?.includes("TRASH")
+    ) {
+      continue;
+    }
+    // Preserve the FIRST (topmost, MTA-prepended) header value so lower sender-forged headers
+    // (especially Authentication-Results) cannot overwrite Gmail's authoritative verdict.
+    const headers = new Map<string, string>();
+    for (const h of (m.payload?.headers || []) as Array<{ name: string; value: string }>) {
+      const k = String(h.name || "").toLowerCase();
+      if (k && !headers.has(k)) {
+        headers.set(k, h.value);
+      }
+    }
+    const from = emailAddress(headers.get("from") || "");
+    const subject = headers.get("subject") || "(No subject)";
+    const replyTo = extractReplyToEmail(headers, from, subject);
+    const effectiveCustomerEmail = replyTo || from;
+    // Web contact-form relays (e.g. mailer@shopify.com) carry user-typed Reply-To addresses
+    // without verifying ownership of that email, so require 2FA phone verification on those threads.
+    const authVerified = replyTo ? false : isInboundEmailAuthVerified(headers);
+    const outbound = Boolean(m.labelIds?.includes("SENT") || from === mbLower);
+    const msgMs = Number(m.internalDate || Date.now());
+    parsed.push({
+      raw: m,
+      headers,
+      from,
+      subject,
+      replyTo,
+      effectiveCustomerEmail,
+      authVerified,
+      outbound,
+      msgMs,
+      msgIso: new Date(msgMs).toISOString(),
+      mid: headers.get("message-id") || "",
+    });
+  }
+  if (!parsed.length) return;
+
+  const hasAnyOutbound = parsed.some((p) => p.outbound);
+  const firstOutbound = parsed.find((p) => p.outbound) || null;
+  const latestInbound = [...parsed].reverse().find((p) => !p.outbound) || null;
+  const latestMsg = parsed[parsed.length - 1];
+
   const db = await operationsDb();
   const threadLockKey = `${mailbox()}:${threadId}`;
   await db.transaction(async (sql) => {
     await sql`SELECT pg_advisory_xact_lock(hashtext(${threadLockKey}))`;
     let [ticket] =
       await sql`SELECT * FROM support_tickets WHERE mailbox=${mailbox()} AND gmail_thread_id=${threadId}`;
+    const existingTicketUpdatedAtMs = ticket?.updated_at
+      ? new Date(String(ticket.updated_at)).getTime()
+      : 0;
     const seenThreadInlineKeys = new Set<string>();
     if (ticket) {
       const priorMsgs = await sql`SELECT attachments FROM support_messages WHERE ticket_id=${ticket.id}`;
@@ -432,79 +601,139 @@ async function importThread(
           if (nm && sz > 0) seenThreadInlineKeys.add(`${nm}:${sz}`);
         }
       }
-    }
-    for (const m of ms) {
-      if (
-        m.labelIds?.includes("DRAFT") ||
-        m.labelIds?.includes("SPAM") ||
-        m.labelIds?.includes("TRASH")
-      )
-        continue;
-      // Preserve the FIRST (topmost, MTA-prepended) header value so lower sender-forged headers
-      // (especially Authentication-Results) cannot overwrite Gmail's authoritative verdict.
-      const headers = new Map<string, string>();
-      for (const h of (m.payload?.headers || []) as Array<{ name: string; value: string }>) {
-        const key = String(h.name || "").toLowerCase();
-        if (key && !headers.has(key)) {
-          headers.set(key, h.value);
+    } else {
+      // Derive ticket metadata from the whole thread so outbound-initiated threads
+      // (both outbound-only and outbound-first followed by customer reply) keep full history.
+      const firstValidInbound = parsed.find((p) => {
+        if (p.outbound || !p.from) return false;
+        if (matchesRestrictedDomain(p.effectiveCustomerEmail, restrictedDomains)) {
+          return false;
+        }
+        const isInboxResponse =
+          hasAnyOutbound || p.headers.has("in-reply-to") || p.headers.has("references");
+        if (
+          !isInboxResponse &&
+          isAutomatedSupportNoise(p.headers, p.from, p.subject, p.raw.labelIds, restrictedDomains)
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      let customerEmail = "";
+      let customerName = "";
+      let ticketReplyTo = "";
+      let ticketAuthVerified = false;
+      let ticketSubject = parsed[0].subject;
+
+      if (firstValidInbound) {
+        customerEmail = firstValidInbound.effectiveCustomerEmail;
+        customerName = firstValidInbound.headers.get("from") || customerEmail;
+        ticketReplyTo = firstValidInbound.replyTo;
+        ticketAuthVerified = firstValidInbound.authVerified;
+        ticketSubject = firstValidInbound.subject || parsed[0].subject;
+      } else if (hasAnyOutbound) {
+        for (const p of parsed) {
+          if (!p.outbound) continue;
+          const recipient = extractOutboundCustomer(
+            p.headers,
+            p.subject,
+            mailbox(),
+            p.raw.labelIds,
+            restrictedDomains,
+          );
+          if (recipient) {
+            customerEmail = recipient.email;
+            customerName = recipient.displayName;
+            ticketSubject = p.subject || parsed[0].subject;
+            // Outbound-initiated threads have not yet had a DKIM/SPF-verified inbound customer email
+            ticketAuthVerified = false;
+            break;
+          }
         }
       }
-      const from = emailAddress(headers.get("from") || "");
-      const subj = headers.get("subject") || "(No subject)";
-      const replyTo = extractReplyToEmail(headers, from, subj);
-      const effectiveCustomerEmail = replyTo || from;
-      // Web contact-form relays (e.g. mailer@shopify.com) carry user-typed Reply-To addresses
-      // without verifying ownership of that email, so require 2FA phone verification on those threads.
-      const authVerified = replyTo ? false : isInboundEmailAuthVerified(headers);
-      const outbound =
-        m.labelIds?.includes("SENT") || from === mailbox().toLowerCase();
-      if (!ticket && outbound) continue;
-      if (!ticket) {
-        const isInboxResponse =
-          headers.has("in-reply-to") || headers.has("references");
-        if (
-          !from ||
-          matchesRestrictedDomain(effectiveCustomerEmail, restrictedDomains) ||
-          (!isInboxResponse &&
-            isAutomatedSupportNoise(headers, from, subj, m.labelIds, restrictedDomains))
-        )
-          continue;
-        const msgIso = new Date(Number(m.internalDate)).toISOString();
-        const slaDueAt = computeSlaDueAt(msgIso, "normal");
-        [ticket] =
-          await sql`INSERT INTO support_tickets(id,mailbox,gmail_thread_id,subject,customer_email,customer_name,reply_to_email,inbound_auth_verified,last_inbound_at,sla_due_at,created_at,updated_at) VALUES(${randomUUID()},${mailbox()},${threadId},${subj},${effectiveCustomerEmail},${headers.get("from") || effectiveCustomerEmail},${replyTo},${authVerified},${msgIso}::timestamptz,${slaDueAt}::timestamptz,${msgIso}::timestamptz,${msgIso}::timestamptz) RETURNING *`;
+
+      if (!customerEmail) return;
+
+      const initialState = determineInitialImportedTicketState({
+        latestIsOutbound: latestMsg.outbound,
+        latestMsgMs: latestMsg.msgMs,
+      });
+      const createdIso = parsed[0].msgIso;
+      const updatedIso = latestMsg.msgIso;
+      const lastInboundIso = latestInbound ? latestInbound.msgIso : null;
+      const firstResponseIso = firstOutbound ? firstOutbound.msgIso : null;
+      const slaDueAt = latestInbound ? computeSlaDueAt(latestInbound.msgIso, "normal") : null;
+
+      [ticket] =
+        await sql`INSERT INTO support_tickets(id,mailbox,gmail_thread_id,subject,customer_email,customer_name,reply_to_email,inbound_auth_verified,status,first_response_at,resolved_at,last_inbound_at,sla_due_at,created_at,updated_at) VALUES(${randomUUID()},${mailbox()},${threadId},${ticketSubject},${customerEmail},${customerName},${ticketReplyTo},${ticketAuthVerified},${initialState.status},${firstResponseIso}::timestamptz,${initialState.resolvedAtIso}::timestamptz,${lastInboundIso}::timestamptz,${slaDueAt}::timestamptz,${createdIso}::timestamptz,${updatedIso}::timestamptz) RETURNING *`;
+      if (initialState.status === "open") {
         await assignWaitingTickets(sql);
-        await supportEvent(sql, "gmail", ticket.id, "created", {});
       }
-      const mid = headers.get("message-id") || "";
-      if (outbound && mid) {
+      await supportEvent(sql, "gmail", ticket.id, "created", {
+        outboundInitiated: Boolean(parsed[0].outbound),
+      });
+    }
+
+    for (const p of parsed) {
+      const m = p.raw;
+      if (p.outbound && p.mid) {
         const existing =
-          await sql`UPDATE support_messages SET gmail_message_id=${m.id},delivery_status='sent',last_error='' WHERE ticket_id=${ticket.id} AND message_id=${mid} AND direction='outbound' AND delivery_status<>'sent' RETURNING id,resolve_after_send`;
+          await sql`UPDATE support_messages SET gmail_message_id=${m.id},delivery_status='sent',last_error='' WHERE ticket_id=${ticket.id} AND message_id=${p.mid} AND direction='outbound' AND delivery_status<>'sent' RETURNING id,resolve_after_send`;
         if (existing.length) {
           if (existing[0].resolve_after_send)
             await sql`UPDATE support_tickets SET status='resolved',resolved_at=COALESCE(resolved_at,now()),first_response_at=COALESCE(first_response_at,now()),version=version+1 WHERE id=${ticket.id}`;
           continue;
         }
+        const alreadySentByMid =
+          await sql`UPDATE support_messages SET gmail_message_id=COALESCE(gmail_message_id,${m.id}) WHERE ticket_id=${ticket.id} AND message_id=${p.mid} AND direction='outbound' AND delivery_status='sent' RETURNING id`;
+        if (alreadySentByMid.length) {
+          continue;
+        }
       }
-      const msgIso = new Date(Number(m.internalDate)).toISOString();
       const cleanedBody = normalizeEmailForStorage(
         messageText(m.payload || {}) || m.snippet || "",
       );
       const dedupedAttachments = attachments(m.payload || {}, seenThreadInlineKeys);
       const inserted =
-        await sql`INSERT INTO support_messages(id,ticket_id,gmail_message_id,message_id,direction,sender,recipients,body,attachments,delivery_status,created_at) VALUES(${randomUUID()},${ticket.id},${m.id},${mid},${outbound ? "outbound" : "inbound"},${headers.get("from") || from},${headers.get("to") || mailbox()},${cleanedBody},${sql.json(dedupedAttachments)},${outbound ? "sent" : "received"},${msgIso}) ON CONFLICT(gmail_message_id) DO NOTHING RETURNING id`;
+        await sql`INSERT INTO support_messages(id,ticket_id,gmail_message_id,message_id,direction,sender,recipients,body,attachments,delivery_status,created_at) VALUES(${randomUUID()},${ticket.id},${m.id},${p.mid},${p.outbound ? "outbound" : "inbound"},${p.headers.get("from") || p.from},${p.headers.get("to") || mailbox()},${cleanedBody},${sql.json(dedupedAttachments)},${p.outbound ? "sent" : "received"},${p.msgIso}) ON CONFLICT(gmail_message_id) DO NOTHING RETURNING id`;
       if (inserted.length) {
-        if (outbound) {
-          await sql`UPDATE support_tickets SET updated_at=GREATEST(updated_at,${msgIso}::timestamptz),first_response_at=COALESCE(first_response_at,${msgIso}::timestamptz),version=version+1 WHERE id=${ticket.id}`;
+        const isNewestInThread = m.id === latestMsg.raw.id;
+        if (p.outbound) {
+          const shouldMoveToWaiting =
+            isNewestInThread &&
+            existingTicketUpdatedAtMs > 0 &&
+            p.msgMs >= existingTicketUpdatedAtMs;
+          await sql`UPDATE support_tickets SET updated_at=GREATEST(updated_at,${p.msgIso}::timestamptz),first_response_at=CASE WHEN first_response_at IS NULL THEN ${p.msgIso}::timestamptz ELSE LEAST(first_response_at,${p.msgIso}::timestamptz) END,status=CASE WHEN ${shouldMoveToWaiting} AND status='open' THEN 'waiting' ELSE status END,version=version+1 WHERE id=${ticket.id}`;
         } else {
+          // Only reopen a resolved/waiting ticket when the newly imported inbound email is actually newer
+          // than the ticket's previous latest activity and is the latest message in the thread.
+          const shouldReopen =
+            isNewestInThread &&
+            existingTicketUpdatedAtMs > 0 &&
+            p.msgMs > existingTicketUpdatedAtMs;
           // Never overwrite an existing ticket's customer_email or escalate inbound_auth_verified via Reply-To
-          await sql`UPDATE support_tickets SET reply_to_email=CASE WHEN ${replyTo}<>'' AND COALESCE(reply_to_email,'')='' THEN ${replyTo} ELSE reply_to_email END, inbound_auth_verified=CASE WHEN inbound_auth_verified=FALSE THEN FALSE ELSE ${authVerified} END, updated_at=GREATEST(updated_at,${msgIso}::timestamptz),last_inbound_at=GREATEST(COALESCE(last_inbound_at,${msgIso}::timestamptz),${msgIso}::timestamptz),status=CASE WHEN status IN ('resolved','waiting') THEN 'open' ELSE status END,resolved_at=CASE WHEN status='resolved' THEN NULL ELSE resolved_at END,sla_due_at=COALESCE(sla_due_at, ${computeSlaDueAt(msgIso, String(ticket.priority || "normal"))}::timestamptz),version=version+1 WHERE id=${ticket.id}`;
+          await sql`UPDATE support_tickets SET reply_to_email=CASE WHEN ${p.replyTo}<>'' AND COALESCE(reply_to_email,'')='' THEN ${p.replyTo} ELSE reply_to_email END, inbound_auth_verified=CASE WHEN inbound_auth_verified=FALSE THEN FALSE ELSE ${p.authVerified} END, updated_at=GREATEST(updated_at,${p.msgIso}::timestamptz),last_inbound_at=GREATEST(COALESCE(last_inbound_at,${p.msgIso}::timestamptz),${p.msgIso}::timestamptz),status=CASE WHEN ${shouldReopen} AND status IN ('resolved','waiting') THEN 'open' ELSE status END,resolved_at=CASE WHEN ${shouldReopen} AND status='resolved' THEN NULL ELSE resolved_at END,sla_due_at=COALESCE(sla_due_at, ${computeSlaDueAt(p.msgIso, String(ticket.priority || "normal"))}::timestamptz),version=version+1 WHERE id=${ticket.id}`;
         }
       }
     }
   });
 }
-export async function syncMailbox() {
+
+export type SyncMailboxResult = {
+  busy?: boolean;
+  reconciling?: boolean;
+  imported?: number;
+  pagesProcessed?: number;
+  importComplete?: boolean;
+  hasMore?: boolean;
+  importSince?: string;
+};
+
+export async function syncMailbox(options?: {
+  maxPages?: number;
+  timeBudgetMs?: number;
+}): Promise<SyncMailboxResult> {
   const db = await operationsDb();
   const lock = await db
     .prepare(
@@ -513,11 +742,19 @@ export async function syncMailbox() {
     .bind(mailbox())
     .first<Record<string, unknown>>();
   if (!lock) return { busy: true };
+  let activeLeaseToken = String(lock.lease_token || "");
+  const maxPages = Math.max(1, Math.min(200, Math.floor(options?.maxPages ?? 3)));
+  const timeBudgetMs = Math.max(5_000, Math.min(240_000, Math.floor(options?.timeBudgetMs ?? 45_000)));
+  const startedAt = Date.now();
   try {
     const token = await bearer();
     const restrictedDomains = await getRestrictedEmailDomains();
     let imported = 0;
-    if (!lock.import_complete) {
+    let pagesProcessed = 0;
+    let importComplete = Boolean(lock.import_complete);
+    const importSince = String(lock.import_since || "") || computeGmailImportSince(DEFAULT_GMAIL_IMPORT_DAYS);
+
+    if (!importComplete) {
       let history = String(lock.history_id || "");
       if (!history) {
         history = String((await gmail("profile", token)).historyId);
@@ -526,23 +763,34 @@ export async function syncMailbox() {
           .bind(history, mailbox())
           .run();
       }
-      const params = new URLSearchParams({
-        maxResults: "30",
-        q: `after:${lock.import_since || "2026/01/01"}`,
-      });
-      if (lock.import_cursor)
-        params.set("pageToken", String(lock.import_cursor));
-      const page = await gmail("threads?" + params, token);
-      for (const t of page.threads || []) {
-        await importThread(t.id, token, restrictedDomains);
-        imported++;
+      let cursor = String(lock.import_cursor || "");
+      while (!importComplete && pagesProcessed < maxPages) {
+        if (pagesProcessed > 0 && Date.now() - startedAt >= timeBudgetMs) {
+          break;
+        }
+        const params = new URLSearchParams({
+          maxResults: "40",
+          q: `after:${importSince}`,
+        });
+        if (cursor) params.set("pageToken", cursor);
+        const page = await gmail("threads?" + params, token);
+        for (const t of page.threads || []) {
+          await importThread(t.id, token, restrictedDomains);
+          imported++;
+        }
+        cursor = String(page.nextPageToken || "");
+        importComplete = !cursor;
+        pagesProcessed++;
+        const refreshed = await db
+          .prepare(
+            "UPDATE support_mailboxes SET import_cursor=?,import_complete=?,import_since=?,sync_lease_until=now()+interval '6 minutes' WHERE email=? RETURNING sync_lease_until::text AS lease_token",
+          )
+          .bind(cursor, importComplete, importSince, mailbox())
+          .first<{ lease_token?: string }>();
+        if (refreshed?.lease_token) {
+          activeLeaseToken = String(refreshed.lease_token);
+        }
       }
-      await db
-        .prepare(
-          "UPDATE support_mailboxes SET import_cursor=?,import_complete=? WHERE email=?",
-        )
-        .bind(page.nextPageToken || "", !page.nextPageToken, mailbox())
-        .run();
     } else {
       let pageToken = "";
       let history = String(lock.history_id);
@@ -564,7 +812,7 @@ export async function syncMailbox() {
               )
               .bind(mailbox())
               .run();
-            return { reconciling: true };
+            return { reconciling: true, hasMore: true, importComplete: false, importSince };
           }
           throw e;
         }
@@ -578,6 +826,7 @@ export async function syncMailbox() {
         history = page.historyId;
         pageToken = page.nextPageToken || "";
         pages++;
+        pagesProcessed = pages;
         if (pages >= 10 && pageToken)
           throw new HttpError(
             503,
@@ -597,7 +846,13 @@ export async function syncMailbox() {
       )
       .bind(mailbox())
       .run();
-    return { imported };
+    return {
+      imported,
+      pagesProcessed,
+      importComplete,
+      hasMore: !importComplete,
+      importSince,
+    };
   } catch (e) {
     await db
       .prepare("UPDATE support_mailboxes SET last_error=? WHERE email=?")
@@ -614,9 +869,52 @@ export async function syncMailbox() {
       .prepare(
         "UPDATE support_mailboxes SET sync_lease_until=NULL WHERE email=? AND sync_lease_until::text=?",
       )
-      .bind(mailbox(),lock.lease_token)
+      .bind(mailbox(), activeLeaseToken)
       .run();
   }
+}
+
+export async function startGmailBackfill(options?: {
+  days?: number;
+  maxPages?: number;
+  timeBudgetMs?: number;
+}): Promise<SyncMailboxResult & { days: number; importSince: string }> {
+  const days = Number.isFinite(options?.days)
+    ? Math.max(1, Math.min(730, Math.floor(Number(options?.days))))
+    : DEFAULT_GMAIL_IMPORT_DAYS;
+  const since = computeGmailImportSince(days);
+  const db = await operationsDb();
+  const row = await db
+    .prepare(
+      "SELECT email, encrypted_refresh_token FROM support_mailboxes WHERE email=?",
+    )
+    .bind(mailbox())
+    .first<{ email: string; encrypted_refresh_token: string }>();
+  if (!row?.encrypted_refresh_token) {
+    throw new HttpError(409, "Connect the Gmail mailbox first");
+  }
+  await db
+    .prepare(
+      `UPDATE support_mailboxes
+       SET import_since = ?,
+           import_cursor = '',
+           import_complete = FALSE,
+           last_error = '',
+           sync_lease_until = CASE WHEN sync_lease_until < now() THEN NULL ELSE sync_lease_until END
+       WHERE email = ?`,
+    )
+    .bind(since, mailbox())
+    .run();
+
+  const syncResult = await syncMailbox({
+    maxPages: options?.maxPages ?? 3,
+    timeBudgetMs: options?.timeBudgetMs ?? 45_000,
+  });
+  return {
+    ...syncResult,
+    days,
+    importSince: since,
+  };
 }
 function cleanHeader(s: string) {
   return s.replace(/[\r\n]/g, " ").trim();

@@ -15,6 +15,11 @@ const {
   isAutomatedSupportNoise,
   extractReplyToEmail,
   isInboundEmailAuthVerified,
+  DEFAULT_GMAIL_IMPORT_DAYS,
+  computeGmailImportSince,
+  splitEmailAddressList,
+  extractOutboundCustomer,
+  determineInitialImportedTicketState,
 } = await import("../lib/operations/gmail");
 const {
   visibleEmailBody,
@@ -2975,6 +2980,90 @@ test("Security hardening regression tests: Reply-To spoofing, fail-closed email 
   });
   assert.equal(memVerdict.flagged, true);
   assert.ok(memVerdict.flags.some((f) => f.code === "pii_or_order_in_memory"));
+});
+
+test("Gmail 6-month backfill window, outbound recipient parsing, and historical status assignment", () => {
+  // 1. Default 6-month (180-day) backfill window calculation & bounds
+  assert.equal(DEFAULT_GMAIL_IMPORT_DAYS, 180);
+  const refNow = Date.UTC(2026, 11, 5, 12, 0, 0); // 2026-12-05
+  assert.equal(computeGmailImportSince(180, refNow), "2026/06/08");
+  assert.equal(computeGmailImportSince(30, refNow), "2026/11/05");
+  assert.equal(computeGmailImportSince(9999, refNow), computeGmailImportSince(730, refNow));
+
+  // 2. Quoted comma-containing display names split cleanly
+  assert.deepEqual(
+    splitEmailAddressList('"Singh, Kritika" <support@satmi.in>, Rahul Sharma <rahul@gmail.com>, priya@yahoo.co.in'),
+    [
+      '"Singh, Kritika" <support@satmi.in>',
+      "Rahul Sharma <rahul@gmail.com>",
+      "priya@yahoo.co.in",
+    ],
+  );
+
+  // 3. Outbound customer extraction skips mailbox self-address, automated & restricted domains, and falls back to Cc
+  const outboundToCustomer = extractOutboundCustomer(
+    new Map([
+      ["from", "Satmi Support <support@satmi.in>"],
+      ["to", "support@satmi.in, Rahul Sharma <rahul@gmail.com>"],
+    ]),
+    "Order #SI0727027 Dispatch Update",
+    "support@satmi.in",
+    ["SENT"],
+    ["blockedvendor.com"],
+  );
+  assert.deepEqual(outboundToCustomer, {
+    email: "rahul@gmail.com",
+    displayName: "Rahul Sharma <rahul@gmail.com>",
+  });
+
+  const outboundCcFallback = extractOutboundCustomer(
+    new Map([
+      ["from", "support@satmi.in"],
+      ["to", "support@satmi.in, noreply@blockedvendor.com"],
+      ["cc", "Ananya <ananya@outlook.com>"],
+    ]),
+    "Replacement shipment details",
+    "support@satmi.in",
+    ["SENT"],
+    ["blockedvendor.com"],
+  );
+  assert.deepEqual(outboundCcFallback, {
+    email: "ananya@outlook.com",
+    displayName: "Ananya <ananya@outlook.com>",
+  });
+
+  const outboundSelfOnly = extractOutboundCustomer(
+    new Map([
+      ["from", "support@satmi.in"],
+      ["to", "support@satmi.in"],
+    ]),
+    "Internal note",
+    "support@satmi.in",
+    ["SENT"],
+  );
+  assert.equal(outboundSelfOnly, null);
+
+  // 4. Initial status for imported threads avoids flooding active queue or triggering AI on historical backfill
+  const twoDaysAgo = refNow - 2 * 86_400_000;
+  const twentyDaysAgo = refNow - 20 * 86_400_000;
+  const sixtyDaysAgo = refNow - 60 * 86_400_000;
+
+  assert.equal(
+    determineInitialImportedTicketState({ latestIsOutbound: true, latestMsgMs: twoDaysAgo, nowMs: refNow }).status,
+    "waiting",
+  );
+  assert.equal(
+    determineInitialImportedTicketState({ latestIsOutbound: true, latestMsgMs: twentyDaysAgo, nowMs: refNow }).status,
+    "resolved",
+  );
+  assert.equal(
+    determineInitialImportedTicketState({ latestIsOutbound: false, latestMsgMs: twoDaysAgo, nowMs: refNow }).status,
+    "open",
+  );
+  assert.equal(
+    determineInitialImportedTicketState({ latestIsOutbound: false, latestMsgMs: sixtyDaysAgo, nowMs: refNow }).status,
+    "resolved",
+  );
 });
 
 

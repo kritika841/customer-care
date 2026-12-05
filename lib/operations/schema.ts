@@ -24,7 +24,7 @@ export async function operationsDb() {
     if (
       exists?.name &&
       (await db
-        .prepare("SELECT version FROM operations_schema_versions WHERE version='0031_callback_queue_and_cancellation'")
+        .prepare("SELECT version FROM operations_schema_versions WHERE version='0032_gmail_six_month_backfill'")
         .first())
     )
       return;
@@ -130,6 +130,12 @@ export async function operationsDb() {
       if (!callbackQueueVersion) {
         await sql.unsafe(SUPPORT_CALLBACK_QUEUE_MIGRATION);
         await sql`INSERT INTO operations_schema_versions(version) VALUES('0031_callback_queue_and_cancellation')`;
+      }
+      const [gmailBackfillVersion] =
+        await sql`SELECT version FROM operations_schema_versions WHERE version='0032_gmail_six_month_backfill'`;
+      if (!gmailBackfillVersion) {
+        await sql.unsafe(SUPPORT_GMAIL_SIX_MONTH_BACKFILL_MIGRATION);
+        await sql`INSERT INTO operations_schema_versions(version) VALUES('0032_gmail_six_month_backfill')`;
       }
     });
     await ensureOptionalExtensionsAndIndexes(db);
@@ -838,6 +844,20 @@ WHERE t.status <> 'resolved'
     WHERE sc.ticket_id = t.id
   )
 ON CONFLICT (id) DO NOTHING;
+`;
+
+const SUPPORT_GMAIL_SIX_MONTH_BACKFILL_MIGRATION = `
+CREATE INDEX IF NOT EXISTS idx_support_tickets_reply_to_email
+  ON support_tickets (LOWER(reply_to_email))
+  WHERE COALESCE(reply_to_email, '') <> '';
+
+UPDATE support_mailboxes
+SET import_since = TO_CHAR((now() AT TIME ZONE 'UTC') - interval '180 days', 'YYYY/MM/DD'),
+    import_cursor = '',
+    import_complete = FALSE,
+    last_error = ''
+WHERE encrypted_refresh_token <> ''
+  AND encrypted_refresh_token <> 'demo-encrypted-refresh-token';
 `;
 
 let pgVectorAvailableCache: boolean | null = null;

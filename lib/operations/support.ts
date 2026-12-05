@@ -38,6 +38,28 @@ import { getSocialCommentsQuickCount } from "./social-comments";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type SupportRow = { [key: string]: any };
 
+export type CustomerHistoryMessage = {
+  id: string;
+  direction: string;
+  sender: string;
+  recipients: string;
+  body: string;
+  delivery_status: string;
+  created_at: string;
+};
+
+export type CustomerHistoryThread = {
+  id: string;
+  ticket_number: number;
+  subject: string;
+  channel: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  canOpen: boolean;
+  messages: CustomerHistoryMessage[];
+};
+
 export type SupportSnapshot = {
   tickets: SupportRow[];
   selectedTicket: SupportRow | null;
@@ -50,6 +72,7 @@ export type SupportSnapshot = {
   messages: SupportRow[];
   events: SupportRow[];
   orders: SupportRow[];
+  customerHistory: CustomerHistoryThread[];
   customer: {
     name: string;
     email: string;
@@ -711,7 +734,7 @@ export async function supportData(
       .all<Record<string, unknown>>(),
     db
       .prepare(
-        "SELECT email,last_sync_at,last_error,watch_expiration,import_complete,encrypted_refresh_token<>'' connected FROM support_mailboxes WHERE email=?",
+        "SELECT email,last_sync_at,last_error,watch_expiration,import_complete,import_since,encrypted_refresh_token<>'' connected FROM support_mailboxes WHERE email=?",
       )
       .bind(mailbox())
       .first<Record<string, unknown>>(),
@@ -750,6 +773,7 @@ export async function supportData(
   let messages: SupportRow[] = [];
   let events: SupportRow[] = [];
   let orders: SupportRow[] = [];
+  let customerHistory: CustomerHistoryThread[] = [];
   let customer: SupportSnapshot["customer"] = {
     name: "",
     email: "",
@@ -1098,24 +1122,119 @@ export async function supportData(
     }
 
     const primaryOrder = orders[0];
-    const pastRow = await db
-      .prepare(
-        `SELECT COUNT(*)::int AS count FROM support_tickets
-         WHERE id <> ?
-           AND (
-             (customer_email <> '' AND LOWER(customer_email) = LOWER(?))
-             OR (? <> '' AND channel = ? AND external_user_id = ?)
-           )`,
-      )
-      .bind(
-        id,
-        resolvedEmail || ticketEmail,
-        externalUserId,
-        channel,
-        externalUserId,
-      )
-      .first<{ count: number }>()
-      .catch(() => ({ count: 0 }));
+    const rawHistoryEmail = String(
+      selectedTicket.reply_to_email || resolvedEmail || ticketEmail || "",
+    )
+      .trim()
+      .toLowerCase();
+    const validHistoryEmail =
+      rawHistoryEmail.includes("@") &&
+      !rawHistoryEmail.endsWith("@facebook.com") &&
+      !rawHistoryEmail.startsWith("@")
+        ? rawHistoryEmail
+        : "";
+    const [pastRow, pastTicketsRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT COUNT(*)::int AS count FROM support_tickets
+           WHERE id <> ?
+             AND (
+               (? <> '' AND (
+                 (customer_email <> '' AND LOWER(customer_email) = LOWER(?))
+                 OR (COALESCE(reply_to_email, '') <> '' AND LOWER(reply_to_email) = LOWER(?))
+               ))
+               OR (? <> '' AND COALESCE(channel, 'email') = ? AND external_user_id = ?)
+             )`,
+        )
+        .bind(
+          id,
+          validHistoryEmail,
+          validHistoryEmail,
+          validHistoryEmail,
+          externalUserId,
+          channel,
+          externalUserId,
+        )
+        .first<{ count: number }>()
+        .catch(() => ({ count: 0 })),
+      db
+        .prepare(
+          `SELECT id, ticket_number, subject, COALESCE(channel, 'email') AS channel,
+                  status, assignee_id, created_at, updated_at
+           FROM support_tickets
+           WHERE id <> ?
+             AND (
+               (? <> '' AND (
+                 (customer_email <> '' AND LOWER(customer_email) = LOWER(?))
+                 OR (COALESCE(reply_to_email, '') <> '' AND LOWER(reply_to_email) = LOWER(?))
+               ))
+               OR (? <> '' AND COALESCE(channel, 'email') = ? AND external_user_id = ?)
+             )
+           ORDER BY updated_at DESC, created_at DESC
+           LIMIT 20`,
+        )
+        .bind(
+          id,
+          validHistoryEmail,
+          validHistoryEmail,
+          validHistoryEmail,
+          externalUserId,
+          channel,
+          externalUserId,
+        )
+        .all<Record<string, unknown>>()
+        .catch(() => ({ results: [] as Record<string, unknown>[] })),
+    ]);
+
+    const pastTicketRows = pastTicketsRes.results || [];
+    if (pastTicketRows.length > 0) {
+      const pastIds = pastTicketRows.map((row) => String(row.id));
+      const pastMsgsRes = await db
+        .prepare(
+          `SELECT id, ticket_id, direction, sender, recipients, body, delivery_status, created_at
+           FROM support_messages
+           WHERE ticket_id = ANY(?::text[])
+             AND direction IN ('inbound', 'outbound')
+             AND delivery_status <> 'ai_draft'
+           ORDER BY created_at ASC, id ASC
+           LIMIT 120`,
+        )
+        .bind(pastIds)
+        .all<Record<string, unknown>>()
+        .catch(() => ({ results: [] as Record<string, unknown>[] }));
+
+      const msgsByTicket = new Map<string, CustomerHistoryMessage[]>();
+      for (const m of pastMsgsRes.results || []) {
+        const tid = String(m.ticket_id || "");
+        if (!tid) continue;
+        const arr = msgsByTicket.get(tid) || [];
+        arr.push({
+          id: String(m.id || ""),
+          direction: String(m.direction || "inbound"),
+          sender: String(m.sender || ""),
+          recipients: String(m.recipients || ""),
+          body: String(m.body || ""),
+          delivery_status: String(m.delivery_status || ""),
+          created_at: String(m.created_at || ""),
+        });
+        msgsByTicket.set(tid, arr);
+      }
+
+      customerHistory = pastTicketRows.map((row) => {
+        const tid = String(row.id || "");
+        return {
+          id: tid,
+          ticket_number: Number(row.ticket_number || 0),
+          subject: String(row.subject || "(No subject)"),
+          channel: String(row.channel || "email"),
+          status: String(row.status || "open"),
+          created_at: String(row.created_at || ""),
+          updated_at: String(row.updated_at || ""),
+          canOpen: canManage || String(row.assignee_id || "") === u.id,
+          messages: msgsByTicket.get(tid) || [],
+        };
+      });
+    }
 
     customer360 = computeCustomer360(orders, Number(pastRow?.count || 0));
 
@@ -1233,6 +1352,7 @@ export async function supportData(
     messages,
     events,
     orders,
+    customerHistory,
     customer,
     customer360,
     linkedCustomer,

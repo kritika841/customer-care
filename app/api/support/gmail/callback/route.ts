@@ -12,6 +12,8 @@ import {
   tokenRequest,
   gmail,
   encrypt,
+  computeGmailImportSince,
+  DEFAULT_GMAIL_IMPORT_DAYS,
 } from "../../../../../lib/operations/gmail";
 import { errorResponse, getTrustedAppOrigin, HttpError } from "../../../../../lib/http";
 export const maxDuration=300;
@@ -57,10 +59,7 @@ async function GETHandler(r: Request) {
         "Google did not grant offline access. Reconnect and grant the requested permissions.",
       );
     const db = await operationsDb();
-    const since = new Date(Date.now() - 30 * 86400000)
-      .toISOString()
-      .slice(0, 10)
-      .replaceAll("-", "/");
+    const since = computeGmailImportSince(DEFAULT_GMAIL_IMPORT_DAYS);
     await db
       .prepare(
         `INSERT INTO support_mailboxes(email,encrypted_refresh_token,connected_by,import_since) VALUES(?,?,?,?) ON CONFLICT(email) DO UPDATE SET encrypted_refresh_token=EXCLUDED.encrypted_refresh_token,connected_by=EXCLUDED.connected_by,last_error=''`,

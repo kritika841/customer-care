@@ -47,7 +47,21 @@ async function GETHandler(r: Request) {
     const linked = await autoLinkTicketsToOrders(80).catch(() => null);
     const ai = await autoDraftPendingInboundTickets(15).catch(() => null);
     const aiCallbacks = await scanAndScheduleAiCallbacks(undefined, 60).catch(() => null);
-    return Response.json({ ok: true, gmail, meta, socialComments, shopify, velocity, linked, ai, aiCallbacks });
+    const hasMore = Boolean(
+      gmail && typeof gmail === "object" && "hasMore" in gmail && gmail.hasMore,
+    );
+    return Response.json({
+      ok: true,
+      hasMore,
+      gmail,
+      meta,
+      socialComments,
+      shopify,
+      velocity,
+      linked,
+      ai,
+      aiCallbacks,
+    });
   } catch (e) {
     return errorResponse(e);
   }

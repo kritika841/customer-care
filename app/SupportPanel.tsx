@@ -41,6 +41,9 @@ import {
   Ban,
   ShieldAlert,
   ShieldCheck,
+  History,
+  ChevronDown,
+  ChevronRight,
 } from "lucide-react";
 import SupportSidebar from "../components/SupportSidebar";
 import SupportTopBar from "../components/SupportTopBar";
@@ -223,6 +226,7 @@ export default function SupportPanel({
 
   const { requestEntry, dialog } = useEntryDialog();
   const [loaded, setLoaded] = useState(false);
+  const [pastHistoryOpen, setPastHistoryOpen] = useState(false);
   const [deferredSearch, setDeferredSearch] = useState(search);
 
   useEffect(() => {
@@ -540,6 +544,7 @@ export default function SupportPanel({
 
   const openTicket = (ticketId: string) => {
     setSelected(ticketId);
+    setPastHistoryOpen(false);
     setBody("");
     setCraftedReply(null);
     setSecurityBlockBanner(null);
@@ -705,7 +710,7 @@ export default function SupportPanel({
             ...b,
           }),
           signal: AbortSignal.timeout(
-            ["sync", "ai_batch_triage", "ai_run_ticket", "ai_knowledge_sync", "ai_knowledge_reembed", "ai_simulate"].includes(action)
+            ["sync", "gmail_backfill", "ai_batch_triage", "ai_run_ticket", "ai_knowledge_sync", "ai_knowledge_reembed", "ai_simulate"].includes(action)
               ? 180000
               : 60000
           ),
@@ -2451,6 +2456,117 @@ export default function SupportPanel({
             {/* LEFT/CENTER: CHAT THREAD + COMPOSER */}
             <section className="min-w-0 min-h-0 flex flex-col bg-muted/20 dark:bg-background overflow-hidden">
               <div className="flex-1 overflow-y-auto px-4 sm:px-8 py-5 space-y-3">
+                {Array.isArray(data.customerHistory) && data.customerHistory.length > 0 && (() => {
+                  const historyThreads = data.customerHistory;
+                  const totalPastMessages = historyThreads.reduce(
+                    (sum, th) => sum + (th.messages?.length || 0),
+                    0,
+                  );
+                  return (
+                    <div
+                      data-testid="past-customer-history"
+                      className="rounded-2xl border border-border bg-card/85 shadow-xs overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setPastHistoryOpen((v) => !v)}
+                        className="w-full flex items-center justify-between gap-3 px-4 py-2.5 text-left hover:bg-muted/40 transition cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <History size={14} className="shrink-0 text-primary" />
+                          <span className="text-xs font-semibold text-foreground truncate">
+                            Previous Mail &amp; Conversations ({historyThreads.length} thread
+                            {historyThreads.length === 1 ? "" : "s"}
+                            {totalPastMessages > 0 ? ` · ${totalPastMessages} messages` : ""})
+                          </span>
+                        </div>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-primary shrink-0">
+                          {pastHistoryOpen ? "Hide history" : "Show full history"}
+                          {pastHistoryOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                        </span>
+                      </button>
+
+                      {pastHistoryOpen && (
+                        <div className="border-t border-border divide-y divide-border max-h-96 overflow-y-auto bg-muted/15">
+                          {historyThreads.map((th) => {
+                            const st = getStatusBadgeStyle(th.status);
+                            return (
+                              <div key={th.id} className="px-4 py-3 space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                                    <span className="font-mono text-[11px] font-semibold text-muted-foreground">
+                                      #{String(th.ticket_number).padStart(4, "0")}
+                                    </span>
+                                    <strong className="text-xs font-semibold text-foreground truncate max-w-[360px]">
+                                      {th.subject}
+                                    </strong>
+                                    <span
+                                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${st.badge}`}
+                                    >
+                                      {st.label}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <time className="text-[10px] text-muted-foreground">
+                                      {formatShortDate(th.updated_at || th.created_at)}
+                                    </time>
+                                    {th.canOpen && (
+                                      <button
+                                        type="button"
+                                        onClick={() => openTicket(th.id)}
+                                        className="inline-flex items-center gap-1 rounded-full border border-primary/35 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
+                                      >
+                                        Open <ArrowUpRight size={10} />
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {th.messages.length > 0 ? (
+                                  <div className="space-y-1.5 pl-2 border-l-2 border-border/80">
+                                    {th.messages.map((pm) => {
+                                      const pmOutbound = pm.direction === "outbound";
+                                      const preview = visibleEmailBody(pm.body || "");
+                                      return (
+                                        <div
+                                          key={pm.id}
+                                          className={`rounded-xl border px-3 py-2 text-xs ${
+                                            pmOutbound
+                                              ? "border-primary/25 bg-primary/5"
+                                              : "border-border bg-card"
+                                          }`}
+                                        >
+                                          <div className="flex items-center justify-between gap-2 text-[10px] text-muted-foreground mb-1">
+                                            <span className="font-semibold text-foreground truncate">
+                                              {pmOutbound
+                                                ? `Satmi Support (Sent) · ${pm.sender || data.connection.email}`
+                                                : pm.sender || activeCustomer.name || "Customer"}
+                                            </span>
+                                            <time className="shrink-0">
+                                              {formatShortDate(pm.created_at)}
+                                            </time>
+                                          </div>
+                                          <p className="text-xs leading-relaxed text-foreground/90 whitespace-pre-wrap break-words">
+                                            {preview || "(Empty message)"}
+                                          </p>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                ) : (
+                                  <p className="text-[11px] text-muted-foreground pl-2">
+                                    No messages archived in this thread.
+                                  </p>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
+
                 {chatMessages.length === 0 ? (
                   <div className="h-full flex flex-col items-center justify-center text-center text-muted-foreground py-12 gap-2">
                     <MessageSquare size={26} className="opacity-40" />
@@ -3407,6 +3523,8 @@ export default function SupportPanel({
               }
               orders={data.orders || []}
               events={(data.events as Event[]) || []}
+              customerHistory={data.customerHistory || []}
+              onOpenTicket={(tid) => openTicket(tid)}
               scheduledCalls={(data.scheduledCalls || []) as ScheduledCallItem[]}
               agents={(data.agents || []).map((a) => ({
                 user_id: String(a.user_id),

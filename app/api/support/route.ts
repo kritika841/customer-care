@@ -12,7 +12,7 @@ import {
   supportInsights,
   ticketAccess,
 } from "../../../lib/operations/support";
-import { syncMailbox, flushOutbox } from "../../../lib/operations/gmail";
+import { syncMailbox, flushOutbox, startGmailBackfill } from "../../../lib/operations/gmail";
 import {
   connectMetaToken,
   listMetaPages,
@@ -2107,6 +2107,28 @@ async function POSTHandler(r: Request) {
         ok: true,
         ...cleared,
         notice: `Removed ${cleared.deletedComments} simulated comment(s) and ${cleared.deletedPosts} simulated post(s).`,
+      });
+    }
+
+    if (b.action === "gmail_backfill") {
+      if (!manager(u)) throw new HttpError(403, "Manager access required to run Gmail history backfill");
+      const requestedDays = Number(b.days || 180);
+      const result = await startGmailBackfill({
+        days: Number.isFinite(requestedDays) ? requestedDays : 180,
+        maxPages: 3,
+        timeBudgetMs: 45_000,
+      });
+      await autoLinkTicketsToOrders(80).catch(() => null);
+      const importedCount = Number(result.imported || 0);
+      const notice = result.busy
+        ? "Gmail sync is already running in the background. It will pick up the 6-month backfill automatically."
+        : result.hasMore
+          ? `Started ${result.days}-day Gmail backfill (since ${result.importSince}): imported ${importedCount} thread(s) in this batch. Remaining threads will continue syncing automatically every minute (or click Sync Now to advance immediately).`
+          : `Completed ${result.days}-day Gmail backfill (since ${result.importSince}): ${importedCount} thread(s) synced including sent mail history.`;
+      return Response.json({
+        ok: true,
+        ...result,
+        notice,
       });
     }
 

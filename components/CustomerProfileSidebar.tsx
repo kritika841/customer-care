@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  History,
   Link2,
   LockKeyhole,
   Mail,
@@ -28,6 +29,7 @@ import {
 import { Button } from "./ui/button";
 import { readJson } from "../lib/http";
 import type { Customer360Summary } from "../lib/operations/sla";
+import type { CustomerHistoryThread } from "../lib/operations/support";
 import type { ScheduledCallItem, ScheduledCallStatus } from "../lib/operations/scheduled-calls";
 import { describeCallTiming, formatCallDateTime, toDateTimeLocalValue } from "../lib/support-ui";
 
@@ -99,6 +101,8 @@ export default function CustomerProfileSidebar({
   linkedCustomer,
   orders,
   events,
+  customerHistory = [],
+  onOpenTicket,
   scheduledCalls = [],
   agents = [],
   canManage = false,
@@ -146,6 +150,8 @@ export default function CustomerProfileSidebar({
   };
   orders: OrderItem[];
   events: EventItem[];
+  customerHistory?: CustomerHistoryThread[];
+  onOpenTicket?: (ticketId: string) => void;
   scheduledCalls?: ScheduledCallItem[];
   agents?: Array<{ user_id: string; name: string }>;
   canManage?: boolean;
@@ -909,6 +915,49 @@ export default function CustomerProfileSidebar({
               <span className="block text-[10px] text-muted-foreground">
                 {customer360.deliveredOrders} delivered
               </span>
+            </div>
+          </div>
+        )}
+
+        {/* Past Email & Support Conversations */}
+        {customerHistory.length > 0 && (
+          <div className="space-y-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <History size={12} className="text-primary" />
+              Past Conversations ({customerHistory.length})
+            </span>
+            <div className="space-y-1.5 max-h-56 overflow-y-auto pr-0.5">
+              {customerHistory.map((th) => {
+                const outboundCount = th.messages.filter((m) => m.direction === "outbound").length;
+                const inboundCount = th.messages.filter((m) => m.direction === "inbound").length;
+                return (
+                  <div
+                    key={th.id}
+                    className="rounded-xl border border-border bg-background p-2.5 text-xs space-y-1"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <strong className="block text-xs font-semibold text-foreground truncate">
+                          #{String(th.ticket_number).padStart(4, "0")} · {th.subject}
+                        </strong>
+                        <span className="block text-[10px] text-muted-foreground">
+                          {formatShortDate(th.updated_at || th.created_at)} ·{" "}
+                          {inboundCount} in / {outboundCount} sent · {th.status}
+                        </span>
+                      </div>
+                      {th.canOpen && onOpenTicket && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenTicket(th.id)}
+                          className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-primary/35 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary hover:bg-primary hover:text-primary-foreground transition cursor-pointer"
+                        >
+                          Open
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
