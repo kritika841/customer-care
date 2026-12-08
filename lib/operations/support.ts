@@ -210,81 +210,24 @@ export async function supportEvent(
   await sql`INSERT INTO support_events(ticket_id,actor_id,action,details) VALUES(${id},${u},${action},${JSON.stringify(details)})`;
 }
 
-export async function assignWaitingTickets(sql: TransactionSql) {
-  const [hasWaiting] = await sql`
-    SELECT 1 AS found
-    FROM support_tickets
-    WHERE assignee_id IS NULL AND status IN ('open', 'in_progress', 'waiting')
-    LIMIT 1
-  `;
-  if (!hasWaiting) return;
-
-  await sql`SELECT pg_advisory_xact_lock(421995)`;
-  const agentRows = await sql`
-    SELECT a.user_id,
-           COALESCE(a.max_open_tickets, 25)::int AS max_open_tickets,
-           a.preferred_channels,
-           COUNT(t.id)::int AS load
-    FROM support_agents a
-    LEFT JOIN support_tickets t
-      ON t.assignee_id = a.user_id AND t.status <> 'resolved'
-    WHERE a.available AND a.role = 'support_agent'
-    GROUP BY a.user_id, a.max_open_tickets, a.preferred_channels
-  `;
-  if (!agentRows.length) return;
-
-  const agents = agentRows.map((a) => ({
-    user_id: String(a.user_id),
-    max_open_tickets: Math.max(1, Number(a.max_open_tickets || 25)),
-    preferred_channels: normalizePreferredChannels(a.preferred_channels),
-    load: Number(a.load || 0),
-  }));
-
-  const waiting = await sql`
-    SELECT id, COALESCE(channel, 'email') AS channel
-    FROM support_tickets
-    WHERE assignee_id IS NULL AND status IN ('open', 'in_progress', 'waiting')
-    ORDER BY created_at, id
-    FOR UPDATE
-  `;
-
-  for (const ticket of waiting) {
-    const ticketChannel = String(ticket.channel || "email");
-    const eligible = agents.filter((a) => a.load < a.max_open_tickets);
-    if (!eligible.length) break;
-
-    eligible.sort((a, b) => {
-      const aAff = a.preferred_channels.includes(ticketChannel) ? 0 : 1;
-      const bAff = b.preferred_channels.includes(ticketChannel) ? 0 : 1;
-      if (aAff !== bAff) return aAff - bAff;
-      if (a.load !== b.load) return a.load - b.load;
-      return a.user_id.localeCompare(b.user_id);
-    });
-
-    const chosen = eligible[0];
-    await sql`UPDATE support_tickets SET assignee_id=${chosen.user_id},updated_at=now() WHERE id=${ticket.id}`;
-    await supportEvent(sql, "system", String(ticket.id), "auto_assigned", {
-      agentId: chosen.user_id,
-      channel: ticketChannel,
-      load: chosen.load + 1,
-      maxOpenTickets: chosen.max_open_tickets,
-    });
-    chosen.load += 1;
-  }
+export async function assignWaitingTickets(_sql: TransactionSql) {
+  // Shared inbox mode: support queries are visible to all support team members
+  // rather than being auto-divided up to per-agent open caps.
+  void _sql;
+  return;
 }
 
 export async function ticketAccess(
   sql: TransactionSql,
   id: string,
-  u: DashboardUser,
+  _u: DashboardUser,
   lock = true,
 ) {
+  void _u;
   const [t] = lock
     ? await sql`SELECT * FROM support_tickets WHERE id=${id} FOR UPDATE`
     : await sql`SELECT * FROM support_tickets WHERE id=${id}`;
   if (!t) throw new HttpError(404, "Ticket not found");
-  if (!manager(u) && t.assignee_id !== u.id)
-    throw new HttpError(403, "This ticket is not assigned to you");
   return t;
 }
 
@@ -443,10 +386,6 @@ export async function supportData(
 
   const clauses: string[] = [];
   const values: unknown[] = [];
-  if (!canManage) {
-    clauses.push("support_tickets.assignee_id=?");
-    values.push(u.id);
-  }
   if (queue === "mine") {
     clauses.push("support_tickets.assignee_id=?");
     values.push(u.id);
@@ -519,8 +458,8 @@ export async function supportData(
     values.push(search, search, search, search, search);
   }
   const where = clauses.join(" AND ") || "TRUE";
-  const summaryWhere = canManage ? "TRUE" : "assignee_id=?";
-  const summaryValues = canManage ? [] : [u.id];
+  const summaryWhere = "TRUE";
+  const summaryValues: unknown[] = [];
 
   const latestActivityExpr = `COALESCE(latest_msg.msg_at, latest_inbound.customer_at, support_tickets.last_inbound_at, support_tickets.created_at)`;
   const orderByClause =
@@ -815,13 +754,11 @@ export async function supportData(
 
   if (id) {
     selectedTicket = await db
-      .prepare(
-        `SELECT * FROM support_tickets WHERE id=?${canManage ? "" : " AND assignee_id=?"}`,
-      )
-      .bind(...(canManage ? [id] : [id, u.id]))
+      .prepare("SELECT * FROM support_tickets WHERE id=?")
+      .bind(id)
       .first<SupportRow>();
     if (!selectedTicket)
-      throw new HttpError(404, "Ticket not found or not assigned to you");
+      throw new HttpError(404, "Ticket not found");
 
     const channel = String(selectedTicket.channel || "email");
     const externalUserId = String(selectedTicket.external_user_id || "");
@@ -1230,7 +1167,7 @@ export async function supportData(
           status: String(row.status || "open"),
           created_at: String(row.created_at || ""),
           updated_at: String(row.updated_at || ""),
-          canOpen: canManage || String(row.assignee_id || "") === u.id,
+          canOpen: true,
           messages: msgsByTicket.get(tid) || [],
         };
       });

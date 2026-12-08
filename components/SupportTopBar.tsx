@@ -45,7 +45,6 @@ export default function SupportTopBar({
   onToggleApprovalMode?: () => void;
 }) {
   const singularLabel = nomenclature.singular.trim() || "Ticket";
-  const pluralLabel = nomenclature.plural.trim() || "Tickets";
   const router = useRouter();
   const [localSearch, setLocalSearch] = useState("");
   const isControlledSearch = typeof onSearchChange === "function";
@@ -92,11 +91,7 @@ export default function SupportTopBar({
               type="text"
               value={currentSearch}
               onChange={(e) => handleSearchInput(e.target.value)}
-              placeholder={
-                canManage
-                  ? `Search customer, order, ${singularLabel.toLowerCase()} #…`
-                  : `Search your ${pluralLabel.toLowerCase()}…`
-              }
+              placeholder={`Search customer, order, ${singularLabel.toLowerCase()} #…`}
               className="h-9 w-full rounded-full border border-input bg-muted/40 pl-9 pr-8 text-xs text-foreground placeholder:text-muted-foreground outline-none transition focus:bg-background focus:border-ring focus:ring-2 focus:ring-ring/20"
             />
             {currentSearch && (

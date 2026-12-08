@@ -1,6 +1,5 @@
 import { deflateRawSync } from "node:zlib";
 import { operationsDb } from "./schema";
-import { manager } from "./access";
 import { buildCourierTrackingUrl } from "./rag";
 import type { DashboardUser } from "../auth/access";
 
@@ -331,11 +330,11 @@ export async function getDelayedShipmentsQuickCount(minDays = 7, lookbackDays = 
 }
 
 export async function getDelayedOrdersReport(
-  u: DashboardUser,
+  _u: DashboardUser,
   rawFilters: DelayedOrdersFilters = {},
 ): Promise<DelayedOrdersReport> {
+  void _u;
   const db = await operationsDb();
-  const isManager = manager(u);
 
   const minDays = Math.max(1, Math.min(365, Number(rawFilters.minDays ?? 7) || 7));
   const lookbackDays =
@@ -374,21 +373,17 @@ export async function getDelayedOrdersReport(
              'NEW', 'NEW ORDER', 'INVOICED', 'CONFIRMED', 'SELF FULFILLED', 'SELF FULFILED', ''
            )
            AND (COALESCE(shipped_at, '') <> '' OR COALESCE(awb, '') <> '')
-           ${isManager ? "" : "AND id IN (SELECT order_id FROM support_tickets WHERE order_id IS NOT NULL AND assignee_id = ?)"}
          ORDER BY COALESCE(NULLIF(shipped_at, ''), NULLIF(order_date, ''), created_at) ASC
          LIMIT 5000`,
       )
-      .bind(...(isManager ? [] : [u.id]))
       .all<Record<string, unknown>>(),
     db
       .prepare(
         `SELECT t.id, t.ticket_number, t.order_id, t.status, t.subject, t.updated_at
          FROM support_tickets t
          WHERE t.order_id IS NOT NULL
-           ${isManager ? "" : "AND t.assignee_id = ?"}
          ORDER BY t.updated_at DESC`,
       )
-      .bind(...(isManager ? [] : [u.id]))
       .all<{
         id: string;
         ticket_number: number;
@@ -601,8 +596,7 @@ export async function getDelayedOrdersReport(
          ORDER BY sm2.created_at DESC, sm2.id DESC
          LIMIT 1
        ) li ON TRUE
-       WHERE ${isManager ? "TRUE" : "t.assignee_id = ?"}
-         AND (
+       WHERE (
            LOWER(COALESCE(t.subject, '') || ' ' || COALESCE(t.ai_summary, '') || ' ' || COALESCE(li.body, '')) ~* ?
            OR EXISTS (
              SELECT 1 FROM jsonb_array_elements_text(COALESCE(t.tags, '[]'::jsonb)) tg
@@ -621,7 +615,7 @@ export async function getDelayedOrdersReport(
                 COALESCE(lm.created_at, t.updated_at) DESC
        LIMIT 250`,
     )
-    .bind(...(isManager ? [DELAY_QUERY_REGEX_SQL] : [u.id, DELAY_QUERY_REGEX_SQL]))
+    .bind(DELAY_QUERY_REGEX_SQL)
     .all<Record<string, unknown>>()
     .catch(() => ({ results: [] as Record<string, unknown>[] }));
 

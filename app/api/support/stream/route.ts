@@ -1,6 +1,6 @@
 import { withRequestDatabase } from "../../../../lib/database";
 import { errorResponse } from "../../../../lib/http";
-import { access, manager } from "../../../../lib/operations/access";
+import { access } from "../../../../lib/operations/access";
 import { operationsDb } from "../../../../lib/operations/schema";
 
 export const dynamic = "force-dynamic";
@@ -28,7 +28,6 @@ function activeViewers(raw: unknown, excludeUserId: string) {
 async function GETHandler(r: Request) {
   try {
     const u = await access(r, "support");
-    const canManage = manager(u);
     const ticketId = new URL(r.url).searchParams.get("ticket") || "";
     const db = await operationsDb();
 
@@ -55,27 +54,20 @@ async function GETHandler(r: Request) {
       async start(controller) {
         const pushSnapshot = async (force = false) => {
           if (closed) return;
-          const summary = canManage
-            ? await db
-                .prepare(
-                  "SELECT COUNT(*)::int AS count, COALESCE(MAX(updated_at)::text, '') AS max_updated FROM support_tickets",
-                )
-                .first<{ count: number; max_updated: string }>()
-            : await db
-                .prepare(
-                  "SELECT COUNT(*)::int AS count, COALESCE(MAX(updated_at)::text, '') AS max_updated FROM support_tickets WHERE assignee_id = ?",
-                )
-                .bind(u.id)
-                .first<{ count: number; max_updated: string }>();
+          const summary = await db
+            .prepare(
+              "SELECT COUNT(*)::int AS count, COALESCE(MAX(updated_at)::text, '') AS max_updated FROM support_tickets",
+            )
+            .first<{ count: number; max_updated: string }>();
 
           let selectedVersion: number | null = null;
           let viewers: Array<{ userId: string; name: string; at: string }> = [];
           if (ticketId) {
             const ticketRow = await db
               .prepare(
-                `SELECT version, viewing_by FROM support_tickets WHERE id = ?${canManage ? "" : " AND assignee_id = ?"}`,
+                "SELECT version, viewing_by FROM support_tickets WHERE id = ?",
               )
-              .bind(...(canManage ? [ticketId] : [ticketId, u.id]))
+              .bind(ticketId)
               .first<{ version: number; viewing_by: unknown }>()
               .catch(() => null);
             if (ticketRow) {

@@ -1794,9 +1794,7 @@ export default function SupportPanel({
                   <p className="text-xs text-muted-foreground max-w-sm">
                     {search
                       ? "Try clearing your search or switching channels."
-                      : canManage
-                        ? "Customer emails, Instagram DMs, and Facebook messages will appear here."
-                        : "Assigned customer support queries will show here."}
+                      : "Customer emails, Instagram DMs, and Facebook messages will appear here."}
                   </p>
                 </div>
               ) : listLayout === "list" ? (

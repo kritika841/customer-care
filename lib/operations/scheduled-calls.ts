@@ -443,10 +443,6 @@ export async function getScheduledCallsQuickCount(
 }> {
   const db = await operationsDb();
   const canManage = manager(u);
-  const where = canManage
-    ? "TRUE"
-    : "(assigned_agent_id = ? OR assigned_agent_id IS NULL)";
-  const params = canManage ? [] : [u.id];
   const row = await db
     .prepare(
       `SELECT
@@ -454,10 +450,8 @@ export async function getScheduledCallsQuickCount(
          COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at < now())::int AS overdue,
          COUNT(*) FILTER (WHERE status = 'scheduled' AND scheduled_at IS NULL)::int AS needs_timing,
          COUNT(*) FILTER (WHERE status = 'cancelled' AND cancel_reviewed_at IS NULL)::int AS unreviewed_cancelled
-       FROM support_scheduled_calls
-       WHERE ${where}`,
+       FROM support_scheduled_calls`,
     )
-    .bind(...params)
     .first<{
       scheduled: number;
       overdue: number;
@@ -512,10 +506,7 @@ export async function getScheduledCallsReport(
   const clauses: string[] = [];
   const params: unknown[] = [];
 
-  if (!canManage) {
-    clauses.push("(sc.assigned_agent_id = ? OR sc.assigned_agent_id IS NULL)");
-    params.push(u.id);
-  } else if (filters.assigneeId && filters.assigneeId !== "all") {
+  if (filters.assigneeId && filters.assigneeId !== "all") {
     if (filters.assigneeId === "unassigned") {
       clauses.push("sc.assigned_agent_id IS NULL");
     } else {
@@ -547,10 +538,8 @@ export async function getScheduledCallsReport(
   }
 
   const whereSql = clauses.length ? clauses.join(" AND ") : "TRUE";
-  const scopeWhere = canManage
-    ? "TRUE"
-    : "(assigned_agent_id = ? OR assigned_agent_id IS NULL)";
-  const scopeParams = canManage ? [] : [u.id];
+  const scopeWhere = "TRUE";
+  const scopeParams: unknown[] = [];
 
   const [callRows, summaryRow, cancelledAdminRows, pendingReqRows, agentRows] = await Promise.all([
     db
@@ -652,11 +641,9 @@ export async function getScheduledCallsReport(
              SELECT 1 FROM support_scheduled_calls sc2
              WHERE sc2.ticket_id = t.id
            )
-           ${canManage ? "" : "AND (t.assignee_id = ? OR t.assignee_id IS NULL)"}
          ORDER BY COALESCE(esc.created_at, t.updated_at) DESC
          LIMIT 50`,
       )
-      .bind(...(canManage ? [] : [u.id]))
       .all<Record<string, unknown>>()
       .catch(() => ({ results: [] as Record<string, unknown>[] })),
     db
@@ -760,10 +747,6 @@ export async function createScheduledCall(
       .bind(ticketId)
       .first<Record<string, unknown>>();
     if (!tk) throw new HttpError(404, "Ticket not found");
-    // Enforce ticket-level RBAC so support_agents cannot read/mutate other agents' tickets
-    if (!isMgr && String(tk.assignee_id || "") !== u.id) {
-      throw new HttpError(403, "You can only schedule calls for tickets assigned to you");
-    }
     if (!customerName) {
       customerName = String(
         tk.customer_name || tk.external_username || tk.customer_email || "",
@@ -893,10 +876,6 @@ export async function updateScheduledCall(
   const isMgr = manager(u);
   if (patch.markCancelReviewed && !isMgr) {
     throw new HttpError(403, "Admin or manager access required to mark cancellation reviewed");
-  }
-
-  if (!isMgr && existing.assigned_agent_id && String(existing.assigned_agent_id) !== u.id) {
-    throw new HttpError(403, "You can only update calls assigned to you");
   }
 
   let nextScheduledIso: string | null = existing.scheduled_at
@@ -1348,11 +1327,11 @@ export async function aiScheduleCallbackForTicket(params: {
  * or completed callbacks for the same message are never re-created.
  */
 export async function scanAndScheduleAiCallbacks(
-  u?: DashboardUser,
+  _u?: DashboardUser,
   limit = 60,
 ): Promise<{ scanned: number; scheduled: number; calls: ScheduledCallItem[] }> {
+  void _u;
   const db = await operationsDb();
-  const canManage = u ? manager(u) : true;
   const maxRows = Math.max(1, Math.min(150, Math.round(limit)));
 
   const rows = await db
@@ -1398,11 +1377,10 @@ export async function scanAndScheduleAiCallbacks(
            SELECT 1 FROM support_scheduled_calls sc
            WHERE sc.ticket_id = t.id AND sc.status = 'scheduled'
          )
-         ${canManage || !u ? "" : "AND (t.assignee_id = ? OR t.assignee_id IS NULL)"}
        ORDER BY COALESCE(t.last_inbound_at, t.updated_at) DESC
        LIMIT ?`,
     )
-    .bind(...(canManage || !u ? [maxRows] : [u.id, maxRows]))
+    .bind(maxRows)
     .all<Record<string, unknown>>()
     .catch(() => ({ results: [] as Record<string, unknown>[] }));
 

@@ -3066,6 +3066,47 @@ test("Gmail 6-month backfill window, outbound recipient parsing, and historical 
   );
 });
 
+test("Shared support inbox: ticketAccess allows support_agent to access unassigned and teammate tickets, and assignWaitingTickets does not auto-divide", async () => {
+  const { ticketAccess, assignWaitingTickets } = await import("../lib/operations/support");
+  const agentUser = {
+    id: "agent-bhavpreet",
+    email: "bhavpreet@satmi.in",
+    name: "Bhavpreet",
+    role: "support_agent",
+  };
+
+  let sqlCalls = 0;
+  const mockSql = ((_strings: TemplateStringsArray, id: string) => {
+    sqlCalls++;
+    if (id === "t-unassigned") {
+      return Promise.resolve([{ id: "t-unassigned", assignee_id: null, status: "open" }]);
+    }
+    if (id === "t-other-agent") {
+      return Promise.resolve([{ id: "t-other-agent", assignee_id: "agent-other", status: "open" }]);
+    }
+    return Promise.resolve([]);
+  }) as unknown as Parameters<typeof ticketAccess>[0];
+
+  // Unassigned ticket is accessible to support_agent
+  const unassigned = await ticketAccess(mockSql, "t-unassigned", agentUser, false);
+  assert.equal(unassigned.id, "t-unassigned");
+
+  // Ticket assigned to another agent is also accessible in shared inbox mode
+  const other = await ticketAccess(mockSql, "t-other-agent", agentUser, false);
+  assert.equal(other.id, "t-other-agent");
+
+  // Non-existent ticket still throws 404
+  await assert.rejects(
+    () => ticketAccess(mockSql, "t-missing", agentUser, false),
+    (err: unknown) => Boolean(err && typeof err === "object" && (err as { status?: number }).status === 404),
+  );
+
+  // assignWaitingTickets is a no-op (does not auto-divide queries among agents)
+  const beforeCalls = sqlCalls;
+  await assignWaitingTickets(mockSql);
+  assert.equal(sqlCalls, beforeCalls);
+});
+
 
 
 
