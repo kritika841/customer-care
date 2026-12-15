@@ -1912,7 +1912,12 @@ export async function unlockTicketSecurity(params: {
   })();
   const cleanedTags = existingTags.filter((t) => {
     const low = t.trim().toLowerCase();
-    return low !== "phone mismatch" && low !== "security hold" && low !== "unverified customer";
+    return (
+      low !== "phone mismatch" &&
+      low !== "security hold" &&
+      low !== "unverified customer" &&
+      low !== "unverified-customer"
+    );
   });
 
   await db.transaction(async (sql) => {

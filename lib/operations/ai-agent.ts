@@ -2400,17 +2400,26 @@ export async function runAiAgentOnTicket(params: {
           return [];
         }
       })();
-      const cleanedExistingTags = storeContext.phoneUpdateRequested
+      const shouldClearStalePhoneMismatch = Boolean(
+        !storeContext.phoneMismatchDetected &&
+          storeContext.customerVerified &&
+          (storeContext.phoneUpdateRequested || storeContext.orders.length > 0),
+      );
+      const cleanedExistingTags = shouldClearStalePhoneMismatch
         ? existingTags.filter((t) => {
             const low = t.trim().toLowerCase();
-            return low !== "phone mismatch" && low !== "unverified customer";
+            return (
+              low !== "phone mismatch" &&
+              low !== "unverified customer" &&
+              low !== "unverified-customer"
+            );
           })
         : existingTags;
       const mergedTags = [
         ...new Set([...cleanedExistingTags, ...decision.suggestedTags]),
       ].slice(0, 12);
 
-      if (storeContext.phoneUpdateRequested) {
+      if (shouldClearStalePhoneMismatch) {
         await sql`
           UPDATE support_ai_escalations
           SET status = 'dismissed'

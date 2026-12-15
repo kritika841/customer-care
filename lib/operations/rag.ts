@@ -3088,6 +3088,7 @@ export function verifyCustomerOrderPhoneMatch(params: {
   hasLinkedOrderId: boolean;
   inboundAuthVerified?: boolean;
   latestMessageText?: string;
+  threadContextText?: string;
 }): {
   customerVerified: boolean;
   verificationReason: string;
@@ -3110,6 +3111,9 @@ export function verifyCustomerOrderPhoneMatch(params: {
   const hasContactUpdateIntent = detectContactNumberUpdateIntent(
     String(params.latestMessageText || ""),
   );
+  const hasThreadContactUpdateIntent =
+    hasContactUpdateIntent ||
+    detectContactNumberUpdateIntent(String(params.threadContextText || ""));
   const isVerifiedEmailSender =
     params.channel === "email" &&
     params.inboundAuthVerified !== false &&
@@ -3293,9 +3297,18 @@ export function verifyCustomerOrderPhoneMatch(params: {
         return op.length === 10 && explicitPhones.length > 0 && !explicitPhones.includes(op);
       });
 
+    const latestHasConflictingPhone = targetOrders.some((o) => {
+      const op = normalizedPhoneDigits(o.customerPhone);
+      return (
+        op.length === 10 &&
+        latestExplicitPhones.length > 0 &&
+        !latestExplicitPhones.includes(op)
+      );
+    });
+
     const emailOwnedForUpdate =
       isVerifiedEmailSender &&
-      hasContactUpdateIntent &&
+      (latestHasConflictingPhone ? hasContactUpdateIntent : hasThreadContactUpdateIntent) &&
       targetOrders.every(
         (o) => Boolean(o.customerEmail) && o.customerEmail.toLowerCase() === cleanThreadEmail,
       );
@@ -3305,9 +3318,10 @@ export function verifyCustomerOrderPhoneMatch(params: {
       if (phoneConflict && emailOwnedForUpdate) {
         customerVerified = true;
         phoneMismatchDetected = false;
-        phoneUpdateRequested = true;
-        verificationReason =
-          "Verified email sender requesting contact number update (registered phone kept unchanged)";
+        phoneUpdateRequested = hasContactUpdateIntent;
+        verificationReason = hasContactUpdateIntent
+          ? "Verified email sender requesting contact number update (registered phone kept unchanged)"
+          : "Verified email sender (earlier alternate phone in thread does not conflict with verified email ownership)";
         verifiedOrders = targetOrders;
       } else if (phoneConflict) {
         phoneMismatchDetected = true;
@@ -3330,9 +3344,10 @@ export function verifyCustomerOrderPhoneMatch(params: {
       if (phoneConflict && emailOwnedForUpdate && emailMatched.length === targetOrders.length) {
         customerVerified = true;
         phoneMismatchDetected = false;
-        phoneUpdateRequested = true;
-        verificationReason =
-          "Verified email sender requesting contact number update (registered phone kept unchanged)";
+        phoneUpdateRequested = hasContactUpdateIntent;
+        verificationReason = hasContactUpdateIntent
+          ? "Verified email sender requesting contact number update (registered phone kept unchanged)"
+          : "Verified email sender (earlier alternate phone in thread does not conflict with verified email ownership)";
         verifiedOrders = emailMatched;
         const firstPhone = emailMatched
           .map((o) => normalizedPhoneDigits(o.customerPhone))
@@ -3792,6 +3807,7 @@ export async function retrieveStoreContext(params: {
     hasLinkedOrderId: Boolean(params.linkedOrderId),
     inboundAuthVerified: params.inboundAuthVerified,
     latestMessageText: latestText,
+    threadContextText: threadText,
   });
 
   const {
@@ -4458,10 +4474,11 @@ export async function inspectTicketOrderSecurity(
     orders: candidateOrders,
     channel,
     threadEmail: validEmail.toLowerCase(),
-    hasSavedLink: Boolean(savedLink) && !linkedOrderPhoneConflict && !lowerTags.has("unverified customer"),
-    hasLinkedOrderId: Boolean(linkedOrderId) && !linkedOrderPhoneConflict && !lowerTags.has("unverified customer") && !lowerTags.has("phone mismatch"),
+    hasSavedLink: Boolean(savedLink) && !linkedOrderPhoneConflict && !lowerTags.has("unverified customer") && !lowerTags.has("unverified-customer"),
+    hasLinkedOrderId: Boolean(linkedOrderId) && !linkedOrderPhoneConflict && !lowerTags.has("unverified customer") && !lowerTags.has("unverified-customer") && !lowerTags.has("phone mismatch"),
     inboundAuthVerified: ticket.inbound_auth_verified !== false,
     latestMessageText: latestCustomerQuery,
+    threadContextText: combinedText,
   });
 
   const adminOverrideUntilMsgId = String(ticket.security_override_until_message_id || "").trim();
@@ -4471,15 +4488,28 @@ export async function inspectTicketOrderSecurity(
       adminOverrideUntilMsgId === latestInboundMessageId,
   );
   const verifiedPhoneUpdate = Boolean(
-    verification.phoneUpdateRequested &&
+    channel === "email" &&
+      ticket.inbound_auth_verified !== false &&
+      Boolean(validEmail) &&
+      !linkedOrderPhoneConflict &&
+      !verification.phoneMismatchDetected &&
       verification.customerVerified &&
-      !linkedOrderPhoneConflict,
+      verification.verifiedOrders.length > 0 &&
+      verification.verifiedOrders.every(
+        (o) =>
+          Boolean(o.customerEmail) &&
+          o.customerEmail.toLowerCase() === validEmail.toLowerCase(),
+      ) &&
+      (verification.phoneUpdateRequested || detectContactNumberUpdateIntent(combinedText)),
   );
 
   const hasPendingPhoneMismatchEscalation =
     !adminOverrideActive && !verifiedPhoneUpdate && Boolean(pendingEsc?.id);
   const tagPhoneMismatch = !adminOverrideActive && !verifiedPhoneUpdate && lowerTags.has("phone mismatch");
-  const tagUnverified = !adminOverrideActive && !verifiedPhoneUpdate && lowerTags.has("unverified customer");
+  const tagUnverified =
+    !adminOverrideActive &&
+    !verifiedPhoneUpdate &&
+    (lowerTags.has("unverified customer") || lowerTags.has("unverified-customer"));
   const tagSecurityHold = !adminOverrideActive && lowerTags.has("security hold");
   const securityFlagStatus = adminOverrideActive ? "cleared" : String(ticket.security_flag_status || "").trim();
 
@@ -4487,7 +4517,9 @@ export async function inspectTicketOrderSecurity(
     adminOverrideActive || verifiedPhoneUpdate
       ? ticketTags.filter((t) => {
           const low = t.trim().toLowerCase();
-          if (low === "phone mismatch" || low === "unverified customer") return false;
+          if (low === "phone mismatch" || low === "unverified customer" || low === "unverified-customer") {
+            return false;
+          }
           if (adminOverrideActive && low === "security hold") return false;
           return true;
         })

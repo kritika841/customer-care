@@ -3229,6 +3229,46 @@ test("Verified-email contact number update does not trigger PHONE_MISMATCH and e
   assert.equal(firstTimeEmailUpdate.phoneUpdateRequested, true);
   assert.equal(firstTimeEmailUpdate.newlyVerifiedPhoneToAssociate, "8956796199");
 
+  // 3b-ii. Multi-turn Ticket #2174 regression: Turn 1 gave new no, Turn 3 asks "Plz share docket details of courier"
+  // Earlier alternate phone in threadPhones MUST NOT poison later turns for verified email owner!
+  const followUpDocketTurn = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "",
+    requestedOrderCodes: ["S10732887"],
+    latestPhones: [],
+    threadPhones: ["7008249671", "9438691628"],
+    orders: [sanjayOrder],
+    channel: "email",
+    threadEmail: "sanjaykumarsenapati@gmail.com",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: true,
+    latestMessageText: "Plz share docket details of courier\n*Regards*\n*Sanjay Senapati*",
+    threadContextText: `${sanjayMsg}\nPlz share docket details of courier`,
+  });
+  assert.equal(followUpDocketTurn.customerVerified, true);
+  assert.equal(followUpDocketTurn.phoneMismatchDetected, false);
+  assert.equal(followUpDocketTurn.phoneUpdateRequested, false);
+  assert.equal(followUpDocketTurn.verifiedOrders.length, 1);
+  assert.equal(followUpDocketTurn.verifiedOrders[0].channelOrderId, "SI0732887");
+
+  // Same multi-turn follow-up on Instagram DM MUST remain strictly locked!
+  const socialFollowUp = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "",
+    requestedOrderCodes: ["S10732887"],
+    latestPhones: [],
+    threadPhones: ["7008249671", "9438691628"],
+    orders: [sanjayOrder],
+    channel: "instagram",
+    threadEmail: "",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: true,
+    latestMessageText: "Plz share docket details of courier",
+    threadContextText: `${sanjayMsg}\nPlz share docket details of courier`,
+  });
+  assert.equal(socialFollowUp.customerVerified, false);
+  assert.equal(socialFollowUp.phoneMismatchDetected, true);
+
   // 3c. Social DM (Instagram) with exact same wording -> STRICT PHONE_MISMATCH LOCK preserved!
   const socialAttempt = verifyCustomerOrderPhoneMatch({
     associatedCustomerPhone: "+918956796199",
