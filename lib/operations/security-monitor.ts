@@ -191,6 +191,27 @@ export function buildSafeVerificationReply(params: {
 }
 
 /**
+ * Server-controlled allowlisted zero-PII policy reply for phone-number update requests on locked tickets.
+ * Clearly communicates Satmi's policy (phone number cannot be updated once an order has been shipped)
+ * without disclosing any order status, AWB, or personal details.
+ */
+export function buildSafeContactUpdatePolicyReply(params: {
+  customerName?: string;
+  channel?: string;
+}): string {
+  const firstName =
+    String(params.customerName || "there")
+      .trim()
+      .split(/\s+/)[0]
+      .replace(/^@/, "") || "there";
+  const isSocial = params.channel === "instagram" || params.channel === "facebook";
+  if (isSocial) {
+    return `Hi ${firstName}, please note that once an order has been shipped, the contact phone number cannot be updated or changed. To check whether your order is still before dispatch and protect your privacy, could you please confirm your registered 10-digit phone number or email address? — Team Satmi`;
+  }
+  return `Hi ${firstName},\n\nPlease note that once an order has been shipped, the contact phone number cannot be updated or changed.\n\nTo protect your account privacy and check whether your order is still eligible before dispatch, could you please confirm the registered 10-digit phone number or email address used when placing the order?\n\nWarm regards,\nSatmi Support`;
+}
+
+/**
  * Canonical Satmi customer support domain prototypes for embedding-based semantic
  * relevance checking of AI Memory updates (catches off-topic edits regardless of wording).
  */
@@ -1854,6 +1875,75 @@ export async function getSecurityReviewById(reviewId: string): Promise<SecurityR
   return row ? mapReviewRow(row) : null;
 }
 
+export async function unlockTicketSecurity(params: {
+  ticketId: string;
+  adminId: string;
+  adminName: string;
+  notes?: string;
+}): Promise<{ ok: true; ticketId: string; latestInboundMessageId: string }> {
+  const db = await operationsDb();
+  const ticketId = String(params.ticketId || "").trim();
+  if (!ticketId) throw new HttpError(400, "Ticket ID is required");
+
+  const existing = await db
+    .prepare("SELECT id, tags FROM support_tickets WHERE id = ? LIMIT 1")
+    .bind(ticketId)
+    .first<{ id: string; tags?: unknown }>();
+  if (!existing) throw new HttpError(404, "Ticket not found");
+
+  const latestInbound = await db
+    .prepare(
+      `SELECT id FROM support_messages
+       WHERE ticket_id = ? AND direction = 'inbound' AND delivery_status <> 'ai_draft'
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    .bind(ticketId)
+    .first<{ id?: string }>()
+    .catch(() => null);
+  const latestInboundMessageId = String(latestInbound?.id || "").trim();
+
+  const existingTags: string[] = (() => {
+    try {
+      const parsed = typeof existing.tags === "string" ? JSON.parse(existing.tags) : existing.tags;
+      return Array.isArray(parsed) ? parsed.map(String) : [];
+    } catch {
+      return [];
+    }
+  })();
+  const cleanedTags = existingTags.filter((t) => {
+    const low = t.trim().toLowerCase();
+    return low !== "phone mismatch" && low !== "security hold" && low !== "unverified customer";
+  });
+
+  await db.transaction(async (sql) => {
+    await sql`
+      UPDATE support_tickets
+      SET security_flag_status = 'cleared',
+          security_flags = '[]'::jsonb,
+          security_override_by = ${params.adminId},
+          security_override_at = now(),
+          security_override_until_message_id = ${latestInboundMessageId},
+          tags = ${sql.json(cleanedTags)},
+          updated_at = now()
+      WHERE id = ${ticketId}
+    `;
+    await sql`
+      UPDATE support_ai_escalations
+      SET status = 'dismissed'
+      WHERE ticket_id = ${ticketId}
+        AND status = 'pending'
+        AND action_category = 'phone_mismatch_verification'
+    `;
+    await supportEvent(sql, params.adminId, ticketId, "security_ticket_unlocked", {
+      adminName: params.adminName,
+      latestInboundMessageId,
+      notes: String(params.notes || "").slice(0, 400),
+    });
+  });
+
+  return { ok: true, ticketId, latestInboundMessageId };
+}
+
 export async function markSecurityReviewDecision(params: {
   reviewId: string;
   decision: "approved" | "rejected" | "dismissed";
@@ -1862,6 +1952,7 @@ export async function markSecurityReviewDecision(params: {
   reviewNotes?: string;
   approvedResponseText?: string;
   alreadyClaimed?: boolean;
+  unlockTicket?: boolean;
 }): Promise<SecurityReviewRecord> {
   const db = await operationsDb();
   const existing = await getSecurityReviewById(params.reviewId);
@@ -1909,6 +2000,15 @@ export async function markSecurityReviewDecision(params: {
       });
     }
   });
+
+  if (params.unlockTicket && params.decision === "approved" && existing.ticketId) {
+    await unlockTicketSecurity({
+      ticketId: existing.ticketId,
+      adminId: params.adminId,
+      adminName: params.adminName,
+      notes: params.reviewNotes || `Unlocked via approved review ${params.reviewId}`,
+    });
+  }
 
   const updated = await getSecurityReviewById(params.reviewId);
   return updated || { ...existing, status: params.decision };

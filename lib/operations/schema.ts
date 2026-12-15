@@ -24,7 +24,7 @@ export async function operationsDb() {
     if (
       exists?.name &&
       (await db
-        .prepare("SELECT version FROM operations_schema_versions WHERE version='0032_gmail_six_month_backfill'")
+        .prepare("SELECT version FROM operations_schema_versions WHERE version='0033_security_unlock_override'")
         .first())
     )
       return;
@@ -136,6 +136,12 @@ export async function operationsDb() {
       if (!gmailBackfillVersion) {
         await sql.unsafe(SUPPORT_GMAIL_SIX_MONTH_BACKFILL_MIGRATION);
         await sql`INSERT INTO operations_schema_versions(version) VALUES('0032_gmail_six_month_backfill')`;
+      }
+      const [securityUnlockOverrideVersion] =
+        await sql`SELECT version FROM operations_schema_versions WHERE version='0033_security_unlock_override'`;
+      if (!securityUnlockOverrideVersion) {
+        await sql.unsafe(SUPPORT_SECURITY_UNLOCK_OVERRIDE_MIGRATION);
+        await sql`INSERT INTO operations_schema_versions(version) VALUES('0033_security_unlock_override')`;
       }
     });
     await ensureOptionalExtensionsAndIndexes(db);
@@ -858,6 +864,17 @@ SET import_since = TO_CHAR((now() AT TIME ZONE 'UTC') - interval '180 days', 'YY
     last_error = ''
 WHERE encrypted_refresh_token <> ''
   AND encrypted_refresh_token <> 'demo-encrypted-refresh-token';
+`;
+
+const SUPPORT_SECURITY_UNLOCK_OVERRIDE_MIGRATION = `
+ALTER TABLE support_tickets
+  ADD COLUMN IF NOT EXISTS security_override_by TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE support_tickets
+  ADD COLUMN IF NOT EXISTS security_override_at TIMESTAMPTZ;
+
+ALTER TABLE support_tickets
+  ADD COLUMN IF NOT EXISTS security_override_until_message_id TEXT NOT NULL DEFAULT '';
 `;
 
 let pgVectorAvailableCache: boolean | null = null;

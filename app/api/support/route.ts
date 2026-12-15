@@ -33,6 +33,7 @@ import {
   type KnowledgeCategory,
 } from "../../../lib/operations/rag";
 import {
+  buildSafeContactUpdatePolicyReply,
   buildSafeVerificationReply,
   createSecurityReview,
   evaluateMemoryUpdateWithMonitoringAgent,
@@ -40,6 +41,7 @@ import {
   getSecurityReviewById,
   listSecurityReviews,
   markSecurityReviewDecision,
+  unlockTicketSecurity,
 } from "../../../lib/operations/security-monitor";
 import { getDelayedOrdersReport } from "../../../lib/operations/delayed-orders";
 import { syncVelocityStatusesForOpenOrders } from "../../../lib/operations/velocity";
@@ -597,6 +599,7 @@ async function POSTHandler(r: Request) {
           reviewNotes,
           approvedResponseText: approvedBody,
           alreadyClaimed: true,
+          unlockTicket: Boolean(b.unlockTicket),
         });
         return Response.json({
           ...replyRes,
@@ -774,17 +777,47 @@ async function POSTHandler(r: Request) {
       });
     }
 
+    if (b.action === "admin_unlock_ticket_security") {
+      if (!admin(u)) {
+        throw new HttpError(403, "Administrator access required to unlock ticket security state");
+      }
+      const ticketId = String(b.ticketId || "").trim();
+      if (!ticketId) throw new HttpError(400, "Ticket ID is required");
+      const unlocked = await unlockTicketSecurity({
+        ticketId,
+        adminId: u.id,
+        adminName: u.name || u.email,
+        notes: String(b.notes || ""),
+      });
+      return Response.json({
+        ...unlocked,
+        notice: "Ticket verified and unlocked by Administrator.",
+      });
+    }
+
     if (b.action === "send_safe_verification_request") {
       const ticketId = String(b.ticketId || "").trim();
       if (!ticketId) throw new HttpError(400, "Ticket ID is required");
+      const templateKey =
+        String(b.templateKey || "").trim() === "contact_update_policy"
+          ? "contact_update_policy"
+          : "phone_verification";
       const db = await operationsDb();
       const ticketRow = await db.transaction((sql) => ticketAccess(sql, ticketId, u, false));
-      const safeBody = buildSafeVerificationReply({
-        customerName: String(
-          ticketRow.customer_name || ticketRow.external_username || "Customer",
-        ),
-        channel: String(ticketRow.channel || "email"),
-      });
+      const safeBody =
+        templateKey === "contact_update_policy"
+          ? buildSafeContactUpdatePolicyReply({
+              customerName: String(
+                ticketRow.customer_name || ticketRow.external_username || "Customer",
+              ),
+              channel: String(ticketRow.channel || "email"),
+            })
+          : buildSafeVerificationReply({
+              customerName: String(
+                ticketRow.customer_name || ticketRow.external_username || "Customer",
+              ),
+              channel: String(ticketRow.channel || "email"),
+            });
       const appOrigin = getTrustedAppOrigin(r);
       const replyRes = await mutateSupport(
         {
@@ -802,8 +835,12 @@ async function POSTHandler(r: Request) {
       return Response.json({
         ...replyRes,
         ok: true,
+        templateKey,
         safeReply: safeBody,
-        notice: "Sent allowlisted privacy-safe phone verification request to the customer.",
+        notice:
+          templateKey === "contact_update_policy"
+            ? "Sent allowlisted policy reply (phone number cannot be updated once shipped)."
+            : "Sent allowlisted privacy-safe phone verification request to the customer.",
       });
     }
 

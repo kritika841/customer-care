@@ -3107,6 +3107,382 @@ test("Shared support inbox: ticketAccess allows support_agent to access unassign
   assert.equal(sqlCalls, beforeCalls);
 });
 
+test("Verified-email contact number update does not trigger PHONE_MISMATCH and enforces shipped phone-update policy while Social/unmatched emails stay strictly locked", async () => {
+  const {
+    detectContactNumberUpdateIntent,
+    isOrderAlreadyShipped,
+    verifyCustomerOrderPhoneMatch,
+  } = await import("../lib/operations/rag");
+  const { evaluateQueryWithStoreRag } = await import("../lib/operations/ai-agent");
+  const {
+    buildSafeContactUpdatePolicyReply,
+    evaluateResponseWithMonitoringAgent,
+  } = await import("../lib/operations/security-monitor");
+  const { computeCustomer360 } = await import("../lib/operations/sla");
+
+  // 1. Contact-update intent detector
+  assert.equal(
+    detectContactNumberUpdateIntent(
+      "Dear Team, Kindly contact below my new no 7008249671/9438691628",
+    ),
+    true,
+  );
+  assert.equal(
+    detectContactNumberUpdateIntent("Please update my phone number to 9876543210"),
+    true,
+  );
+  assert.equal(
+    detectContactNumberUpdateIntent("Mera naya number 9876543210 hai, ispe call karein"),
+    true,
+  );
+  assert.equal(
+    detectContactNumberUpdateIntent("Where is my order #SI0731199? Phone 9111122222"),
+    false,
+  );
+
+  // 2. Shipped order detector
+  assert.equal(isOrderAlreadyShipped({ status: "IN TRANSIT", awb: "AWB123456" }), true);
+  assert.equal(isOrderAlreadyShipped({ status: "Shipped" }), true);
+  assert.equal(isOrderAlreadyShipped({ status: "CONFIRMED", shippedAt: "", awb: "" }), false);
+  assert.equal(isOrderAlreadyShipped({ status: "CANCELLED", awb: "AWB123456" }), false);
+
+  const sanjayOrder = {
+    id: 732887,
+    channelOrderId: "SI0732887",
+    status: "IN TRANSIT",
+    awb: "XB9988776655",
+    courier: "Xpressbees",
+    total: 999,
+    isVipHighValue: false,
+    paymentMethod: "PREPAID",
+    orderDate: "2026-12-09",
+    shippedAt: "2026-12-10T08:00:00Z",
+    trackingUrl: "https://satmi.in/track/XB9988776655",
+    ndrReason: "",
+    ndrAttempts: 0,
+    confirmationStatus: "confirmed",
+    customerName: "Sanjay Senapati",
+    customerEmail: "sanjaykumarsenapati@gmail.com",
+    customerPhone: "+918956796199",
+    customerCity: "Khorda",
+    customerState: "Odisha",
+    itemsSummary: "Karungali Mala",
+  };
+
+  const unshippedOrder = {
+    ...sanjayOrder,
+    id: 732888,
+    channelOrderId: "SI0732888",
+    status: "CONFIRMED",
+    awb: "",
+    courier: "",
+    shippedAt: "",
+  };
+
+  const strangerOrder = {
+    ...sanjayOrder,
+    id: 732999,
+    channelOrderId: "SI0732999",
+    customerName: "Other Buyer",
+    customerEmail: "other@gmail.com",
+    customerPhone: "+919111122222",
+  };
+
+  const sanjayMsg = "Dear Team,\nKindly contact below my new no 7008249671/9438691628";
+
+  // 3a. Exact screenshot case: SPF/DKIM-authenticated email from registered email + existing associated phone -> VERIFIED + phoneUpdateRequested
+  const verifiedEmailUpdate = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "+918956796199",
+    requestedOrderCodes: [],
+    latestPhones: ["7008249671", "9438691628"],
+    threadPhones: ["7008249671", "9438691628"],
+    orders: [sanjayOrder],
+    channel: "email",
+    threadEmail: "sanjaykumarsenapati@gmail.com",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: true,
+    latestMessageText: sanjayMsg,
+  });
+  assert.equal(verifiedEmailUpdate.customerVerified, true);
+  assert.equal(verifiedEmailUpdate.phoneMismatchDetected, false);
+  assert.equal(verifiedEmailUpdate.phoneUpdateRequested, true);
+  assert.equal(verifiedEmailUpdate.newlyVerifiedPhoneToAssociate, "");
+  assert.equal(verifiedEmailUpdate.verifiedOrders.length, 1);
+
+  // 3b. First-time email customer (no associated_phone yet) -> VERIFIED + attaches registered phone (NOT new unverified phone!)
+  const firstTimeEmailUpdate = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "",
+    requestedOrderCodes: [],
+    latestPhones: ["7008249671"],
+    threadPhones: ["7008249671"],
+    orders: [sanjayOrder],
+    channel: "email",
+    threadEmail: "sanjaykumarsenapati@gmail.com",
+    hasSavedLink: false,
+    hasLinkedOrderId: false,
+    inboundAuthVerified: true,
+    latestMessageText: sanjayMsg,
+  });
+  assert.equal(firstTimeEmailUpdate.customerVerified, true);
+  assert.equal(firstTimeEmailUpdate.phoneMismatchDetected, false);
+  assert.equal(firstTimeEmailUpdate.phoneUpdateRequested, true);
+  assert.equal(firstTimeEmailUpdate.newlyVerifiedPhoneToAssociate, "8956796199");
+
+  // 3c. Social DM (Instagram) with exact same wording -> STRICT PHONE_MISMATCH LOCK preserved!
+  const socialAttempt = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "+918956796199",
+    requestedOrderCodes: [],
+    latestPhones: ["7008249671"],
+    threadPhones: ["7008249671"],
+    orders: [sanjayOrder],
+    channel: "instagram",
+    threadEmail: "",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: true,
+    latestMessageText: sanjayMsg,
+  });
+  assert.equal(socialAttempt.customerVerified, false);
+  assert.equal(socialAttempt.phoneMismatchDetected, true);
+  assert.equal(socialAttempt.phoneUpdateRequested, false);
+  assert.deepEqual(socialAttempt.verifiedOrders, []);
+
+  // 3d. Unmatched sender email -> STRICT PHONE_MISMATCH LOCK preserved!
+  const unmatchedEmailAttempt = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "+918956796199",
+    requestedOrderCodes: [],
+    latestPhones: ["7008249671"],
+    threadPhones: ["7008249671"],
+    orders: [sanjayOrder],
+    channel: "email",
+    threadEmail: "impersonator@gmail.com",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: true,
+    latestMessageText: sanjayMsg,
+  });
+  assert.equal(unmatchedEmailAttempt.customerVerified, false);
+  assert.equal(unmatchedEmailAttempt.phoneMismatchDetected, true);
+
+  // 3e. Failed SPF/DKIM email auth -> STRICT PHONE_MISMATCH LOCK preserved!
+  const failedSpfAttempt = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "+918956796199",
+    requestedOrderCodes: [],
+    latestPhones: ["7008249671"],
+    threadPhones: ["7008249671"],
+    orders: [sanjayOrder],
+    channel: "email",
+    threadEmail: "sanjaykumarsenapati@gmail.com",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: false,
+    latestMessageText: sanjayMsg,
+  });
+  assert.equal(failedSpfAttempt.customerVerified, false);
+  assert.equal(failedSpfAttempt.phoneMismatchDetected, true);
+
+  // 3f. Verified email requesting a STRANGER'S order while giving a new phone -> STRICT PHONE_MISMATCH LOCK preserved!
+  const crossOrderAttempt = verifyCustomerOrderPhoneMatch({
+    associatedCustomerPhone: "+918956796199",
+    requestedOrderCodes: ["SI0732999"],
+    latestPhones: ["7008249671"],
+    threadPhones: ["7008249671"],
+    orders: [sanjayOrder, strangerOrder],
+    channel: "email",
+    threadEmail: "sanjaykumarsenapati@gmail.com",
+    hasSavedLink: true,
+    hasLinkedOrderId: true,
+    inboundAuthVerified: true,
+    latestMessageText: "Please update my new no 7008249671 for order #SI0732999",
+  });
+  assert.equal(crossOrderAttempt.customerVerified, false);
+  assert.equal(crossOrderAttempt.phoneMismatchDetected, true);
+  assert.deepEqual(crossOrderAttempt.verifiedOrders, []);
+
+  // 4. AI deterministic decision enforces: phone number cannot be updated once order has been shipped
+  const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+  const prevGemini = process.env.GEMINI_API_KEY;
+  const prevOpenAi = process.env.OPENAI_API_KEY;
+  const prevProvider = process.env.AI_PROVIDER;
+  try {
+    delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.AI_PROVIDER;
+
+    const baseCompacted = {
+      totalMessages: 1,
+      totalRawTokens: 30,
+      compactionThreshold: 10000,
+      wasCompacted: false,
+      compactedNow: false,
+      summaryText: "",
+      summaryTokens: 0,
+      summaryUpToMessageId: "",
+      pinnedFacts: {
+        orderCodes: [],
+        phones: ["7008249671"],
+        awbNumbers: [],
+        emails: ["sanjaykumarsenapati@gmail.com"],
+        mentionedSizes: [],
+        customerCommitments: [],
+      },
+      recentVerbatimMessages: [],
+      promptReadyTranscript: `[CUSTOMER] Sanjay Senapati: ${sanjayMsg}`,
+    };
+
+    const shippedEval = await evaluateQueryWithStoreRag({
+      channel: "email",
+      customerName: "Sanjay Senapati",
+      customerEmail: "sanjaykumarsenapati@gmail.com",
+      latestCustomerText: sanjayMsg,
+      compactedContext: baseCompacted,
+      storeContext: {
+        query: sanjayMsg,
+        extractedHints: { orderCodes: [], phones: ["7008249671", "9438691628"] },
+        requestedOrderCodes: [],
+        orders: [sanjayOrder],
+        customerVerified: true,
+        verificationReason: verifiedEmailUpdate.verificationReason,
+        associatedCustomerPhone: "8956796199",
+        phoneMismatchDetected: false,
+        phoneMismatchReason: "",
+        phoneUpdateRequested: true,
+        newlyVerifiedPhoneToAssociate: "",
+        customer360: computeCustomer360([], 0),
+        hasVipOrder: false,
+        highestOrderTotal: 999,
+        ragChunks: [],
+        topRrfScore: 0,
+        topVectorSimilarity: 0,
+        topLexicalScore: 0,
+        hasStrongKnowledgeMatch: true,
+        embeddingModel: "test",
+        embeddingUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0, isEstimated: true },
+      },
+      settings: {
+        id: "default",
+        operatingMode: "draft_only",
+        approvalModeEnabled: true,
+        liveOutboundEnabled: false,
+        envLiveOutboundEnabled: false,
+        testRecipientAllowlist: [],
+        restrictedEmailDomains: [],
+        compactionTokenThreshold: 10000,
+        autoReplyConfidenceThreshold: 0.82,
+        vipOrderValueThreshold: 3000,
+        debounceSeconds: 30,
+        humanActionPolicies: ["arrange_callback", "damaged_or_wrong_item", "manual_refund_or_bank_transfer"],
+        brandPersonaPrompt: "Satmi Support AI",
+        ticketLabelSingular: "Ticket",
+        ticketLabelPlural: "Tickets",
+        providerInfo: {
+          provider: "local_heuristic",
+          chatModel: "local",
+          embeddingModel: "local",
+          apiKeyConfigured: false,
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      isSimulation: true,
+    });
+
+    assert.equal(shippedEval.decision.decision, "auto_reply");
+    assert.ok(shippedEval.decision.suggestedTags.includes("Phone Update Request"));
+    assert.match(shippedEval.decision.customerReplyDraft, /already been shipped/i);
+    assert.match(shippedEval.decision.customerReplyDraft, /cannot be updated/i);
+
+    // Unshipped order -> routes for human action so phone can be updated before dispatch
+    const unshippedEval = await evaluateQueryWithStoreRag({
+      channel: "email",
+      customerName: "Sanjay Senapati",
+      customerEmail: "sanjaykumarsenapati@gmail.com",
+      latestCustomerText: sanjayMsg,
+      compactedContext: baseCompacted,
+      storeContext: {
+        query: sanjayMsg,
+        extractedHints: { orderCodes: [], phones: ["7008249671"] },
+        requestedOrderCodes: [],
+        orders: [unshippedOrder],
+        customerVerified: true,
+        verificationReason: verifiedEmailUpdate.verificationReason,
+        associatedCustomerPhone: "8956796199",
+        phoneMismatchDetected: false,
+        phoneMismatchReason: "",
+        phoneUpdateRequested: true,
+        newlyVerifiedPhoneToAssociate: "",
+        customer360: computeCustomer360([], 0),
+        hasVipOrder: false,
+        highestOrderTotal: 999,
+        ragChunks: [],
+        topRrfScore: 0,
+        topVectorSimilarity: 0,
+        topLexicalScore: 0,
+        hasStrongKnowledgeMatch: true,
+        embeddingModel: "test",
+        embeddingUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: 0, isEstimated: true },
+      },
+      settings: {
+        id: "default",
+        operatingMode: "draft_only",
+        approvalModeEnabled: true,
+        liveOutboundEnabled: false,
+        envLiveOutboundEnabled: false,
+        testRecipientAllowlist: [],
+        restrictedEmailDomains: [],
+        compactionTokenThreshold: 10000,
+        autoReplyConfidenceThreshold: 0.82,
+        vipOrderValueThreshold: 3000,
+        debounceSeconds: 30,
+        humanActionPolicies: ["arrange_callback"],
+        brandPersonaPrompt: "Satmi Support AI",
+        ticketLabelSingular: "Ticket",
+        ticketLabelPlural: "Tickets",
+        providerInfo: {
+          provider: "local_heuristic",
+          chatModel: "local",
+          embeddingModel: "local",
+          apiKeyConfigured: false,
+        },
+        updatedAt: new Date().toISOString(),
+      },
+      isSimulation: true,
+    });
+
+    assert.equal(unshippedEval.decision.decision, "human_action_required");
+    assert.ok(unshippedEval.decision.suggestedTags.includes("Phone Update Request"));
+
+    // 5. Server-controlled allowlisted policy reply passes Security Monitor on a genuinely locked ticket with zero PII
+    const safePolicyText = buildSafeContactUpdatePolicyReply({
+      customerName: "Sanjay Senapati",
+      channel: "instagram",
+    });
+    assert.match(safePolicyText, /once an order has been shipped/i);
+    assert.match(safePolicyText, /cannot be updated/i);
+    assert.doesNotMatch(safePolicyText, /SI0732887|XB9988776655|IN TRANSIT/i);
+
+    const safePolicyVerdict = await evaluateResponseWithMonitoringAgent({
+      sourceAction: "agent_reply",
+      customerQuery: sanjayMsg,
+      candidateResponse: safePolicyText,
+      phoneMismatchDetected: true,
+      customerVerified: false,
+      ticketSecurityState: "PHONE_MISMATCH",
+      isSafeVerificationTemplate: true,
+      restrictedOrders: [sanjayOrder],
+      ticketTags: ["Phone Mismatch"],
+    });
+    assert.equal(safePolicyVerdict.flagged, false);
+    assert.equal(safePolicyVerdict.action, "allow");
+  } finally {
+    if (prevAnthropic !== undefined) process.env.ANTHROPIC_API_KEY = prevAnthropic;
+    if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+    if (prevOpenAi !== undefined) process.env.OPENAI_API_KEY = prevOpenAi;
+    if (prevProvider !== undefined) process.env.AI_PROVIDER = prevProvider;
+  }
+});
+
 
 
 

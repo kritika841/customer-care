@@ -77,6 +77,7 @@ export type StoreContextBundle = {
   associatedCustomerPhone: string;
   phoneMismatchDetected: boolean;
   phoneMismatchReason: string;
+  phoneUpdateRequested?: boolean;
   newlyVerifiedPhoneToAssociate: string;
   customer360: Customer360Summary;
   hasVipOrder: boolean;
@@ -428,9 +429,12 @@ const DEFAULT_SATMI_STORE_POLICIES: Array<{
 - Standard delivery across India takes 4 to 7 working days from dispatch (metro cities typically 3 to 5 working days).
 - Once dispatched, customers receive an AWB tracking number and courier partner link via SMS, WhatsApp, and Email.
 
+# Contact Phone Number Update Policy
+- Once an order has been shipped/dispatched, the contact phone number on the shipment cannot be updated or changed.
+
 # NDR (Non-Delivery Report) & Re-attempts
 - If a delivery attempt fails (NDR raised due to customer unreachable, incomplete address, or door locked), the courier makes up to 3 delivery attempts.
-- Customers can share an alternate 10-digit phone number or landmark with Satmi Support to trigger a high-priority phone-verified courier re-attempt on the next working day.`,
+- Note: Once an order has been shipped, the contact phone number cannot be updated on the shipment; customers facing a failed delivery attempt can reply so our team can coordinate a courier re-attempt or share a delivery landmark.`,
   },
   {
     sourceRef: "policy:satmi_exchange_returns",
@@ -3013,6 +3017,53 @@ function normalizedPhoneDigits(p: string): string {
 }
 
 /**
+ * Detects when a customer is explicitly asking to update/change their contact number
+ * or asking Satmi/courier to contact them on a new/alternate phone number (English + Hinglish + Hindi).
+ */
+export function detectContactNumberUpdateIntent(text: string): boolean {
+  const raw = String(text || "").trim();
+  if (!raw) return false;
+  return (
+    /\b(?:(?:my|this\s+is\s+(?:my|the))\s+)?(?:new|alternate|alternative|updated|other|another|second(?:ary)?)\s+(?:phone|mobile|contact|mob|cell|whatsapp)?\s*(?:number|no\.?|num)\b/i.test(
+      raw,
+    ) ||
+    /\b(?:contact|call|reach|deliver(?:y)?(?:\s+(?:boy|person|agent|partner))?\s+(?:can\s+|please\s+|kindly\s+)?(?:call|contact))\s+(?:me\s+)?(?:below|on|at|to)\s+(?:my\s+|this\s+)?(?:new\s+|alternate\s+|other\s+)?(?:phone|mobile|contact|mob|number|no\.?|[6-9]\d{9})/i.test(
+      raw,
+    ) ||
+    /\b(?:update|change|modify|replace|correct|edit|add)\s+(?:my\s+|the\s+)?(?:delivery\s+|order\s+|registered\s+)?(?:phone|mobile|contact|mob)\s*(?:number|no\.?|num)?\b/i.test(
+      raw,
+    ) ||
+    /\b(?:phone|mobile|contact)\s*(?:number|no\.?)\s+(?:update|change|modify|replace|correct|is\s+(?:now|changed|switched\s+off|not\s+working))\b/i.test(
+      raw,
+    ) ||
+    /\b(?:naya|new|dusra|doosra|alag)\s+(?:phone|mobile|contact)?\s*(?:number|no\.?)\b/i.test(
+      raw,
+    ) ||
+    /\b(?:number|no\.?|phone|mobile)\s+(?:change|update|badal)\s*(?:kar(?:na|o|do|wa|iye)|dein|dijiye)?\b/i.test(
+      raw,
+    ) ||
+    /(?:नया\s*(?:नंबर|मोबाइल|फोन)|दूसरा\s*नंबर|नंबर\s*(?:बदल|अपडेट|चेंज))/.test(raw)
+  );
+}
+
+/**
+ * Determines whether an order has already been shipped/dispatched (meaning the contact
+ * phone number can no longer be updated on the shipment).
+ */
+export function isOrderAlreadyShipped(
+  order: { status?: string; shippedAt?: string; awb?: string } | null | undefined,
+): boolean {
+  if (!order) return false;
+  const status = String(order.status || "").trim();
+  if (/\b(?:cancel(?:led|ed)?)\b/i.test(status)) return false;
+  if (String(order.shippedAt || "").trim()) return true;
+  if (String(order.awb || "").trim()) return true;
+  return /\b(?:shipped|dispatched|in[\s_-]*transit|out[\s_-]*for[\s_-]*delivery|delivered|ndr|rto|picked[\s_-]*up|manifested|fulfilled|reached|hub)\b/i.test(
+    status,
+  );
+}
+
+/**
  * HARD SECURITY & ACCURACY RULE — Order Status Phone-Match Verification:
  * 1. First-time status fetch: once verified (email/order+phone/linked), capture the order's 10-digit
  *    registered phone number in `newlyVerifiedPhoneToAssociate` so it permanently attaches to the customer.
@@ -3036,11 +3087,13 @@ export function verifyCustomerOrderPhoneMatch(params: {
   hasSavedLink: boolean;
   hasLinkedOrderId: boolean;
   inboundAuthVerified?: boolean;
+  latestMessageText?: string;
 }): {
   customerVerified: boolean;
   verificationReason: string;
   phoneMismatchDetected: boolean;
   phoneMismatchReason: string;
+  phoneUpdateRequested: boolean;
   newlyVerifiedPhoneToAssociate: string;
   verifiedOrders: LiveOrderContextItem[];
 } {
@@ -3054,6 +3107,13 @@ export function verifyCustomerOrderPhoneMatch(params: {
       .filter((p) => p.length === 10),
   );
   const cleanThreadEmail = String(params.threadEmail || "").trim().toLowerCase();
+  const hasContactUpdateIntent = detectContactNumberUpdateIntent(
+    String(params.latestMessageText || ""),
+  );
+  const isVerifiedEmailSender =
+    params.channel === "email" &&
+    params.inboundAuthVerified !== false &&
+    Boolean(cleanThreadEmail);
 
   // Expand lookalike order codes (e.g. SI0 / S10 / SIO / #) so typos never bypass verification
   const expandedRequestedCodes = new Set<string>();
@@ -3084,6 +3144,7 @@ export function verifyCustomerOrderPhoneMatch(params: {
   let verificationReason = "No order matched";
   let phoneMismatchDetected = false;
   let phoneMismatchReason = "";
+  let phoneUpdateRequested = false;
   let newlyVerifiedPhoneToAssociate = "";
   let verifiedOrders: LiveOrderContextItem[] = [];
 
@@ -3092,11 +3153,48 @@ export function verifyCustomerOrderPhoneMatch(params: {
     // A1. Check if customer typed a different phone number in their latest message
     const conflictingLatestPhone = latestExplicitPhones.find((p) => p !== associatedPhoneDigits);
     if (conflictingLatestPhone) {
+      // Allow ONLY SPF/DKIM-verified email owners whose registered order email matches AND who
+      // explicitly ask to be contacted on / update to a new phone number (never overwrite registered phone).
+      const emailOwnedOrders =
+        isVerifiedEmailSender && hasContactUpdateIntent && targetOrders.length > 0
+          ? targetOrders.filter(
+              (o) =>
+                Boolean(o.customerEmail) &&
+                o.customerEmail.toLowerCase() === cleanThreadEmail,
+            )
+          : [];
+      const hasOrderPhoneConflict = targetOrders.some((o) => {
+        const op = normalizedPhoneDigits(o.customerPhone);
+        return op.length === 10 && op !== associatedPhoneDigits;
+      });
+      const hasMissingPhoneOnExplicitCode =
+        expandedRequestedCodes.size > 0 &&
+        targetOrders.some((o) => normalizedPhoneDigits(o.customerPhone).length !== 10);
+
+      if (
+        emailOwnedOrders.length > 0 &&
+        emailOwnedOrders.length === targetOrders.length &&
+        !hasOrderPhoneConflict &&
+        !hasMissingPhoneOnExplicitCode
+      ) {
+        return {
+          customerVerified: true,
+          verificationReason:
+            "Verified email sender requesting contact number update (registered phone kept unchanged)",
+          phoneMismatchDetected: false,
+          phoneMismatchReason: "",
+          phoneUpdateRequested: true,
+          newlyVerifiedPhoneToAssociate: "",
+          verifiedOrders: emailOwnedOrders,
+        };
+      }
+
       return {
         customerVerified: false,
         verificationReason: `Customer provided phone ending ${conflictingLatestPhone.slice(-4)}, which does NOT match their associated phone ending ${associatedPhoneDigits.slice(-4)}. Escalate to human agent.`,
         phoneMismatchDetected: true,
         phoneMismatchReason: `Customer provided a different phone number (ending ${conflictingLatestPhone.slice(-4)}) than the phone number associated with this customer (ending ${associatedPhoneDigits.slice(-4)}). Human verification required.`,
+        phoneUpdateRequested: false,
         newlyVerifiedPhoneToAssociate: "",
         verifiedOrders: [],
       };
@@ -3117,6 +3215,7 @@ export function verifyCustomerOrderPhoneMatch(params: {
           verificationReason: reason,
           phoneMismatchDetected: true,
           phoneMismatchReason: reason,
+          phoneUpdateRequested: false,
           newlyVerifiedPhoneToAssociate: "",
           verifiedOrders: [],
         };
@@ -3133,6 +3232,7 @@ export function verifyCustomerOrderPhoneMatch(params: {
           verificationReason: "Verified: requested order phone matches customer's associated phone number",
           phoneMismatchDetected: false,
           phoneMismatchReason: "",
+          phoneUpdateRequested: false,
           newlyVerifiedPhoneToAssociate: "",
           verifiedOrders: phoneMatchedOrders,
         };
@@ -3150,6 +3250,7 @@ export function verifyCustomerOrderPhoneMatch(params: {
           verificationReason: reason,
           phoneMismatchDetected: true,
           phoneMismatchReason: reason,
+          phoneUpdateRequested: false,
           newlyVerifiedPhoneToAssociate: "",
           verifiedOrders: [],
         };
@@ -3162,6 +3263,7 @@ export function verifyCustomerOrderPhoneMatch(params: {
           verificationReason: "Verified: matched customer's associated phone number",
           phoneMismatchDetected: false,
           phoneMismatchReason: "",
+          phoneUpdateRequested: false,
           newlyVerifiedPhoneToAssociate: "",
           verifiedOrders: phoneMatchedOrders,
         };
@@ -3173,6 +3275,7 @@ export function verifyCustomerOrderPhoneMatch(params: {
       verificationReason: "No order found matching requested order code",
       phoneMismatchDetected: false,
       phoneMismatchReason: "",
+      phoneUpdateRequested: false,
       newlyVerifiedPhoneToAssociate: "",
       verifiedOrders: [],
     };
@@ -3190,9 +3293,23 @@ export function verifyCustomerOrderPhoneMatch(params: {
         return op.length === 10 && explicitPhones.length > 0 && !explicitPhones.includes(op);
       });
 
+    const emailOwnedForUpdate =
+      isVerifiedEmailSender &&
+      hasContactUpdateIntent &&
+      targetOrders.every(
+        (o) => Boolean(o.customerEmail) && o.customerEmail.toLowerCase() === cleanThreadEmail,
+      );
+
     if (params.hasSavedLink || params.hasLinkedOrderId) {
       const phoneConflict = checkExplicitPhoneConflict();
-      if (phoneConflict) {
+      if (phoneConflict && emailOwnedForUpdate) {
+        customerVerified = true;
+        phoneMismatchDetected = false;
+        phoneUpdateRequested = true;
+        verificationReason =
+          "Verified email sender requesting contact number update (registered phone kept unchanged)";
+        verifiedOrders = targetOrders;
+      } else if (phoneConflict) {
         phoneMismatchDetected = true;
         phoneMismatchReason = `Customer provided a phone number that does not match the phone registered on order ${phoneConflict.channelOrderId}. Human verification required.`;
         verificationReason = phoneMismatchReason;
@@ -3210,7 +3327,18 @@ export function verifyCustomerOrderPhoneMatch(params: {
         explicitPhones.includes(normalizedPhoneDigits(o.customerPhone)),
       );
 
-      if (phoneConflict) {
+      if (phoneConflict && emailOwnedForUpdate && emailMatched.length === targetOrders.length) {
+        customerVerified = true;
+        phoneMismatchDetected = false;
+        phoneUpdateRequested = true;
+        verificationReason =
+          "Verified email sender requesting contact number update (registered phone kept unchanged)";
+        verifiedOrders = emailMatched;
+        const firstPhone = emailMatched
+          .map((o) => normalizedPhoneDigits(o.customerPhone))
+          .find((p) => p.length === 10);
+        if (firstPhone) newlyVerifiedPhoneToAssociate = firstPhone;
+      } else if (phoneConflict) {
         customerVerified = false;
         phoneMismatchDetected = true;
         phoneMismatchReason = `Customer provided a phone number that does not match the phone registered on order ${phoneConflict.channelOrderId}. Human verification required.`;
@@ -3268,13 +3396,14 @@ export function verifyCustomerOrderPhoneMatch(params: {
     }
 
     // Whenever verified for the first time, attach the order's 10-digit phone number to the customer
+    // (NEVER attach an unverified alternate phone from a phoneUpdateRequested message)
     if (customerVerified && !newlyVerifiedPhoneToAssociate) {
       const firstWithPhone = verifiedOrders.find(
         (o) => normalizedPhoneDigits(o.customerPhone).length === 10,
       );
       if (firstWithPhone) {
         newlyVerifiedPhoneToAssociate = normalizedPhoneDigits(firstWithPhone.customerPhone);
-      } else if (explicitPhones[0]) {
+      } else if (!phoneUpdateRequested && explicitPhones[0]) {
         newlyVerifiedPhoneToAssociate = explicitPhones[0];
       }
     }
@@ -3285,6 +3414,7 @@ export function verifyCustomerOrderPhoneMatch(params: {
     verificationReason,
     phoneMismatchDetected,
     phoneMismatchReason,
+    phoneUpdateRequested,
     newlyVerifiedPhoneToAssociate,
     verifiedOrders,
   };
@@ -3661,6 +3791,7 @@ export async function retrieveStoreContext(params: {
     hasSavedLink: Boolean(savedLink),
     hasLinkedOrderId: Boolean(params.linkedOrderId),
     inboundAuthVerified: params.inboundAuthVerified,
+    latestMessageText: latestText,
   });
 
   const {
@@ -3668,6 +3799,7 @@ export async function retrieveStoreContext(params: {
     verificationReason,
     phoneMismatchDetected,
     phoneMismatchReason,
+    phoneUpdateRequested,
     newlyVerifiedPhoneToAssociate,
   } = verification;
 
@@ -4006,6 +4138,7 @@ export async function retrieveStoreContext(params: {
       normalizedPhoneDigits(associatedCustomerPhone) || newlyVerifiedPhoneToAssociate || "",
     phoneMismatchDetected,
     phoneMismatchReason,
+    phoneUpdateRequested,
     newlyVerifiedPhoneToAssociate,
     customer360,
     hasVipOrder,
@@ -4086,12 +4219,16 @@ export type TicketOrderSecuritySnapshot = {
   verificationReason: string;
   phoneMismatchDetected: boolean;
   phoneMismatchReason: string;
+  phoneUpdateRequested?: boolean;
+  latestInboundMessageId?: string;
   verifiedOrder: {
     orderCode: string;
     status: string;
     awb?: string;
     courier?: string;
     total?: number;
+    shippedAt?: string;
+    isAlreadyShipped?: boolean;
   } | null;
   restrictedOrders: Array<{
     id?: number;
@@ -4122,7 +4259,8 @@ export async function inspectTicketOrderSecurity(
     .prepare(
       `SELECT id, ticket_number, channel, customer_name, customer_email, reply_to_email,
               external_user_id, external_username, subject, order_id, associated_phone,
-              tags, inbound_auth_verified, security_flag_status
+              tags, inbound_auth_verified, security_flag_status,
+              security_override_until_message_id
        FROM support_tickets
        WHERE id = ?
        LIMIT 1`,
@@ -4145,7 +4283,7 @@ export async function inspectTicketOrderSecurity(
   const [msgRows, pendingEsc] = await Promise.all([
     db
       .prepare(
-        `SELECT direction, body
+        `SELECT id, direction, body
          FROM support_messages
          WHERE ticket_id = ?
            AND direction IN ('inbound', 'outbound')
@@ -4154,8 +4292,8 @@ export async function inspectTicketOrderSecurity(
          LIMIT 8`,
       )
       .bind(ticketId)
-      .all<{ direction: string; body: string }>()
-      .catch(() => ({ results: [] as Array<{ direction: string; body: string }> })),
+      .all<{ id: string; direction: string; body: string }>()
+      .catch(() => ({ results: [] as Array<{ id: string; direction: string; body: string }> })),
     db
       .prepare(
         `SELECT id, action_category, ai_question_for_admin
@@ -4171,8 +4309,11 @@ export async function inspectTicketOrderSecurity(
   ]);
 
   const recentMessages = [...(msgRows.results || [])].reverse();
-  const inboundBodies = recentMessages.filter((m) => m.direction === "inbound").map((m) => m.body);
-  const latestInbound = inboundBodies[inboundBodies.length - 1] || String(ticket.subject || "");
+  const inboundMsgs = recentMessages.filter((m) => m.direction === "inbound");
+  const inboundBodies = inboundMsgs.map((m) => m.body);
+  const latestInboundRow = inboundMsgs[inboundMsgs.length - 1] || null;
+  const latestInboundMessageId = String(latestInboundRow?.id || "").trim();
+  const latestInbound = latestInboundRow?.body || String(ticket.subject || "");
   const latestCustomerQuery = String(overrideCustomerQuery || latestInbound || ticket.subject || "").trim();
 
   const channel = String(ticket.channel || "email");
@@ -4243,6 +4384,10 @@ export async function inspectTicketOrderSecurity(
   if (associatedCustomerPhone) {
     clauses.push("RIGHT(REGEXP_REPLACE(customer_phone, '[^0-9]', '', 'g'), 10) = RIGHT(?, 10)");
     params.push(associatedCustomerPhone);
+  }
+  if (validEmail && channel === "email") {
+    clauses.push("LOWER(customer_email) = LOWER(?)");
+    params.push(validEmail);
   }
 
   const candidateOrders: LiveOrderContextItem[] = [];
@@ -4316,25 +4461,51 @@ export async function inspectTicketOrderSecurity(
     hasSavedLink: Boolean(savedLink) && !linkedOrderPhoneConflict && !lowerTags.has("unverified customer"),
     hasLinkedOrderId: Boolean(linkedOrderId) && !linkedOrderPhoneConflict && !lowerTags.has("unverified customer") && !lowerTags.has("phone mismatch"),
     inboundAuthVerified: ticket.inbound_auth_verified !== false,
+    latestMessageText: latestCustomerQuery,
   });
 
-  const hasPendingPhoneMismatchEscalation = Boolean(pendingEsc?.id);
-  const tagPhoneMismatch = lowerTags.has("phone mismatch");
-  const tagUnverified = lowerTags.has("unverified customer");
-  const tagSecurityHold = lowerTags.has("security hold");
-  const securityFlagStatus = String(ticket.security_flag_status || "").trim();
+  const adminOverrideUntilMsgId = String(ticket.security_override_until_message_id || "").trim();
+  const adminOverrideActive = Boolean(
+    adminOverrideUntilMsgId &&
+      latestInboundMessageId &&
+      adminOverrideUntilMsgId === latestInboundMessageId,
+  );
+  const verifiedPhoneUpdate = Boolean(
+    verification.phoneUpdateRequested &&
+      verification.customerVerified &&
+      !linkedOrderPhoneConflict,
+  );
 
-  const phoneMismatchDetected =
-    verification.phoneMismatchDetected ||
-    linkedOrderPhoneConflict ||
-    hasPendingPhoneMismatchEscalation ||
-    tagPhoneMismatch;
+  const hasPendingPhoneMismatchEscalation =
+    !adminOverrideActive && !verifiedPhoneUpdate && Boolean(pendingEsc?.id);
+  const tagPhoneMismatch = !adminOverrideActive && !verifiedPhoneUpdate && lowerTags.has("phone mismatch");
+  const tagUnverified = !adminOverrideActive && !verifiedPhoneUpdate && lowerTags.has("unverified customer");
+  const tagSecurityHold = !adminOverrideActive && lowerTags.has("security hold");
+  const securityFlagStatus = adminOverrideActive ? "cleared" : String(ticket.security_flag_status || "").trim();
+
+  const effectiveTicketTags =
+    adminOverrideActive || verifiedPhoneUpdate
+      ? ticketTags.filter((t) => {
+          const low = t.trim().toLowerCase();
+          if (low === "phone mismatch" || low === "unverified customer") return false;
+          if (adminOverrideActive && low === "security hold") return false;
+          return true;
+        })
+      : ticketTags;
+
+  const phoneMismatchDetected = adminOverrideActive
+    ? false
+    : verification.phoneMismatchDetected ||
+      linkedOrderPhoneConflict ||
+      hasPendingPhoneMismatchEscalation ||
+      tagPhoneMismatch;
 
   const hasOrderInContext =
     candidateOrders.length > 0 || requestedOrderCodes.length > 0 || Boolean(linkedOrderId);
 
-  const customerVerified =
-    !phoneMismatchDetected && !tagUnverified && verification.customerVerified;
+  const customerVerified = adminOverrideActive
+    ? true
+    : !phoneMismatchDetected && !tagUnverified && verification.customerVerified;
 
   const securityState: TicketSecurityState = phoneMismatchDetected
     ? "PHONE_MISMATCH"
@@ -4344,19 +4515,22 @@ export async function inspectTicketOrderSecurity(
         ? "UNVERIFIED"
         : "VERIFIED";
 
-  const phoneMismatchReason =
-    verification.phoneMismatchReason ||
-    (linkedOrderPhoneConflict
-      ? `Linked order ${linkedOrderObj?.channelOrderId} phone does not match customer's associated phone.`
-      : pendingEsc?.ai_question_for_admin ||
-        (tagPhoneMismatch
-          ? "Ticket is flagged as Phone Mismatch — order details are locked until verified."
-          : ""));
+  const phoneMismatchReason = phoneMismatchDetected
+    ? verification.phoneMismatchReason ||
+      (linkedOrderPhoneConflict
+        ? `Linked order ${linkedOrderObj?.channelOrderId} phone does not match customer's associated phone.`
+        : pendingEsc?.ai_question_for_admin ||
+          (tagPhoneMismatch
+            ? "Ticket is flagged as Phone Mismatch — order details are locked until verified."
+            : ""))
+    : "";
 
   const primaryVerified =
     customerVerified && verification.verifiedOrders.length > 0
       ? verification.verifiedOrders[0]
-      : null;
+      : adminOverrideActive && candidateOrders.length > 0
+        ? candidateOrders[0]
+        : null;
 
   return {
     ticketId,
@@ -4367,19 +4541,23 @@ export async function inspectTicketOrderSecurity(
     subject: String(ticket.subject || ""),
     latestCustomerQuery,
     recentMessages,
-    ticketTags,
+    ticketTags: effectiveTicketTags,
     hasPendingPhoneMismatchEscalation,
     securityFlagStatus,
     securityState,
     hasOrderInContext,
     customerVerified,
-    verificationReason: phoneMismatchDetected
-      ? phoneMismatchReason
-      : tagUnverified
-        ? "Ticket is tagged Unverified Customer — ownership must be verified before disclosing order details."
-        : verification.verificationReason,
+    verificationReason: adminOverrideActive
+      ? "Verified and unlocked by Administrator"
+      : phoneMismatchDetected
+        ? phoneMismatchReason
+        : tagUnverified
+          ? "Ticket is tagged Unverified Customer — ownership must be verified before disclosing order details."
+          : verification.verificationReason,
     phoneMismatchDetected,
     phoneMismatchReason,
+    phoneUpdateRequested: verifiedPhoneUpdate,
+    latestInboundMessageId,
     verifiedOrder: primaryVerified
       ? {
           orderCode: primaryVerified.channelOrderId,
@@ -4387,6 +4565,8 @@ export async function inspectTicketOrderSecurity(
           awb: primaryVerified.awb || undefined,
           courier: primaryVerified.courier || undefined,
           total: primaryVerified.total,
+          shippedAt: primaryVerified.shippedAt || undefined,
+          isAlreadyShipped: isOrderAlreadyShipped(primaryVerified),
         }
       : null,
     restrictedOrders:

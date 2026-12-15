@@ -3205,26 +3205,64 @@ export default function SupportPanel({
                           <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
                             All custom replies on this ticket automatically route to{" "}
                             <strong className="text-foreground">Admin Approval</strong> regardless of
-                            wording. You can send the allowlisted phone verification request directly.
+                            wording. You can send an allowlisted privacy-safe reply directly.
                           </p>
                         </div>
                       </div>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        data-testid="send-safe-verification-btn"
-                        disabled={busy || craftBusy}
-                        onClick={() =>
-                          void act("send_safe_verification_request", {
-                            requestKey: crypto.randomUUID(),
-                          })
-                        }
-                        className="h-8 px-3 text-[11px] shrink-0 border-primary/40 bg-card text-primary hover:bg-primary hover:text-primary-foreground"
-                      >
-                        <ShieldCheck size={13} />
-                        Send Safe Phone Verification Request
-                      </Button>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          data-testid="send-safe-verification-btn"
+                          disabled={busy || craftBusy}
+                          onClick={() =>
+                            void act("send_safe_verification_request", {
+                              templateKey: "phone_verification",
+                              requestKey: crypto.randomUUID(),
+                            })
+                          }
+                          className="h-8 px-3 text-[11px] shrink-0 border-primary/40 bg-card text-primary hover:bg-primary hover:text-primary-foreground"
+                        >
+                          <ShieldCheck size={13} />
+                          Send Safe Phone Verification Request
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          data-testid="send-safe-contact-policy-btn"
+                          disabled={busy || craftBusy}
+                          onClick={() =>
+                            void act("send_safe_verification_request", {
+                              templateKey: "contact_update_policy",
+                              requestKey: crypto.randomUUID(),
+                            })
+                          }
+                          className="h-8 px-3 text-[11px] shrink-0 border-amber-500/45 bg-card text-amber-800 dark:text-amber-200 hover:bg-amber-500/15"
+                        >
+                          <ShieldCheck size={13} />
+                          Phone Can&apos;t Change After Shipping
+                        </Button>
+                        {hasAdminRole && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            data-testid="admin-unlock-security-btn"
+                            disabled={busy || craftBusy}
+                            onClick={() =>
+                              void act("admin_unlock_ticket_security", {
+                                notes: "Verified and unlocked from ticket workspace",
+                              })
+                            }
+                            className="h-8 px-3 text-[11px] shrink-0 border-success/45 bg-success/10 text-success hover:bg-success hover:text-white"
+                          >
+                            <ShieldCheck size={13} />
+                            Verify &amp; Unlock
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   );
                 })()}

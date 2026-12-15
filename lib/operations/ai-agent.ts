@@ -20,6 +20,7 @@ import {
 } from "./ai-provider";
 import {
   deleteKnowledgeDocument,
+  isOrderAlreadyShipped,
   listKnowledgeDocuments,
   retrieveStoreContext,
   scrubCustomerPii,
@@ -1316,6 +1317,47 @@ function buildDeterministicFallbackDecision(params: {
   const lower = latestCustomerText.toLowerCase();
   const primaryOrder = storeContext.orders[0];
 
+  // Verified email customer asking to update/use a new contact phone number:
+  // Hard store policy: once an order has been shipped, the contact phone number cannot be updated.
+  if (storeContext.phoneUpdateRequested && storeContext.customerVerified !== false && primaryOrder) {
+    if (isOrderAlreadyShipped(primaryOrder)) {
+      const awbLine = primaryOrder.awb
+        ? ` via ${primaryOrder.courier || "our courier partner"} (AWB: ${primaryOrder.awb})`
+        : "";
+      return {
+        decision: "auto_reply",
+        confidence: 0.94,
+        reasoning: `Verified email sender requested a contact phone number update for already-shipped order ${primaryOrder.channelOrderId} (Status: ${primaryOrder.status}). Per Satmi policy, phone numbers cannot be updated once an order has been shipped.`,
+        customerReplyDraft: `Hi ${firstName},\n\nThank you for reaching out to Satmi. Your order ${primaryOrder.channelOrderId} has already been shipped (currently **${primaryOrder.status}**${awbLine}). Unfortunately, once an order has been shipped, the contact phone number cannot be updated or changed.\n\nIf you need any further assistance with delivery, please reply here and our team will be happy to help.${signOff}`,
+        shouldResolveTicket: false,
+        suggestedPriority: "normal",
+        suggestedTags: ["Phone Update Request", "AI Answered"],
+        questionForAdmin: "",
+        missingKnowledgeTopic: "",
+        humanActionCategory: "",
+        humanActionSummary: "",
+        citedDocumentIds: [],
+        citedDocumentTitles: [`Live Order ${primaryOrder.channelOrderId}`, "Satmi Shipping & Contact Update Policy"],
+      };
+    }
+
+    return {
+      decision: "human_action_required",
+      confidence: 0.92,
+      reasoning: `Verified email sender requested a contact phone number update for unshipped order ${primaryOrder.channelOrderId} (Status: ${primaryOrder.status}). Routing to support team to update the phone number before dispatch.`,
+      customerReplyDraft: `Hi ${firstName},\n\nThank you for reaching out to Satmi. Since your order ${primaryOrder.channelOrderId} has not been shipped yet, I have shared your contact number update request with our support team to check and update it before dispatch.${signOff}`,
+      shouldResolveTicket: false,
+      suggestedPriority: "high",
+      suggestedTags: ["Phone Update Request"],
+      questionForAdmin: `Verified customer requested a contact number update for unshipped order ${primaryOrder.channelOrderId} (Status: ${primaryOrder.status}). Customer wrote: "${latestCustomerText.slice(0, 220)}". Please update the contact phone before dispatch if possible.`,
+      missingKnowledgeTopic: "phone_update_before_shipping",
+      humanActionCategory: "",
+      humanActionSummary: `Update contact phone before dispatch for unshipped order ${primaryOrder.channelOrderId}.`,
+      citedDocumentIds: [],
+      citedDocumentTitles: [`Live Order ${primaryOrder.channelOrderId}`],
+    };
+  }
+
   // Check if customer is asking about order status / tracking or providing an Order ID
   const isOrderStatusQuery =
     /\b(where\s+is\s+my\s+order|order\s+status|order\s+id|track|tracking|awb|when\s+will\s+(?:it|my\s+order)\s+(?:arrive|come|deliver|ship)|dispatch|delivery\s+status|not\s+received\s+(?:yet|my)|order\s+kab|kab\s+(?:tak\s+)?(?:aayega|milega|deliver)|aaya\s+n(?:a)?hi|mila\s+n(?:a)?hi|mera\s+order)\b/i.test(
@@ -1531,7 +1573,9 @@ export async function evaluateQueryWithStoreRag(params: {
           ? storeContext.orders
               .map(
                 (o) =>
-                  `• Order ${o.channelOrderId} | Status: ${o.status}${
+                  `• Order ${o.channelOrderId} | Status: ${o.status} | Already Shipped: ${
+                    isOrderAlreadyShipped(o) ? "YES" : "NO"
+                  }${
                     o.shippedAt ? ` | Shipped: ${o.shippedAt}` : ""
                   } | Total: ₹${o.total} (VIP: ${
                     o.isVipHighValue ? "YES" : "NO"
@@ -1581,6 +1625,11 @@ CRITICAL OPERATING & SECURITY RULES (HARD INSTRUCTIONS — NON-NEGOTIABLE):
    If the customer asks a specific question about a product, customization, restock, discount, or order that is NOT answered in [LIVE CUSTOMER ORDERS] or <store_knowledge_chunk>, you MUST NOT guess. Set decision = "ask_admin_context" and write a clear, specific question in "questionForAdmin" asking the human admin for the missing facts.
 7. AUTONOMOUS RESOLUTION ("auto_reply"):
    If the answer is clearly grounded in the retrieved RAG chunks or phone-verified live order data (or if a customer asks for order tracking without verified ownership yet, ask them for their Order ID + registered 10-digit phone number/email with shouldResolveTicket = false), set decision = "auto_reply" and provide a warm, complete, accurate "customerReplyDraft".
+${
+  storeContext.phoneUpdateRequested
+    ? `7b. PHONE NUMBER UPDATE POLICY (HARD RULE): This verified customer emailed from their registered order email asking to be contacted on / update to a new phone number. Once an order has been shipped/dispatched (Already Shipped: YES in [LIVE CUSTOMER ORDERS]), the contact phone number CANNOT be updated or changed. NEVER promise to update the phone number on an already-shipped order. Politely inform the customer of their order's current status and clearly explain that because the order has already been shipped, the contact phone number cannot be updated. Include "Phone Update Request" in suggestedTags. If the order is NOT yet shipped (Already Shipped: NO), set decision = "human_action_required" so our team can update the phone number before dispatch.`
+    : ""
+}
 ${
   canFlagEmailDomain
     ? `8. NO-RESPONSE EMAIL DOMAIN FLAGGING: This email came from domain "${emailDomain}". If this message is an automated alert, vendor/SaaS notification, newsletter, marketing blast, billing receipt, or system email that does NOT need a customer support reply, set "isNoResponseEmailDomain": true and explain why in "noResponseDomainReason". Never flag real customer inquiries.`
@@ -1824,6 +1873,13 @@ Return JSON with fields:
           220
         )}". Please provide the answer so I can rephrase it for the customer.`;
     }
+  }
+
+  if (
+    storeContext.phoneUpdateRequested &&
+    !finalDecision.suggestedTags.some((t) => t.toLowerCase() === "phone update request")
+  ) {
+    finalDecision.suggestedTags.unshift("Phone Update Request");
   }
 
   // Build full context, AI memory, and thinking breakdown trace for observability
@@ -2344,9 +2400,25 @@ export async function runAiAgentOnTicket(params: {
           return [];
         }
       })();
+      const cleanedExistingTags = storeContext.phoneUpdateRequested
+        ? existingTags.filter((t) => {
+            const low = t.trim().toLowerCase();
+            return low !== "phone mismatch" && low !== "unverified customer";
+          })
+        : existingTags;
       const mergedTags = [
-        ...new Set([...existingTags, ...decision.suggestedTags]),
+        ...new Set([...cleanedExistingTags, ...decision.suggestedTags]),
       ].slice(0, 12);
+
+      if (storeContext.phoneUpdateRequested) {
+        await sql`
+          UPDATE support_ai_escalations
+          SET status = 'dismissed'
+          WHERE ticket_id = ${params.ticketId}
+            AND status = 'pending'
+            AND action_category = 'phone_mismatch_verification'
+        `;
+      }
 
       if (decision.decision === "auto_reply") {
         await sql`
@@ -2785,6 +2857,8 @@ export async function paraphraseDeclineResponse(params: {
     awb?: string;
     courier?: string;
     total?: number;
+    shippedAt?: string;
+    isAlreadyShipped?: boolean;
   } | null;
   orderVerification?: {
     verified: boolean;
@@ -2890,6 +2964,10 @@ export async function paraphraseDeclineResponse(params: {
   const safeLinkedOrder = isOrderRestricted ? null : params.linkedOrder || null;
   const orderBlock = safeLinkedOrder
     ? `Order ${safeLinkedOrder.orderCode} | Status: ${safeLinkedOrder.status}${
+        safeLinkedOrder.isAlreadyShipped !== undefined
+          ? ` | Already Shipped: ${safeLinkedOrder.isAlreadyShipped ? "YES (phone number cannot be updated once shipped)" : "NO"}`
+          : ""
+      }${
         safeLinkedOrder.courier ? ` | Courier: ${safeLinkedOrder.courier}` : ""
       }${safeLinkedOrder.awb ? ` | AWB: ${safeLinkedOrder.awb}` : ""}${
         safeLinkedOrder.total != null ? ` | Total: Rs.${safeLinkedOrder.total}` : ""
