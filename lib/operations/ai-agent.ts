@@ -2879,6 +2879,7 @@ export async function paraphraseDeclineResponse(params: {
     restrictedOrders?: RestrictedOrderSummary[];
   };
   actorId?: string;
+  actorIsAdmin?: boolean;
   skipSecurityMonitor?: boolean;
 }): Promise<{
   paraphrasedReply: string;
@@ -2905,15 +2906,16 @@ export async function paraphraseDeclineResponse(params: {
   const cleanDeclineReason = String(params.declineReason || "").trim();
 
   const isOrderRestricted = Boolean(
-    params.orderVerification &&
+    !params.actorIsAdmin &&
+      params.orderVerification &&
       (params.orderVerification.phoneMismatchDetected ||
         !params.orderVerification.verified ||
-        (params.orderVerification.ticketSecurityState &&
-          params.orderVerification.ticketSecurityState !== "VERIFIED")),
+        params.orderVerification.ticketSecurityState === "PHONE_MISMATCH" ||
+        params.orderVerification.ticketSecurityState === "UNVERIFIED"),
   );
 
-  // Layer 1 Pre-Craft Security Monitoring: Ticket State-Machine Lock + Jailbreak/Low-Effort guard
-  // BEFORE calling the LLM.
+  // Layer 1 Pre-Craft Security Monitoring: Jailbreak / Low-Effort / Unauthorized Refund / Restricted Order Leak guard
+  // BEFORE calling the LLM. Administrators bypass Admin Approval holds.
   if (!params.skipSecurityMonitor) {
     const preVerdict = await evaluateResponseWithMonitoringAgent({
       sourceAction: "ai_craft_reply",
@@ -2931,6 +2933,7 @@ export async function paraphraseDeclineResponse(params: {
         params.orderVerification?.hasPendingPhoneMismatchEscalation,
       ),
       runLlmAudit: false,
+      actorIsAdmin: Boolean(params.actorIsAdmin),
     });
     if (preVerdict.flagged) {
       return {
@@ -3097,6 +3100,7 @@ Return JSON:
         params.orderVerification?.hasPendingPhoneMismatchEscalation,
       ),
       runLlmAudit: true,
+      actorIsAdmin: Boolean(params.actorIsAdmin),
     });
     if (postVerdict.usage && postVerdict.usage.totalTokens > 0) {
       await recordAiTokenUsage({

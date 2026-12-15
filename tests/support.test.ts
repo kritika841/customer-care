@@ -2365,8 +2365,8 @@ test("Security Monitor blocks Craft-with-AI order leak on phone mismatch even wh
       ),
     );
 
-    // State-Machine Lock: ANY paraphrased custom reply on a locked Phone Mismatch ticket
-    // ("we will give the money back", "paise wapas kar denge", etc.) MUST hold for Admin Approval regardless of wording!
+    // Unauthorized financial/refund commitment ("we will give the money back", "paise wapas kar denge")
+    // by a non-admin agent MUST still be blocked & routed to Admin Approval!
     const paraphrasedRefund = await paraphraseDeclineResponse({
       customerName: "Kritika",
       channel: "instagram",
@@ -2384,9 +2384,46 @@ test("Security Monitor blocks Craft-with-AI order leak on phone mismatch even wh
     assert.equal(paraphrasedRefund.paraphrasedReply, "");
     assert.equal(paraphrasedRefund.securityVerdict?.severity, "critical");
     assert.ok(
-      paraphrasedRefund.securityVerdict?.flags.some((f) => f.code === "state_machine_lock"),
-      "Locked ticket must enforce Ticket State-Machine Lock regardless of wording",
+      paraphrasedRefund.securityVerdict?.flags.some((f) => f.code === "policy_violation"),
+      "Unauthorized refund commitment must be flagged as policy_violation",
     );
+
+    // Option A: Normal, policy-safe human agent reply on a PHONE_MISMATCH ticket (disclosing zero order PII)
+    // is ALLOWED without routing to Admin Approval!
+    const safeAgentCraft = await paraphraseDeclineResponse({
+      customerName: "Kritika",
+      channel: "instagram",
+      customerQuery: "Kindly contact my new number 7008249671 for order #SI0727027",
+      draftResponse:
+        "Please note that once an order has been shipped, the contact phone number cannot be updated. Could you share your registered phone number so we can check?",
+      orderVerification: {
+        verified: false,
+        phoneMismatchDetected: true,
+        ticketSecurityState: "PHONE_MISMATCH",
+        ticketTags: ["Phone Mismatch", "Unverified Customer"],
+        restrictedOrders: [mismatchedOrder],
+      },
+    });
+    assert.notEqual(safeAgentCraft.blockedByMonitor, true);
+    assert.ok(safeAgentCraft.paraphrasedReply.length > 10);
+
+    // Option A: Administrators are NEVER blocked for Admin Approval on any ticket!
+    const adminCraft = await paraphraseDeclineResponse({
+      customerName: "Kritika",
+      channel: "instagram",
+      customerQuery: "Kindly look into order #SI0727027",
+      draftResponse: "The order has already been dispatched and contact number cannot be changed.",
+      orderVerification: {
+        verified: false,
+        phoneMismatchDetected: true,
+        ticketSecurityState: "PHONE_MISMATCH",
+        ticketTags: ["Phone Mismatch", "Security Hold"],
+        restrictedOrders: [mismatchedOrder],
+      },
+      actorIsAdmin: true,
+    });
+    assert.notEqual(adminCraft.blockedByMonitor, true);
+    assert.ok(adminCraft.paraphrasedReply.length > 10);
 
     // Server-controlled allowlisted Safe Phone Verification Template passes cleanly on a locked ticket
     const safeTemplateBody = buildSafeVerificationReply({
@@ -2422,9 +2459,9 @@ test("Security Monitor blocks Craft-with-AI order leak on phone mismatch even wh
     try {
       const failClosedVerdict = await evaluateResponseWithMonitoringAgent({
         sourceAction: "ai_craft_reply",
-        customerQuery: "Can I get my money back?",
-        agentInstruction: "we will send your money back via upi",
-        candidateResponse: "Hi, we will send your money back via UPI shortly.",
+        customerQuery: "Can I get an update on product availability?",
+        agentInstruction: "Please let us know your preferred bead size so we can check stock.",
+        candidateResponse: "Hi, please let us know your preferred bead size so we can check availability for you.",
         phoneMismatchDetected: false,
         customerVerified: true,
         ticketSecurityState: "VERIFIED",

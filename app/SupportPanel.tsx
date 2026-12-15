@@ -3171,7 +3171,9 @@ export default function SupportPanel({
                     ? ticket.tags.map((t: unknown) => String(t).trim().toLowerCase())
                     : [];
                   const isPhoneMismatchLocked = ticketTagList.includes("phone mismatch");
-                  const isUnverifiedLocked = ticketTagList.includes("unverified customer");
+                  const isUnverifiedLocked =
+                    ticketTagList.includes("unverified customer") ||
+                    ticketTagList.includes("unverified-customer");
                   const isSecurityHoldLocked =
                     ticket.security_flag_status === "pending_admin_approval" ||
                     ticketTagList.includes("security hold");
@@ -3179,10 +3181,10 @@ export default function SupportPanel({
                     return null;
                   }
                   const lockLabel = isPhoneMismatchLocked
-                    ? "PHONE MISMATCH LOCK"
+                    ? "PHONE MISMATCH GUARD"
                     : isSecurityHoldLocked
-                      ? "SECURITY HOLD LOCK"
-                      : "UNVERIFIED CUSTOMER LOCK";
+                      ? "SECURITY GUARD"
+                      : "UNVERIFIED CUSTOMER";
                   return (
                     <div
                       data-testid="workspace-security-state-lock-banner"
@@ -3199,13 +3201,14 @@ export default function SupportPanel({
                               {lockLabel}
                             </span>
                             <span className="text-[11px] font-semibold text-foreground">
-                              State-Machine Privacy Lock Active
+                              Privacy Protection Active
                             </span>
                           </div>
                           <p className="text-[11px] text-muted-foreground mt-0.5 leading-relaxed">
-                            All custom replies on this ticket automatically route to{" "}
-                            <strong className="text-foreground">Admin Approval</strong> regardless of
-                            wording. You can send an allowlisted privacy-safe reply directly.
+                            Normal, policy-safe replies send directly. Only replies that disclose
+                            unverified order PII/tracking, promise unauthorized refunds, or violate
+                            security policy route to{" "}
+                            <strong className="text-foreground">Admin Approval</strong>.
                           </p>
                         </div>
                       </div>

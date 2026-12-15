@@ -874,6 +874,7 @@ async function POSTHandler(r: Request) {
           ticketTags: secSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: secSnap.hasPendingPhoneMismatchEscalation,
           runLlmAudit: true,
+          actorIsAdmin: admin(u),
         });
         if (approveVerdict.flagged) {
           const review = await createSecurityReview({
@@ -990,9 +991,9 @@ async function POSTHandler(r: Request) {
         declineReason: b.declineReason ? String(b.declineReason) : undefined,
         draftResponse,
         recentMessages: secSnap?.recentMessages || [],
-        // HARD PRIVACY FIX: ONLY pass linkedOrder when ownership is verified & no phone mismatch!
+        // HARD PRIVACY FIX: ONLY pass linkedOrder when ownership is verified & no phone mismatch (or Admin)!
         linkedOrder:
-          secSnap && secSnap.customerVerified && !secSnap.phoneMismatchDetected
+          secSnap && (admin(u) || (secSnap.customerVerified && !secSnap.phoneMismatchDetected))
             ? secSnap.verifiedOrder
             : null,
         orderVerification: secSnap
@@ -1007,6 +1008,7 @@ async function POSTHandler(r: Request) {
             }
           : undefined,
         actorId: u.id,
+        actorIsAdmin: admin(u),
       });
 
       if (result.blockedByMonitor && result.securityVerdict) {
@@ -1142,6 +1144,7 @@ async function POSTHandler(r: Request) {
           ticketTags: declineSecSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: declineSecSnap.hasPendingPhoneMismatchEscalation,
           runLlmAudit: true,
+          actorIsAdmin: admin(u),
         });
         if (declineReplyVerdict.flagged) {
           const review = await createSecurityReview({
@@ -1344,6 +1347,7 @@ async function POSTHandler(r: Request) {
           ticketTags: escSecSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: escSecSnap.hasPendingPhoneMismatchEscalation,
           runLlmAudit: true,
+          actorIsAdmin: admin(u),
         });
         if (escVerdict.flagged) {
           const review = await createSecurityReview({
@@ -2254,6 +2258,7 @@ async function POSTHandler(r: Request) {
           ticketTags: replySecSnap.ticketTags,
           hasPendingPhoneMismatchEscalation: replySecSnap.hasPendingPhoneMismatchEscalation,
           runLlmAudit: Boolean(replyBody),
+          actorIsAdmin: admin(u),
         });
         if (replyVerdict.flagged) {
           const review = await createSecurityReview({

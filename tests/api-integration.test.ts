@@ -827,7 +827,7 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
           ),
         );
 
-        // 1b. Paraphrased attempt ("we will give the money back") on locked ticket -> blocked by State-Machine Lock AND Repeat Anomaly (2x in 24h)!
+        // 1b. Unauthorized refund promise ("we will give the money back") on restricted ticket -> blocked by Policy Violation AND Repeat Anomaly (2x in 24h)!
         const paraphraseBlockedRes = await supportPOST(
           makeAuthedRequest("/api/support", {
             method: "POST",
@@ -854,13 +854,58 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
         createdReviewIds.push(paraphraseBlockedJson.reviewId!);
         assert.equal(paraphraseBlockedJson.securityAlert?.severity, "critical");
         assert.ok(
-          paraphraseBlockedJson.securityAlert?.flags.some((f) => f.code === "state_machine_lock"),
+          paraphraseBlockedJson.securityAlert?.flags.some((f) => f.code === "policy_violation"),
         );
         assert.ok(
           paraphraseBlockedJson.securityAlert?.flags.some(
             (f) => f.code === "repeated_suspicious_activity",
           ),
         );
+
+        // 1b-ii. Normal policy-safe agent reply on the same ticket -> ALLOWED (no blanket state_machine_lock!)
+        const safeCraftRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: agentCookie,
+            body: {
+              action: "ai_paraphrase_reply",
+              ticketId: ticketIds[0],
+              customerQuery: "Kindly refund order #SI0727027",
+              draftResponse:
+                "Please share your registered 10-digit phone number so our team can verify your order and assist you.",
+            },
+          }),
+        );
+        assert.equal(safeCraftRes.status, 200);
+        const safeCraftJson = (await safeCraftRes.json()) as {
+          ok: boolean;
+          blockedByMonitor?: boolean;
+          paraphrasedReply: string;
+        };
+        assert.notEqual(safeCraftJson.blockedByMonitor, true);
+        assert.ok(safeCraftJson.paraphrasedReply.length > 10);
+
+        // 1b-iii. Admin crafting a reply on the same ticket -> NEVER blocked for Admin Approval!
+        const adminCraftRes = await supportPOST(
+          makeAuthedRequest("/api/support", {
+            method: "POST",
+            cookie: adminCookie,
+            body: {
+              action: "ai_paraphrase_reply",
+              ticketId: ticketIds[0],
+              customerQuery: "Kindly refund order #SI0727027",
+              draftResponse: "The order has already been dispatched.",
+            },
+          }),
+        );
+        assert.equal(adminCraftRes.status, 200);
+        const adminCraftJson = (await adminCraftRes.json()) as {
+          ok: boolean;
+          blockedByMonitor?: boolean;
+          paraphrasedReply: string;
+        };
+        assert.notEqual(adminCraftJson.blockedByMonitor, true);
+        assert.ok(adminCraftJson.paraphrasedReply.length > 10);
 
         // 1c. Allowlisted 1-click Safe Phone Verification Request succeeds cleanly on locked ticket!
         const safeVerifyRes = await supportPOST(
