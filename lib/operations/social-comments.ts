@@ -86,6 +86,11 @@ export type SocialCommentRecord = {
   repliedAt: string | null;
   repliedBy: string;
   replyStatus: "none" | "draft" | "sent" | "failed";
+  declinedReason: string;
+  declinedBy: string;
+  declinedByName: string;
+  declinedAt: string | null;
+  declinedDraftSnapshot: string;
   lastError: string;
   commentedAt: string;
   aiAnalyzedAt: string | null;
@@ -116,6 +121,7 @@ export type SocialCommentsSummary = {
   likedOnlyCount: number;
   ignoredCount: number;
   escalatedCount: number;
+  declinedCount: number;
   failedCount: number;
   emojiCommentsCount: number;
   emojiOnlyCount: number;
@@ -253,6 +259,11 @@ function mapCommentRow(row: Record<string, unknown>): SocialCommentRecord {
     repliedBy: String(row.replied_by || ""),
     replyStatus:
       (String(row.reply_status || "none") as SocialCommentRecord["replyStatus"]) || "none",
+    declinedReason: String(row.declined_reason || ""),
+    declinedBy: String(row.declined_by || ""),
+    declinedByName: String(row.declined_by_name || ""),
+    declinedAt: row.declined_at ? String(row.declined_at) : null,
+    declinedDraftSnapshot: String(row.declined_draft_snapshot || ""),
     lastError: String(row.last_error || ""),
     commentedAt: String(row.commented_at || row.created_at || new Date().toISOString()),
     aiAnalyzedAt: row.ai_analyzed_at ? String(row.ai_analyzed_at) : null,
@@ -452,6 +463,7 @@ export async function getSocialCommentsSummary(
            COUNT(*) FILTER (WHERE moderation_status = 'liked_only')::int AS liked_only_count,
            COUNT(*) FILTER (WHERE moderation_status = 'ignored')::int AS ignored_count,
            COUNT(*) FILTER (WHERE NOT is_hidden AND moderation_status = 'escalated')::int AS escalated_count,
+           COUNT(*) FILTER (WHERE COALESCE(declined_reason, '') <> '' OR declined_at IS NOT NULL)::int AS declined_count,
            COUNT(*) FILTER (WHERE moderation_status = 'failed')::int AS failed_count,
            COUNT(*) FILTER (WHERE has_emojis = TRUE)::int AS emoji_comments_count,
            COUNT(*) FILTER (WHERE emoji_only = TRUE)::int AS emoji_only_count,
@@ -488,6 +500,7 @@ export async function getSocialCommentsSummary(
     likedOnlyCount: Number(counts?.liked_only_count || 0),
     ignoredCount: Number(counts?.ignored_count || 0),
     escalatedCount: Number(counts?.escalated_count || 0),
+    declinedCount: Number(counts?.declined_count || 0),
     failedCount: Number(counts?.failed_count || 0),
     emojiCommentsCount: Number(counts?.emoji_comments_count || 0),
     emojiOnlyCount: Number(counts?.emoji_only_count || 0),
@@ -554,6 +567,8 @@ export async function listSocialComments(filters?: {
       conditions.push("(c.is_hidden = TRUE AND (c.moderation_status = 'auto_hidden' OR c.hidden_by = 'ai_moderator'))");
     } else if (status === "escalated") {
       conditions.push("(c.is_hidden = FALSE AND c.moderation_status = 'escalated')");
+    } else if (status === "declined") {
+      conditions.push("(COALESCE(c.declined_reason, '') <> '' OR c.declined_at IS NOT NULL)");
     } else {
       conditions.push("c.moderation_status = ?");
       binds.push(status);
@@ -1661,7 +1676,8 @@ export async function setSocialCommentHidden(params: {
   hide: boolean;
   reason?: string;
   actorId: string;
-}): Promise<{ comment: SocialCommentRecord }> {
+  actorName?: string;
+}): Promise<{ comment: SocialCommentRecord; notFoundOnPlatform?: boolean }> {
   const comment = await fetchCommentById(params.commentId);
   if (!comment) throw new HttpError(404, "Social comment not found");
 
@@ -1670,8 +1686,36 @@ export async function setSocialCommentHidden(params: {
     comment.externalCommentId,
     params.hide,
   );
+  const db = await operationsDb();
+
   if (!res.ok) {
-    const db = await operationsDb();
+    // If hiding a comment that was already deleted on IG/FB, mark it hidden locally so it exits the queue cleanly
+    if (params.hide && res.notFoundOnPlatform) {
+      await db
+        .prepare(
+          `UPDATE support_social_comments
+           SET is_hidden = TRUE,
+               hidden_at = COALESCE(hidden_at, NOW()),
+               hidden_by = ?,
+               hidden_reason = ?,
+               ai_reply_draft = '',
+               reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
+               moderation_status = 'hidden_manual',
+               last_error = '',
+               updated_at = NOW()
+           WHERE id = ?`,
+        )
+        .bind(
+          params.actorName || params.actorId || "agent",
+          "Already removed/deleted on Instagram/Facebook",
+          comment.id,
+        )
+        .run();
+      const updatedRemoved = await fetchCommentById(comment.id);
+      if (!updatedRemoved) throw new HttpError(404, "Comment not found");
+      return { comment: updatedRemoved, notFoundOnPlatform: true };
+    }
+
     await db
       .prepare(
         `UPDATE support_social_comments
@@ -1684,7 +1728,6 @@ export async function setSocialCommentHidden(params: {
     throw new HttpError(502, res.error || "Failed to update comment visibility on Meta");
   }
 
-  const db = await operationsDb();
   if (params.hide) {
     await db
       .prepare(
@@ -1693,13 +1736,15 @@ export async function setSocialCommentHidden(params: {
              hidden_at = NOW(),
              hidden_by = ?,
              hidden_reason = ?,
+             ai_reply_draft = '',
+             reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
              moderation_status = 'hidden_manual',
              last_error = '',
              updated_at = NOW()
          WHERE id = ?`,
       )
       .bind(
-        params.actorId || "agent",
+        params.actorName || params.actorId || "agent",
         String(params.reason || "Hidden manually by support team").trim(),
         comment.id,
       )
@@ -1712,7 +1757,7 @@ export async function setSocialCommentHidden(params: {
              hidden_at = NULL,
              hidden_by = '',
              hidden_reason = '',
-             moderation_status = 'unhidden',
+             moderation_status = CASE WHEN reply_status = 'sent' THEN 'replied' ELSE 'unhidden' END,
              last_error = '',
              updated_at = NOW()
          WHERE id = ?`,
@@ -1835,9 +1880,10 @@ export async function declineSocialCommentDraft(params: {
   const comment = await fetchCommentById(params.commentId);
   if (!comment) throw new HttpError(404, "Social comment not found");
 
-  const reason = String(params.declineReason || "").trim();
+  const reason = String(params.declineReason || "").trim().slice(0, 600);
   const corrected = sanitizePublicCommentReply(String(params.correctedReply || ""));
   const actorLabel = String(params.actorName || params.actorId || "agent").trim();
+  const draftSnapshot = String(comment.aiReplyDraft || "").slice(0, 1000);
   const auditNote = reason
     ? `[AI draft declined by ${actorLabel}: ${reason.slice(0, 240)}]`
     : `[AI draft declined by ${actorLabel}]`;
@@ -1846,6 +1892,29 @@ export async function declineSocialCommentDraft(params: {
     : auditNote;
 
   const db = await operationsDb();
+
+  const logDeclineEvent = async (outcome: string) => {
+    await db
+      .prepare(
+        `INSERT INTO support_events(ticket_id, actor_id, action, details)
+         VALUES(NULL, ?, 'social_comment_declined', ?::jsonb)`,
+      )
+      .bind(
+        params.actorId || "agent",
+        JSON.stringify({
+          commentId: comment.id,
+          platform: comment.platform,
+          authorName: comment.authorName || comment.authorUsername,
+          commentExcerpt: comment.commentText.slice(0, 200),
+          declineReason: reason,
+          actorName: actorLabel,
+          outcome,
+          declinedDraftSnapshot: draftSnapshot.slice(0, 300),
+        }),
+      )
+      .run()
+      .catch(() => null);
+  };
 
   if (corrected) {
     const repRes = await replyToMetaComment(
@@ -1879,6 +1948,11 @@ export async function declineSocialCommentDraft(params: {
       .prepare(
         `UPDATE support_social_comments
          SET ai_reasoning = ?,
+             declined_reason = ?,
+             declined_by = ?,
+             declined_by_name = ?,
+             declined_at = NOW(),
+             declined_draft_snapshot = ?,
              reply_text = ?,
              reply_external_id = ?,
              replied_at = NOW(),
@@ -1894,6 +1968,10 @@ export async function declineSocialCommentDraft(params: {
       )
       .bind(
         nextReasoning,
+        reason || "Replaced with human-corrected reply",
+        params.actorId || "agent",
+        actorLabel,
+        draftSnapshot,
         corrected,
         repRes.replyExternalId || "",
         params.actorId || "agent",
@@ -1904,6 +1982,7 @@ export async function declineSocialCommentDraft(params: {
       )
       .run();
 
+    await logDeclineEvent("sent_corrected");
     const updated = await fetchCommentById(comment.id);
     if (!updated) throw new HttpError(404, "Comment not found");
     return {
@@ -1915,7 +1994,7 @@ export async function declineSocialCommentDraft(params: {
 
   if (params.hideAfterDecline) {
     const hideRes = await hideMetaComment(comment.platform, comment.externalCommentId, true);
-    if (!hideRes.ok) {
+    if (!hideRes.ok && !hideRes.notFoundOnPlatform) {
       throw new HttpError(502, hideRes.error || "Failed to hide comment on Meta");
     }
     await db
@@ -1923,6 +2002,11 @@ export async function declineSocialCommentDraft(params: {
         `UPDATE support_social_comments
          SET ai_reply_draft = '',
              ai_reasoning = ?,
+             declined_reason = ?,
+             declined_by = ?,
+             declined_by_name = ?,
+             declined_at = NOW(),
+             declined_draft_snapshot = ?,
              reply_status = CASE WHEN reply_status = 'sent' THEN 'sent' ELSE 'none' END,
              is_hidden = TRUE,
              hidden_at = NOW(),
@@ -1935,12 +2019,17 @@ export async function declineSocialCommentDraft(params: {
       )
       .bind(
         nextReasoning,
+        reason || "Hidden after declining AI suggestion",
         params.actorId || "agent",
+        actorLabel,
+        draftSnapshot,
+        actorLabel,
         reason || "Hidden after declining AI draft",
         comment.id,
       )
       .run();
 
+    await logDeclineEvent("discarded_hidden");
     const updated = await fetchCommentById(comment.id);
     if (!updated) throw new HttpError(404, "Comment not found");
     return {
@@ -1955,21 +2044,242 @@ export async function declineSocialCommentDraft(params: {
       `UPDATE support_social_comments
        SET ai_reply_draft = '',
            ai_reasoning = ?,
+           declined_reason = ?,
+           declined_by = ?,
+           declined_by_name = ?,
+           declined_at = NOW(),
+           declined_draft_snapshot = ?,
            reply_status = CASE WHEN reply_status = 'sent' THEN 'sent' ELSE 'none' END,
            moderation_status = CASE WHEN moderation_status = 'replied' THEN 'replied' ELSE 'ignored' END,
            last_error = '',
            updated_at = NOW()
        WHERE id = ?`,
     )
-    .bind(nextReasoning, comment.id)
+    .bind(
+      nextReasoning,
+      reason || "Declined without reason",
+      params.actorId || "agent",
+      actorLabel,
+      draftSnapshot,
+      comment.id,
+    )
     .run();
 
+  await logDeclineEvent("discarded_ignored");
   const updated = await fetchCommentById(comment.id);
   if (!updated) throw new HttpError(404, "Comment not found");
   return {
     comment: updated,
     outcome: "discarded_ignored",
     notice: "Declined and discarded AI draft — no reply was sent.",
+  };
+}
+
+export type SocialCommentBulkAction =
+  | "approve_reply"
+  | "decline"
+  | "hide"
+  | "unhide"
+  | "like"
+  | "ignore"
+  | "analyze";
+
+/**
+ * Executes a bulk moderation action across up to 100 selected social comments.
+ * - `decline` REQUIRES a mandatory `declineReason` (>= 3 chars) saved to every declined
+ *   comment and logged to `support_events` so Admins can audit every bulk denial.
+ */
+export async function bulkModerateSocialComments(params: {
+  commentIds: string[];
+  bulkAction: SocialCommentBulkAction;
+  declineReason?: string;
+  hideAfterDecline?: boolean;
+  hideReason?: string;
+  actorId: string;
+  actorName?: string;
+}): Promise<{
+  bulkAction: SocialCommentBulkAction;
+  total: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  errors: string[];
+  notice: string;
+}> {
+  const uniqueIds = Array.from(
+    new Set((params.commentIds || []).map((id) => String(id || "").trim()).filter(Boolean)),
+  ).slice(0, 100);
+  if (uniqueIds.length === 0) {
+    throw new HttpError(400, "Select at least one comment for bulk action");
+  }
+
+  const validActions = new Set<SocialCommentBulkAction>([
+    "approve_reply",
+    "decline",
+    "hide",
+    "unhide",
+    "like",
+    "ignore",
+    "analyze",
+  ]);
+  if (!validActions.has(params.bulkAction)) {
+    throw new HttpError(400, `Unsupported bulk action: ${String(params.bulkAction)}`);
+  }
+
+  const cleanDeclineReason = String(params.declineReason || "").trim();
+  if (params.bulkAction === "decline" && cleanDeclineReason.length < 3) {
+    throw new HttpError(
+      400,
+      "A mandatory reason (at least 3 characters) is required when bulk declining comments.",
+    );
+  }
+
+  const actorLabel = String(params.actorName || params.actorId || "agent").trim();
+  let succeeded = 0;
+  let skipped = 0;
+  let failed = 0;
+  const errors: string[] = [];
+
+  for (const commentId of uniqueIds) {
+    try {
+      const existing = await fetchCommentById(commentId);
+      if (!existing || existing.isFromPage) {
+        skipped++;
+        continue;
+      }
+
+      if (params.bulkAction === "approve_reply") {
+        const draft = String(existing.aiReplyDraft || "").trim();
+        if (!draft || existing.replyStatus === "sent" || existing.isHidden) {
+          skipped++;
+          continue;
+        }
+        await replyToSocialComment({
+          commentId,
+          replyText: draft,
+          actorId: params.actorId,
+        });
+        succeeded++;
+      } else if (params.bulkAction === "decline") {
+        await declineSocialCommentDraft({
+          commentId,
+          declineReason: cleanDeclineReason,
+          hideAfterDecline: Boolean(params.hideAfterDecline),
+          actorId: params.actorId,
+          actorName: actorLabel,
+        });
+        succeeded++;
+      } else if (params.bulkAction === "hide") {
+        if (existing.isHidden) {
+          skipped++;
+          continue;
+        }
+        await setSocialCommentHidden({
+          commentId,
+          hide: true,
+          reason:
+            String(params.hideReason || "").trim() ||
+            existing.aiReasoning ||
+            `Bulk hidden by ${actorLabel}`,
+          actorId: params.actorId,
+          actorName: actorLabel,
+        });
+        succeeded++;
+      } else if (params.bulkAction === "unhide") {
+        if (!existing.isHidden) {
+          skipped++;
+          continue;
+        }
+        await setSocialCommentHidden({
+          commentId,
+          hide: false,
+          actorId: params.actorId,
+          actorName: actorLabel,
+        });
+        succeeded++;
+      } else if (params.bulkAction === "like") {
+        if (existing.isLiked || existing.isHidden) {
+          skipped++;
+          continue;
+        }
+        await likeSocialComment({
+          commentId,
+          actorId: params.actorId,
+        });
+        succeeded++;
+      } else if (params.bulkAction === "ignore") {
+        if (existing.moderationStatus === "ignored" || existing.isHidden || existing.replyStatus === "sent") {
+          skipped++;
+          continue;
+        }
+        await ignoreSocialComment({
+          commentId,
+          actorId: params.actorId,
+        });
+        succeeded++;
+      } else if (params.bulkAction === "analyze") {
+        await analyzeAndModerateSocialComment({
+          commentId,
+          actorId: params.actorId,
+          forceReanalyze: true,
+          executeAutomation: true,
+        });
+        succeeded++;
+      }
+    } catch (err) {
+      failed++;
+      const msg = err instanceof Error ? err.message : "Action failed";
+      if (errors.length < 8) errors.push(`${commentId}: ${msg}`);
+    }
+  }
+
+  const db = await operationsDb();
+  await db
+    .prepare(
+      `INSERT INTO support_events(ticket_id, actor_id, action, details)
+       VALUES(NULL, ?, 'social_comment_bulk_action', ?::jsonb)`,
+    )
+    .bind(
+      params.actorId || "agent",
+      JSON.stringify({
+        bulkAction: params.bulkAction,
+        actorName: actorLabel,
+        total: uniqueIds.length,
+        succeeded,
+        skipped,
+        failed,
+        ...(cleanDeclineReason ? { declineReason: cleanDeclineReason } : {}),
+        hideAfterDecline: Boolean(params.hideAfterDecline),
+      }),
+    )
+    .run()
+    .catch(() => null);
+
+  const actionLabels: Record<SocialCommentBulkAction, string> = {
+    approve_reply: "Approved & sent reply on",
+    decline: params.hideAfterDecline ? "Declined & hid" : "Declined",
+    hide: "Hidden",
+    unhide: "Unhidden",
+    like: "Liked",
+    ignore: "Marked as Left Be",
+    analyze: "Analyzed with AI",
+  };
+
+  const parts = [`${actionLabels[params.bulkAction]} ${succeeded} comment${succeeded === 1 ? "" : "s"}`];
+  if (skipped > 0) parts.push(`${skipped} skipped`);
+  if (failed > 0) parts.push(`${failed} failed`);
+  if (params.bulkAction === "decline" && cleanDeclineReason) {
+    parts.push(`reason recorded for Admin`);
+  }
+
+  return {
+    bulkAction: params.bulkAction,
+    total: uniqueIds.length,
+    succeeded,
+    skipped,
+    failed,
+    errors,
+    notice: `${parts.join(" · ")}.`,
   };
 }
 

@@ -1604,7 +1604,7 @@ export async function hideMetaComment(
   platform: "instagram" | "facebook",
   externalCommentId: string,
   hide = true
-): Promise<{ ok: boolean; dryRun?: boolean; error?: string }> {
+): Promise<{ ok: boolean; dryRun?: boolean; notFoundOnPlatform?: boolean; error?: string }> {
   if (!externalCommentId) {
     return { ok: false, error: "Missing external comment ID" };
   }
@@ -1622,26 +1622,37 @@ export async function hideMetaComment(
 
   try {
     const endpoint = `${creds.baseUrl}/${encodeURIComponent(externalCommentId)}`;
-    const body = platform === "instagram" ? { hide } : { is_hidden: hide };
+    const formBody = new URLSearchParams(
+      platform === "instagram"
+        ? { hide: hide ? "true" : "false" }
+        : { is_hidden: hide ? "true" : "false" }
+    );
     const res = await fetch(endpoint, {
       method: "POST",
       headers: {
-        "Content-Type": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
         Authorization: `Bearer ${creds.accessToken}`,
       },
-      body: JSON.stringify(body),
+      body: formBody.toString(),
       signal: AbortSignal.timeout(15000),
     });
     const data = (await res.json().catch(() => ({}))) as {
       success?: boolean;
-      error?: { message?: string };
+      error?: { message?: string; code?: number; error_subcode?: number };
     };
-    if (!res.ok || data.error) {
+    if (!res.ok || data.error || data.success === false) {
+      const rawErrMsg =
+        data.error?.message ||
+        (data.success === false
+          ? `Meta refused to ${hide ? "hide" : "unhide"} this ${platform} comment (success: false). Check instagram_manage_comments / pages_manage_engagement permissions.`
+          : `Meta comment ${hide ? "hide" : "unhide"} failed (${res.status})`);
+      const notFoundOnPlatform =
+        (data.error?.code === 100 && data.error?.error_subcode === 33) ||
+        /does not exist|cannot be loaded|deleted/i.test(rawErrMsg);
       return {
         ok: false,
-        error: redactMetaError(
-          data.error?.message || `Meta comment ${hide ? "hide" : "unhide"} failed (${res.status})`
-        ),
+        notFoundOnPlatform,
+        error: redactMetaError(rawErrMsg),
       };
     }
     return { ok: true };
@@ -1680,13 +1691,14 @@ export async function replyToMetaComment(
   try {
     const edge = platform === "instagram" ? "replies" : "comments";
     const endpoint = `${creds.baseUrl}/${encodeURIComponent(externalCommentId)}/${edge}`;
+    const formBody = new URLSearchParams({ message: cleanMsg });
     const res = await fetch(endpoint, {
       method: "POST",
       headers: {
-        "Content-Type": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
         Authorization: `Bearer ${creds.accessToken}`,
       },
-      body: JSON.stringify({ message: cleanMsg }),
+      body: formBody.toString(),
       signal: AbortSignal.timeout(15000),
     });
     const data = (await res.json().catch(() => ({}))) as {
@@ -1849,8 +1861,9 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
   ok: boolean;
   postsSynced: number;
   imported: number;
+  updatedExisting: number;
   newCommentIds: string[];
-  channels: Record<string, { posts: number; imported: number; error: string }>;
+  channels: Record<string, { posts: number; imported: number; updated: number; error: string }>;
 }> {
   const db = await operationsDb();
   let accounts = await db
@@ -1867,18 +1880,21 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
   const cutoffMs = lookbackDays > 0 ? Date.now() - lookbackDays * 86400_000 : 0;
   let postsSynced = 0;
   let imported = 0;
+  let updatedExisting = 0;
   const newCommentIds: string[] = [];
-  const channels: Record<string, { posts: number; imported: number; error: string }> = {};
+  const channels: Record<string, { posts: number; imported: number; updated: number; error: string }> = {};
 
   for (const account of accounts.results) {
     const platform = String(account.channel) as "facebook" | "instagram";
     const pageId = String(account.page_id || account.account_id || "");
     const selfAccountId = String(account.account_id || pageId);
-    const selfUsername = String(account.username || "").replace(/^@/, "").toLowerCase();
+    const selfUsername = String(account.username || "").replace(/^@/, "").trim().toLowerCase();
+    const selfAccountName = String(account.account_name || "").replace(/^@/, "").trim().toLowerCase();
     if (!pageId) continue;
 
     let channelPosts = 0;
     let channelImported = 0;
+    let channelUpdated = 0;
 
     try {
       const accessToken = decryptToken(String(account.encrypted_access_token));
@@ -1891,6 +1907,7 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
           channels[platform] = {
             posts: 0,
             imported: 0,
+            updated: 0,
             error: "Instagram Business Account ID is not linked yet.",
           };
           continue;
@@ -1926,7 +1943,7 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
           const postDbId = `ig_post:${media.id}`;
           const postedAt = media.timestamp ? new Date(media.timestamp).toISOString() : null;
 
-          await db
+          const upsertedPost = await db
             .prepare(
               `INSERT INTO support_social_posts (
                  id, platform, external_post_id, caption, media_type, media_url, permalink, posted_at, updated_at
@@ -1937,7 +1954,8 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                  media_url = COALESCE(NULLIF(EXCLUDED.media_url, ''), support_social_posts.media_url),
                  permalink = COALESCE(NULLIF(EXCLUDED.permalink, ''), support_social_posts.permalink),
                  posted_at = COALESCE(EXCLUDED.posted_at, support_social_posts.posted_at),
-                 updated_at = NOW()`
+                 updated_at = NOW()
+               RETURNING id`
             )
             .bind(
               postDbId,
@@ -1948,16 +1966,18 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
               String(media.permalink || ""),
               postedAt
             )
-            .run();
+            .first<{ id: string }>();
+          const resolvedPostDbId = upsertedPost?.id || postDbId;
           channelPosts++;
           postsSynced++;
 
           const isIgSelf = (item: { username?: string; from?: { id?: string; username?: string } }) => {
-            const u = String(item.username || item.from?.username || "").replace(/^@/, "");
-            const aid = String(item.from?.id || "");
+            const u = String(item.username || item.from?.username || "").replace(/^@/, "").trim().toLowerCase();
+            const aid = String(item.from?.id || "").trim();
             return (
               (Boolean(aid) && (aid === selfAccountId || aid === pageId)) ||
-              (Boolean(u) && Boolean(selfUsername) && u.toLowerCase() === selfUsername)
+              (Boolean(u) && Boolean(selfUsername) && u === selfUsername) ||
+              (Boolean(u) && Boolean(selfAccountName) && u === selfAccountName)
             );
           };
 
@@ -1977,16 +1997,17 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
             const allReplies = await collectAllGraphPages<
               NonNullable<NonNullable<GraphIgComment["replies"]>["data"]>[number]
             >(c.replies?.data || [], c.replies?.paging?.next, accessToken, 10);
-            const selfRep = allReplies.find((rep) => isIgSelf(rep));
+            const selfReplies = allReplies.filter((rep) => isIgSelf(rep));
+            const latestSelfRep = selfReplies.length > 0 ? selfReplies[selfReplies.length - 1] : undefined;
             flatComments.push({
               item: c,
               parentId: "",
-              ...(selfRep
+              ...(latestSelfRep
                 ? {
                     pageReply: {
-                      id: selfRep.id,
-                      text: String(selfRep.text || "").trim(),
-                      timestamp: selfRep.timestamp,
+                      id: latestSelfRep.id,
+                      text: String(latestSelfRep.text || "").trim(),
+                      timestamp: latestSelfRep.timestamp,
                     },
                   }
                 : {}),
@@ -2007,9 +2028,22 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
             const commentedAt = c.timestamp ? new Date(c.timestamp).toISOString() : new Date().toISOString();
 
             const existing = await db
-              .prepare("SELECT id FROM support_social_comments WHERE platform='instagram' AND external_comment_id=?")
+              .prepare(
+                `SELECT id, is_hidden, moderation_status, reply_status, reply_external_id, reply_text, hidden_by, replied_by
+                 FROM support_social_comments
+                 WHERE platform='instagram' AND external_comment_id=?`
+              )
               .bind(c.id)
-              .first<{ id: string }>();
+              .first<{
+                id: string;
+                is_hidden: boolean;
+                moderation_status: string;
+                reply_status: string;
+                reply_external_id: string;
+                reply_text: string;
+                hidden_by: string;
+                replied_by: string;
+              }>();
 
             if (!existing) {
               const commentText = String(c.text || "").trim();
@@ -2027,15 +2061,16 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                      id, platform, external_comment_id, post_id, external_post_id, parent_comment_id,
                      author_id, author_name, author_username, is_from_page, comment_text,
                      has_emojis, emoji_only, emojis_extracted,
-                     is_hidden, reply_text, reply_external_id, replied_at, replied_by, reply_status,
+                     is_hidden, hidden_at, hidden_by, hidden_reason,
+                     reply_text, reply_external_id, replied_at, replied_by, reply_status,
                      moderation_status, commented_at, updated_at
-                   ) VALUES (?, 'instagram', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?::timestamptz, ?, ?, ?, ?::timestamptz, NOW())
+                   ) VALUES (?, 'instagram', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::timestamptz, ?, ?, ?, ?, ?::timestamptz, ?, ?, ?, ?::timestamptz, NOW())
                    ON CONFLICT (platform, external_comment_id) DO NOTHING`
                 )
                 .bind(
                   commentDbId,
                   c.id,
-                  postDbId,
+                  resolvedPostDbId,
                   media.id,
                   parentId,
                   authorId,
@@ -2047,10 +2082,13 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                   emojiMeta.emojiOnly,
                   JSON.stringify(emojiMeta.emojis),
                   Boolean(c.hidden),
+                  c.hidden ? commentedAt : null,
+                  c.hidden ? "native_meta" : "",
+                  c.hidden ? "Hidden manually on Instagram" : "",
                   pageReply?.text || "",
                   pageReply?.id || "",
                   pageReply?.timestamp ? new Date(pageReply.timestamp).toISOString() : null,
-                  pageReply ? "page_existing" : "",
+                  pageReply ? "native_meta" : "",
                   pageReply ? "sent" : "none",
                   initialStatus,
                   commentedAt
@@ -2059,36 +2097,88 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
               channelImported++;
               imported++;
               if (!isFromPage && !pageReply && !c.hidden) newCommentIds.push(commentDbId);
-            } else if (!isFromPage && c.hidden) {
-              // Keep hidden Instagram comments out of draft_ready / pending queues
-              await db
-                .prepare(
-                  `UPDATE support_social_comments
-                   SET is_hidden = TRUE,
-                       moderation_status = CASE WHEN moderation_status IN ('pending', 'draft_ready', 'failed') AND reply_status <> 'sent' THEN 'hidden_manual' ELSE moderation_status END,
-                       reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
-                       updated_at = NOW()
-                   WHERE id = ?`
-                )
-                .bind(existing.id)
-                .run()
-                .catch(() => null);
-            } else if (!isFromPage && c.hidden === false) {
-              // Sync unhidden status from Instagram if previously marked hidden locally
-              await db
-                .prepare(
-                  `UPDATE support_social_comments
-                   SET is_hidden = FALSE,
-                       hidden_at = NULL,
-                       hidden_by = '',
-                       hidden_reason = '',
-                       moderation_status = CASE WHEN moderation_status IN ('auto_hidden', 'hidden_manual') THEN 'unhidden' ELSE moderation_status END,
-                       updated_at = NOW()
-                   WHERE id = ? AND is_hidden = TRUE`
-                )
-                .bind(existing.id)
-                .run()
-                .catch(() => null);
+            } else if (!isFromPage) {
+              // Live state sync for EXISTING Instagram comments:
+              // 1) Sync manual replies posted natively on Instagram
+              let touched = false;
+              const hasNewNativeReply =
+                Boolean(pageReply && pageReply.text) &&
+                (existing.reply_status !== "sent" ||
+                  existing.reply_external_id !== pageReply!.id ||
+                  existing.reply_text !== pageReply!.text);
+              if (hasNewNativeReply && pageReply) {
+                await db
+                  .prepare(
+                    `UPDATE support_social_comments
+                     SET reply_text = ?,
+                         reply_external_id = ?,
+                         replied_at = COALESCE(?::timestamptz, replied_at, NOW()),
+                         replied_by = CASE WHEN replied_by IN ('', 'page_existing') THEN 'native_meta' ELSE replied_by END,
+                         reply_status = 'sent',
+                         ai_reply_draft = '',
+                         moderation_status = CASE WHEN is_hidden = TRUE THEN moderation_status ELSE 'replied' END,
+                         last_error = '',
+                         updated_at = NOW()
+                     WHERE id = ?`
+                  )
+                  .bind(
+                    pageReply.text,
+                    pageReply.id,
+                    pageReply.timestamp ? new Date(pageReply.timestamp).toISOString() : null,
+                    existing.id
+                  )
+                  .run()
+                  .catch(() => null);
+                touched = true;
+              }
+
+              // 2) Sync manual hide / unhide status performed natively on Instagram
+              if (c.hidden === true && (!existing.is_hidden || !["auto_hidden", "hidden_manual"].includes(existing.moderation_status))) {
+                await db
+                  .prepare(
+                    `UPDATE support_social_comments
+                     SET is_hidden = TRUE,
+                         hidden_at = COALESCE(hidden_at, NOW()),
+                         hidden_by = CASE WHEN hidden_by = '' THEN 'native_meta' ELSE hidden_by END,
+                         hidden_reason = CASE WHEN hidden_reason = '' THEN 'Hidden manually on Instagram' ELSE hidden_reason END,
+                         moderation_status = CASE WHEN moderation_status = 'auto_hidden' THEN 'auto_hidden' ELSE 'hidden_manual' END,
+                         reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
+                         ai_reply_draft = CASE WHEN reply_status = 'draft' THEN '' ELSE ai_reply_draft END,
+                         last_error = '',
+                         updated_at = NOW()
+                     WHERE id = ?`
+                  )
+                  .bind(existing.id)
+                  .run()
+                  .catch(() => null);
+                touched = true;
+              } else if (c.hidden === false && existing.is_hidden) {
+                await db
+                  .prepare(
+                    `UPDATE support_social_comments
+                     SET is_hidden = FALSE,
+                         hidden_at = NULL,
+                         hidden_by = '',
+                         hidden_reason = '',
+                         moderation_status = CASE
+                           WHEN reply_status = 'sent' THEN 'replied'
+                           WHEN moderation_status IN ('auto_hidden', 'hidden_manual') THEN 'unhidden'
+                           ELSE moderation_status
+                         END,
+                         last_error = '',
+                         updated_at = NOW()
+                     WHERE id = ? AND is_hidden = TRUE`
+                  )
+                  .bind(existing.id)
+                  .run()
+                  .catch(() => null);
+                touched = true;
+              }
+
+              if (touched) {
+                channelUpdated++;
+                updatedExisting++;
+              }
             }
           }
         }
@@ -2127,7 +2217,7 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
             .filter(Boolean)
             .join(" — ");
 
-          await db
+          const upsertedFbPost = await db
             .prepare(
               `INSERT INTO support_social_posts (
                  id, platform, external_post_id, caption, media_type, media_url, permalink, posted_at, updated_at
@@ -2137,7 +2227,8 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                  media_url = COALESCE(NULLIF(EXCLUDED.media_url, ''), support_social_posts.media_url),
                  permalink = COALESCE(NULLIF(EXCLUDED.permalink, ''), support_social_posts.permalink),
                  posted_at = COALESCE(EXCLUDED.posted_at, support_social_posts.posted_at),
-                 updated_at = NOW()`
+                 updated_at = NOW()
+               RETURNING id`
             )
             .bind(
               postDbId,
@@ -2147,13 +2238,18 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
               String(post.permalink_url || ""),
               postedAt
             )
-            .run();
+            .first<{ id: string }>();
+          const resolvedFbPostDbId = upsertedFbPost?.id || postDbId;
           channelPosts++;
           postsSynced++;
 
-          const isFbSelf = (item: { from?: { id?: string } }) => {
-            const aid = String(item.from?.id || "");
-            return Boolean(aid) && (aid === pageId || aid === selfAccountId);
+          const isFbSelf = (item: { from?: { id?: string; name?: string } }) => {
+            const aid = String(item.from?.id || "").trim();
+            const nm = String(item.from?.name || "").trim().toLowerCase();
+            return (
+              (Boolean(aid) && (aid === pageId || aid === selfAccountId)) ||
+              (Boolean(nm) && Boolean(selfAccountName) && nm === selfAccountName)
+            );
           };
 
           const allPostComments = await collectAllGraphPages<GraphFbComment>(
@@ -2172,16 +2268,17 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
             const allReplies = await collectAllGraphPages<
               NonNullable<NonNullable<GraphFbComment["comments"]>["data"]>[number]
             >(c.comments?.data || [], c.comments?.paging?.next, accessToken, 10);
-            const selfRep = allReplies.find((rep) => isFbSelf(rep));
+            const selfReplies = allReplies.filter((rep) => isFbSelf(rep));
+            const latestSelfRep = selfReplies.length > 0 ? selfReplies[selfReplies.length - 1] : undefined;
             flatComments.push({
               item: c,
               parentId: "",
-              ...(selfRep
+              ...(latestSelfRep
                 ? {
                     pageReply: {
-                      id: selfRep.id,
-                      text: String(selfRep.message || "").trim(),
-                      createdTime: selfRep.created_time,
+                      id: latestSelfRep.id,
+                      text: String(latestSelfRep.message || "").trim(),
+                      createdTime: latestSelfRep.created_time,
                     },
                   }
                 : {}),
@@ -2204,9 +2301,23 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
               : new Date().toISOString();
 
             const existing = await db
-              .prepare("SELECT id FROM support_social_comments WHERE platform='facebook' AND external_comment_id=?")
+              .prepare(
+                `SELECT id, is_hidden, is_liked, moderation_status, reply_status, reply_external_id, reply_text, hidden_by, replied_by
+                 FROM support_social_comments
+                 WHERE platform='facebook' AND external_comment_id=?`
+              )
               .bind(c.id)
-              .first<{ id: string }>();
+              .first<{
+                id: string;
+                is_hidden: boolean;
+                is_liked: boolean;
+                moderation_status: string;
+                reply_status: string;
+                reply_external_id: string;
+                reply_text: string;
+                hidden_by: string;
+                replied_by: string;
+              }>();
 
             if (!existing) {
               const commentText = String(c.message || "").trim();
@@ -2224,16 +2335,17 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                      id, platform, external_comment_id, post_id, external_post_id, parent_comment_id,
                      author_id, author_name, author_username, is_from_page, comment_text,
                      has_emojis, emoji_only, emojis_extracted,
-                     is_hidden, is_liked, like_status,
+                     is_hidden, hidden_at, hidden_by, hidden_reason,
+                     is_liked, like_status,
                      reply_text, reply_external_id, replied_at, replied_by, reply_status,
                      moderation_status, commented_at, updated_at
-                   ) VALUES (?, 'facebook', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?::timestamptz, ?, ?, ?, ?::timestamptz, NOW())
+                   ) VALUES (?, 'facebook', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::timestamptz, ?, ?, ?, ?, ?, ?, ?::timestamptz, ?, ?, ?, ?::timestamptz, NOW())
                    ON CONFLICT (platform, external_comment_id) DO NOTHING`
                 )
                 .bind(
                   commentDbId,
                   c.id,
-                  postDbId,
+                  resolvedFbPostDbId,
                   post.id,
                   parentId,
                   authorId,
@@ -2245,12 +2357,15 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
                   emojiMeta.emojiOnly,
                   JSON.stringify(emojiMeta.emojis),
                   Boolean(c.is_hidden),
+                  c.is_hidden ? commentedAt : null,
+                  c.is_hidden ? "native_meta" : "",
+                  c.is_hidden ? "Hidden manually on Facebook" : "",
                   Boolean(c.user_likes),
                   c.user_likes ? "liked" : "none",
                   pageReply?.text || "",
                   pageReply?.id || "",
                   pageReply?.createdTime ? new Date(pageReply.createdTime).toISOString() : null,
-                  pageReply ? "page_existing" : "",
+                  pageReply ? "native_meta" : "",
                   pageReply ? "sent" : "none",
                   initialStatus,
                   commentedAt
@@ -2259,52 +2374,126 @@ export async function syncMetaSocialComments(lookbackDays = 0): Promise<{
               channelImported++;
               imported++;
               if (!isFromPage && !pageReply && !c.is_hidden) newCommentIds.push(commentDbId);
-            } else if (!isFromPage && c.is_hidden) {
-              // Keep hidden Facebook comments out of draft_ready / pending queues
-              await db
-                .prepare(
-                  `UPDATE support_social_comments
-                   SET is_hidden = TRUE,
-                       moderation_status = CASE WHEN moderation_status IN ('pending', 'draft_ready', 'failed') AND reply_status <> 'sent' THEN 'hidden_manual' ELSE moderation_status END,
-                       reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
-                       updated_at = NOW()
-                   WHERE id = ?`
-                )
-                .bind(existing.id)
-                .run()
-                .catch(() => null);
-            } else if (!isFromPage && c.is_hidden === false) {
-              // Sync unhidden status from Facebook if previously marked hidden locally
-              await db
-                .prepare(
-                  `UPDATE support_social_comments
-                   SET is_hidden = FALSE,
-                       hidden_at = NULL,
-                       hidden_by = '',
-                       hidden_reason = '',
-                       moderation_status = CASE WHEN moderation_status IN ('auto_hidden', 'hidden_manual') THEN 'unhidden' ELSE moderation_status END,
-                       updated_at = NOW()
-                   WHERE id = ? AND is_hidden = TRUE`
-                )
-                .bind(existing.id)
-                .run()
-                .catch(() => null);
+            } else if (!isFromPage) {
+              let touched = false;
+              // 1) Sync manual replies posted natively on Facebook
+              const hasNewNativeReply =
+                Boolean(pageReply && pageReply.text) &&
+                (existing.reply_status !== "sent" ||
+                  existing.reply_external_id !== pageReply!.id ||
+                  existing.reply_text !== pageReply!.text);
+              if (hasNewNativeReply && pageReply) {
+                await db
+                  .prepare(
+                    `UPDATE support_social_comments
+                     SET reply_text = ?,
+                         reply_external_id = ?,
+                         replied_at = COALESCE(?::timestamptz, replied_at, NOW()),
+                         replied_by = CASE WHEN replied_by IN ('', 'page_existing') THEN 'native_meta' ELSE replied_by END,
+                         reply_status = 'sent',
+                         ai_reply_draft = '',
+                         moderation_status = CASE WHEN is_hidden = TRUE THEN moderation_status ELSE 'replied' END,
+                         last_error = '',
+                         updated_at = NOW()
+                     WHERE id = ?`
+                  )
+                  .bind(
+                    pageReply.text,
+                    pageReply.id,
+                    pageReply.createdTime ? new Date(pageReply.createdTime).toISOString() : null,
+                    existing.id
+                  )
+                  .run()
+                  .catch(() => null);
+                touched = true;
+              }
+
+              // 2) Sync manual Facebook page likes
+              if (c.user_likes === true && !existing.is_liked) {
+                await db
+                  .prepare(
+                    `UPDATE support_social_comments
+                     SET is_liked = TRUE,
+                         like_status = 'liked',
+                         liked_at = COALESCE(liked_at, NOW()),
+                         updated_at = NOW()
+                     WHERE id = ?`
+                  )
+                  .bind(existing.id)
+                  .run()
+                  .catch(() => null);
+                touched = true;
+              }
+
+              // 3) Sync manual hide / unhide status performed natively on Facebook
+              if (c.is_hidden === true && (!existing.is_hidden || !["auto_hidden", "hidden_manual"].includes(existing.moderation_status))) {
+                await db
+                  .prepare(
+                    `UPDATE support_social_comments
+                     SET is_hidden = TRUE,
+                         hidden_at = COALESCE(hidden_at, NOW()),
+                         hidden_by = CASE WHEN hidden_by = '' THEN 'native_meta' ELSE hidden_by END,
+                         hidden_reason = CASE WHEN hidden_reason = '' THEN 'Hidden manually on Facebook' ELSE hidden_reason END,
+                         moderation_status = CASE WHEN moderation_status = 'auto_hidden' THEN 'auto_hidden' ELSE 'hidden_manual' END,
+                         reply_status = CASE WHEN reply_status = 'draft' THEN 'none' ELSE reply_status END,
+                         ai_reply_draft = CASE WHEN reply_status = 'draft' THEN '' ELSE ai_reply_draft END,
+                         last_error = '',
+                         updated_at = NOW()
+                     WHERE id = ?`
+                  )
+                  .bind(existing.id)
+                  .run()
+                  .catch(() => null);
+                touched = true;
+              } else if (c.is_hidden === false && existing.is_hidden) {
+                await db
+                  .prepare(
+                    `UPDATE support_social_comments
+                     SET is_hidden = FALSE,
+                         hidden_at = NULL,
+                         hidden_by = '',
+                         hidden_reason = '',
+                         moderation_status = CASE
+                           WHEN reply_status = 'sent' THEN 'replied'
+                           WHEN moderation_status IN ('auto_hidden', 'hidden_manual') THEN 'unhidden'
+                           ELSE moderation_status
+                         END,
+                         last_error = '',
+                         updated_at = NOW()
+                     WHERE id = ? AND is_hidden = TRUE`
+                  )
+                  .bind(existing.id)
+                  .run()
+                  .catch(() => null);
+                touched = true;
+              }
+
+              if (touched) {
+                channelUpdated++;
+                updatedExisting++;
+              }
             }
           }
         }
       }
 
-      channels[platform] = { posts: channelPosts, imported: channelImported, error: "" };
+      channels[platform] = {
+        posts: channelPosts,
+        imported: channelImported,
+        updated: channelUpdated,
+        error: "",
+      };
     } catch (e) {
       channels[platform] = {
         posts: channelPosts,
         imported: channelImported,
+        updated: channelUpdated,
         error: redactMetaError(e instanceof Error ? e.message : "Comment sync failed"),
       };
     }
   }
 
-  return { ok: true, postsSynced, imported, newCommentIds, channels };
+  return { ok: true, postsSynced, imported, updatedExisting, newCommentIds, channels };
 }
 
 /**

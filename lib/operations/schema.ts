@@ -24,7 +24,7 @@ export async function operationsDb() {
     if (
       exists?.name &&
       (await db
-        .prepare("SELECT version FROM operations_schema_versions WHERE version='0033_security_unlock_override'")
+        .prepare("SELECT version FROM operations_schema_versions WHERE version='0034_social_comment_decline_audit'")
         .first())
     )
       return;
@@ -142,6 +142,12 @@ export async function operationsDb() {
       if (!securityUnlockOverrideVersion) {
         await sql.unsafe(SUPPORT_SECURITY_UNLOCK_OVERRIDE_MIGRATION);
         await sql`INSERT INTO operations_schema_versions(version) VALUES('0033_security_unlock_override')`;
+      }
+      const [socialCommentDeclineAuditVersion] =
+        await sql`SELECT version FROM operations_schema_versions WHERE version='0034_social_comment_decline_audit'`;
+      if (!socialCommentDeclineAuditVersion) {
+        await sql.unsafe(SUPPORT_SOCIAL_COMMENT_DECLINE_AUDIT_MIGRATION);
+        await sql`INSERT INTO operations_schema_versions(version) VALUES('0034_social_comment_decline_audit')`;
       }
     });
     await ensureOptionalExtensionsAndIndexes(db);
@@ -875,6 +881,27 @@ ALTER TABLE support_tickets
 
 ALTER TABLE support_tickets
   ADD COLUMN IF NOT EXISTS security_override_until_message_id TEXT NOT NULL DEFAULT '';
+`;
+
+const SUPPORT_SOCIAL_COMMENT_DECLINE_AUDIT_MIGRATION = `
+ALTER TABLE support_social_comments
+  ADD COLUMN IF NOT EXISTS declined_reason TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE support_social_comments
+  ADD COLUMN IF NOT EXISTS declined_by TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE support_social_comments
+  ADD COLUMN IF NOT EXISTS declined_by_name TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE support_social_comments
+  ADD COLUMN IF NOT EXISTS declined_at TIMESTAMPTZ;
+
+ALTER TABLE support_social_comments
+  ADD COLUMN IF NOT EXISTS declined_draft_snapshot TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS idx_social_comments_declined
+  ON support_social_comments (declined_at DESC)
+  WHERE declined_reason <> '';
 `;
 
 let pgVectorAvailableCache: boolean | null = null;

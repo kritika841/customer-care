@@ -1564,6 +1564,7 @@ export default function SupportPanel({
             <SupportErrorBoundary fallbackTitle="Social Comments view failed to render">
               <SocialCommentsView
                 canManage={canManage}
+                isAdmin={hasAdminRole}
                 approvalModeEnabled={approvalModeEnabled}
                 onRefreshDashboard={() => void load()}
               />

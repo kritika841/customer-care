@@ -1,9 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   ExternalLink,
@@ -19,6 +22,7 @@ import {
   SlidersHorizontal,
   Smile,
   Sparkles,
+  Square,
   ThumbsUp,
   Trash2,
   X,
@@ -28,6 +32,7 @@ import { Button } from "./ui/button";
 import { readJson, requestErrorMessage } from "../lib/http";
 import type {
   AutoHideSensitivity,
+  SocialCommentBulkAction,
   SocialCommentRecord,
   SocialCommentsSummary,
   SocialCommentSettings,
@@ -57,6 +62,7 @@ const EMPTY_SUMMARY: SocialCommentsSummary = {
   likedOnlyCount: 0,
   ignoredCount: 0,
   escalatedCount: 0,
+  declinedCount: 0,
   failedCount: 0,
   emojiCommentsCount: 0,
   emojiOnlyCount: 0,
@@ -95,7 +101,7 @@ const SENTIMENT_META: Record<string, { label: string; cls: string }> = {
     cls: "border-destructive/50 bg-destructive/15 text-destructive",
   },
   pending: {
-    label: "Pending Analysis",
+    label: "Pending",
     cls: "border-border bg-muted/60 text-muted-foreground",
   },
 };
@@ -118,11 +124,11 @@ const STATUS_META: Record<string, { label: string; cls: string }> = {
     cls: "border-pink-500/40 bg-pink-500/15 text-pink-700 dark:text-pink-300",
   },
   auto_hidden: {
-    label: "Auto-Hidden by AI",
+    label: "Auto-Hidden",
     cls: "border-destructive/50 bg-destructive/15 text-destructive",
   },
   hidden_manual: {
-    label: "Hidden Manually",
+    label: "Hidden",
     cls: "border-destructive/40 bg-destructive/10 text-destructive",
   },
   unhidden: {
@@ -158,8 +164,8 @@ const INTENT_LABELS: Record<string, string> = {
 };
 
 const ACTION_LABELS: Record<string, string> = {
-  auto_hide: "Auto-Hide",
-  hide_and_escalate: "Auto-Hide & Escalate",
+  auto_hide: "Hide",
+  hide_and_escalate: "Hide & Escalate",
   like_and_reply: "Like & Reply",
   reply: "Reply",
   like_only: "Like & Leave Be",
@@ -179,7 +185,8 @@ const SIMULATOR_PRESETS: Array<{
     label: "IG Devotional Reel + Hype Emojis (Like & Leave Be)",
     platform: "instagram",
     postMediaType: "REEL",
-    postCaption: "Start your morning pooja with Satmi Bambooless Incense Sticks ✨ Pure Gulab, Chandan & Oudh fragrances. Shop at satmi.in!",
+    postCaption:
+      "Start your morning pooja with Satmi Bambooless Incense Sticks ✨ Pure Gulab, Chandan & Oudh fragrances. Shop at satmi.in!",
     authorUsername: "@ananya_bhakti",
     commentText: "🔥🔥😍😍🙏✨",
   },
@@ -187,7 +194,8 @@ const SIMULATOR_PRESETS: Array<{
     label: "IG Post + Hostile Emojis (Auto-Hide)",
     platform: "instagram",
     postMediaType: "REEL",
-    postCaption: "Govt. Lab Certified Original Karungali Malai ✨ Buy any 2 Karungali items at ₹999 on satmi.in!",
+    postCaption:
+      "Govt. Lab Certified Original Karungali Malai ✨ Buy any 2 Karungali items at ₹999 on satmi.in!",
     authorUsername: "@troll_acc99",
     commentText: "🤮💩🤡👎",
   },
@@ -195,7 +203,8 @@ const SIMULATOR_PRESETS: Array<{
     label: "FB Bundle Offer + Playful 💸😭 (Post-Context Positive)",
     platform: "facebook",
     postMediaType: "POST",
-    postCaption: "Satmi Bambooless Incense Bundle Offer is LIVE! Pick any 3 fragrances (300 sticks) at ₹999 + Free 5 Mukhi Rudraksha on every order.",
+    postCaption:
+      "Satmi Bambooless Incense Bundle Offer is LIVE! Pick any 3 fragrances (300 sticks) at ₹999 + Free 5 Mukhi Rudraksha on every order.",
     authorUsername: "Riya Sharma",
     commentText: "💸😭🛍️",
   },
@@ -203,7 +212,8 @@ const SIMULATOR_PRESETS: Array<{
     label: "IG Apology + Sarcastic 😂😂 (Auto-Hide)",
     platform: "instagram",
     postMediaType: "IMAGE",
-    postCaption: "We sincerely apologize for the shipping delay caused by heavy rains this week. Our logistics team is expediting every parcel.",
+    postCaption:
+      "We sincerely apologize for the shipping delay caused by heavy rains this week. Our logistics team is expediting every parcel.",
     authorUsername: "@sarcastic_user",
     commentText: "😂😂🤡",
   },
@@ -219,7 +229,8 @@ const SIMULATOR_PRESETS: Array<{
     label: "FB Combo Price Question (Live Store Price Draft)",
     platform: "facebook",
     postMediaType: "POST",
-    postCaption: "Bring home pure bambooless incense sticks for your daily pooja — 6 divine fragrances on satmi.in ✨",
+    postCaption:
+      "Bring home pure bambooless incense sticks for your daily pooja — 6 divine fragrances on satmi.in ✨",
     authorUsername: "Meera Nair",
     commentText: "Combo 3 price?? And any free gift included? 👀",
   },
@@ -241,12 +252,30 @@ function formatCommentTime(iso: string): string {
   });
 }
 
+function formatReplySourceLabel(repliedBy: string, platform: SocialPlatform): string {
+  const plat = platform === "instagram" ? "Instagram" : "Facebook";
+  if (repliedBy === "ai_moderator") return "AI";
+  if (repliedBy === "native_meta" || repliedBy === "page_existing") {
+    return `Manual on ${plat}`;
+  }
+  return "Team";
+}
+
+function formatHiddenSourceLabel(hiddenBy: string, platform: SocialPlatform): string {
+  const plat = platform === "instagram" ? "Instagram" : "Facebook";
+  if (hiddenBy === "ai_moderator") return "AI Auto-Hide";
+  if (hiddenBy === "native_meta") return `Hidden on ${plat}`;
+  return hiddenBy ? `Hidden by ${hiddenBy}` : "Manual";
+}
+
 export default function SocialCommentsView({
   canManage,
+  isAdmin = false,
   approvalModeEnabled,
   onRefreshDashboard,
 }: {
   canManage: boolean;
+  isAdmin?: boolean;
   approvalModeEnabled?: boolean;
   onRefreshDashboard: () => void;
 }) {
@@ -273,9 +302,18 @@ export default function SocialCommentsView({
   const [busyCommentId, setBusyCommentId] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [commentErrors, setCommentErrors] = useState<Record<string, string>>({});
 
+  // Bulk selection & bulk decline modal state
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [bulkDeclineOpen, setBulkDeclineOpen] = useState(false);
+  const [bulkDeclineReason, setBulkDeclineReason] = useState("");
+  const [bulkDeclineHide, setBulkDeclineHide] = useState(false);
+
+  // Per-comment UI state
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const [openComposerIds, setOpenComposerIds] = useState<Record<string, boolean>>({});
+  const [expandedDetailsIds, setExpandedDetailsIds] = useState<Record<string, boolean>>({});
   const [declineOpenIds, setDeclineOpenIds] = useState<Record<string, boolean>>({});
   const [declineReasons, setDeclineReasons] = useState<Record<string, string>>({});
   const [declineInstructions, setDeclineInstructions] = useState<Record<string, string>>({});
@@ -300,73 +338,134 @@ export default function SocialCommentsView({
   const [simAuthor, setSimAuthor] = useState(SIMULATOR_PRESETS[0].authorUsername);
   const [simCommentText, setSimCommentText] = useState(SIMULATOR_PRESETS[0].commentText);
 
-  const loadComments = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const qs = new URLSearchParams({
-        mode: "social_comments",
-        platform: platformFilter,
-        status: statusFilter,
-        sentiment: sentimentFilter,
-        ...(postFilter ? { postId: postFilter } : {}),
-        ...(emojiFilter === "emoji_only"
-          ? { emojiOnly: "1" }
-          : emojiFilter === "has_emojis"
-            ? { hasEmojis: "1" }
-            : {}),
-        ...(harmfulOnly ? { harmfulOnly: "1" } : {}),
-        ...(search.trim() ? { q: search.trim() } : {}),
-        page: String(page),
-        limit: String(pageSize),
-      });
-      const res = await readJson<{
-        ok: boolean;
-        comments: SocialCommentRecord[];
-        posts: SocialPostRecord[];
-        filteredTotal?: number;
-        page?: number;
-        totalPages?: number;
-        summary: SocialCommentsSummary;
-        settings: SocialCommentSettings;
-        connections: SocialConnectionInfo[];
-      }>(await fetch(`/api/support?${qs.toString()}`, { cache: "no-store" }));
+  const isInteractingRef = useRef(false);
+  const bulkDeclineInputRef = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    isInteractingRef.current =
+      Boolean(busyAction) ||
+      Boolean(busyCommentId) ||
+      bulkDeclineOpen ||
+      Object.values(declineOpenIds).some(Boolean) ||
+      Object.values(openComposerIds).some(Boolean);
+  }, [busyAction, busyCommentId, bulkDeclineOpen, declineOpenIds, openComposerIds]);
 
-      setComments(res.comments || []);
-      setPosts(res.posts || []);
-      setFilteredTotal(Number(res.filteredTotal ?? res.comments?.length ?? 0));
-      setTotalPages(Math.max(1, Number(res.totalPages || 1)));
-      if (res.summary) setSummary(res.summary);
-      if (res.settings) {
-        setSettings(res.settings);
-        setSettingsDraft((prev) =>
-          prev
-            ? prev
-            : {
-                autoAnalyzeOnSync: res.settings.autoAnalyzeOnSync,
-                autoHideNegativeHarmful: res.settings.autoHideNegativeHarmful,
-                autoHideSensitivity: res.settings.autoHideSensitivity,
-                autoLikePositive: res.settings.autoLikePositive,
-                autoReplyEnabled: res.settings.autoReplyEnabled,
-                igLikeFallbackHeartReply: res.settings.igLikeFallbackHeartReply,
-                brandCommentPersona: res.settings.brandCommentPersona,
-              },
-        );
-      }
-      setConnections(res.connections || []);
-    } catch (e) {
-      setError(requestErrorMessage(e, "Failed to load social comments"));
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    if (bulkDeclineOpen) {
+      bulkDeclineInputRef.current?.focus();
     }
-  }, [platformFilter, statusFilter, sentimentFilter, postFilter, emojiFilter, harmfulOnly, search, page, pageSize]);
+  }, [bulkDeclineOpen]);
+
+  const loadComments = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      if (!silent) setError("");
+      try {
+        const qs = new URLSearchParams({
+          mode: "social_comments",
+          platform: platformFilter,
+          status: statusFilter,
+          sentiment: sentimentFilter,
+          ...(postFilter ? { postId: postFilter } : {}),
+          ...(emojiFilter === "emoji_only"
+            ? { emojiOnly: "1" }
+            : emojiFilter === "has_emojis"
+              ? { hasEmojis: "1" }
+              : {}),
+          ...(harmfulOnly ? { harmfulOnly: "1" } : {}),
+          ...(search.trim() ? { q: search.trim() } : {}),
+          page: String(page),
+          limit: String(pageSize),
+        });
+        const res = await readJson<{
+          ok: boolean;
+          comments: SocialCommentRecord[];
+          posts: SocialPostRecord[];
+          filteredTotal?: number;
+          page?: number;
+          totalPages?: number;
+          summary: SocialCommentsSummary;
+          settings: SocialCommentSettings;
+          connections: SocialConnectionInfo[];
+        }>(await fetch(`/api/support?${qs.toString()}`, { cache: "no-store" }));
+
+        const nextComments = res.comments || [];
+        setComments(nextComments);
+        setPosts(res.posts || []);
+        setFilteredTotal(Number(res.filteredTotal ?? nextComments.length ?? 0));
+        setTotalPages(Math.max(1, Number(res.totalPages || 1)));
+        if (res.summary) setSummary(res.summary);
+        if (res.settings) {
+          setSettings(res.settings);
+          setSettingsDraft((prev) =>
+            prev
+              ? prev
+              : {
+                  autoAnalyzeOnSync: res.settings.autoAnalyzeOnSync,
+                  autoHideNegativeHarmful: res.settings.autoHideNegativeHarmful,
+                  autoHideSensitivity: res.settings.autoHideSensitivity,
+                  autoLikePositive: res.settings.autoLikePositive,
+                  autoReplyEnabled: res.settings.autoReplyEnabled,
+                  igLikeFallbackHeartReply: res.settings.igLikeFallbackHeartReply,
+                  brandCommentPersona: res.settings.brandCommentPersona,
+                },
+          );
+        }
+        setConnections(res.connections || []);
+
+        // Prune selected IDs that are no longer visible on the current page
+        const visibleSet = new Set(nextComments.map((item) => item.id));
+        setSelectedIds((prev) => {
+          if (prev.size === 0) return prev;
+          const next = new Set<string>();
+          for (const id of prev) {
+            if (visibleSet.has(id)) next.add(id);
+          }
+          return next.size === prev.size ? prev : next;
+        });
+      } catch (e) {
+        if (!silent) {
+          setError(requestErrorMessage(e, "Failed to load social comments"));
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [
+      platformFilter,
+      statusFilter,
+      sentimentFilter,
+      postFilter,
+      emojiFilter,
+      harmfulOnly,
+      search,
+      page,
+      pageSize,
+    ],
+  );
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      void loadComments();
+      void loadComments(false);
     }, 120);
     return () => clearTimeout(timer);
   }, [loadComments]);
+
+  // Keep Admin and Support Agents in sync automatically every 30s (paused while typing/modal open)
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (!isInteractingRef.current && document.visibilityState === "visible") {
+        void loadComments(true);
+      }
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [loadComments]);
+
+  // Auto-dismiss success toast after 6s (keep errors visible until dismissed)
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(""), 6500);
+    return () => clearTimeout(t);
+  }, [notice]);
 
   async function runGlobalAction(
     action: string,
@@ -386,7 +485,7 @@ export default function SocialCommentsView({
       );
       if (res.notice) setNotice(res.notice);
       if (res.warning) setError(res.warning);
-      await loadComments();
+      await loadComments(true);
       onRefreshDashboard();
       return true;
     } catch (e) {
@@ -405,14 +504,31 @@ export default function SocialCommentsView({
     setBusyCommentId(commentId);
     setError("");
     setNotice("");
+    setCommentErrors((prev) => {
+      if (!prev[commentId]) return prev;
+      const next = { ...prev };
+      delete next[commentId];
+      return next;
+    });
     try {
-      const res = await readJson<{ ok: boolean; notice?: string; replyDraft?: string }>(
+      const res = await readJson<{
+        ok: boolean;
+        notice?: string;
+        replyDraft?: string;
+        comment?: SocialCommentRecord;
+      }>(
         await fetch("/api/support", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ action, commentId, ...payload }),
         }),
       );
+      // Immediately patch the updated comment in local state so UI reflects the action instantaneously
+      if (res.comment) {
+        setComments((prev) =>
+          prev.map((item) => (item.id === commentId ? res.comment! : item)),
+        );
+      }
       if (res.notice) setNotice(res.notice);
       if (action === "social_comment_redraft" && res.replyDraft) {
         setReplyDrafts((prev) => ({ ...prev, [commentId]: res.replyDraft || "" }));
@@ -428,20 +544,112 @@ export default function SocialCommentsView({
           return next;
         });
       }
-      if (action === "social_comment_reply") {
+      if (action === "social_comment_reply" || action === "social_comment_hide") {
         setDeclineOpenIds((prev) => ({ ...prev, [commentId]: false }));
         setOpenComposerIds((prev) => ({ ...prev, [commentId]: false }));
       }
-      await loadComments();
+      await loadComments(true);
       onRefreshDashboard();
       return true;
     } catch (e) {
-      setError(requestErrorMessage(e, "Comment moderation action failed"));
+      const msg = requestErrorMessage(e, "Comment moderation action failed");
+      setError(msg);
+      setCommentErrors((prev) => ({ ...prev, [commentId]: msg }));
       return false;
     } finally {
       setBusyCommentId("");
     }
   }
+
+  async function runBulkAction(
+    bulkAction: SocialCommentBulkAction,
+    extra: { declineReason?: string; hideAfterDecline?: boolean; hideReason?: string } = {},
+  ) {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+    if (bulkAction === "decline" && String(extra.declineReason || "").trim().length < 3) {
+      setError("Please enter a mandatory reason (at least 3 characters) before bulk declining.");
+      return;
+    }
+    const ok = await runGlobalAction(
+      "social_comment_bulk",
+      {
+        commentIds: ids,
+        bulkAction,
+        ...extra,
+      },
+      `bulk_${bulkAction}`,
+    );
+    if (ok) {
+      setSelectedIds(new Set());
+      if (bulkAction === "decline") {
+        setBulkDeclineOpen(false);
+        setBulkDeclineReason("");
+        setBulkDeclineHide(false);
+      }
+    }
+  }
+
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function selectAllVisible() {
+    if (comments.length > 0 && selectedIds.size === comments.length) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(comments.map((c) => c.id)));
+    }
+  }
+
+  const selectedComments = useMemo(
+    () => comments.filter((c) => selectedIds.has(c.id)),
+    [comments, selectedIds],
+  );
+  const selectedDraftCount = useMemo(
+    () =>
+      selectedComments.filter(
+        (c) => Boolean(c.aiReplyDraft.trim()) && c.replyStatus !== "sent" && !c.isHidden,
+      ).length,
+    [selectedComments],
+  );
+  const selectedVisibleCount = useMemo(
+    () => selectedComments.filter((c) => !c.isHidden).length,
+    [selectedComments],
+  );
+  const selectedHiddenCount = useMemo(
+    () => selectedComments.filter((c) => c.isHidden).length,
+    [selectedComments],
+  );
+
+  const visibleDraftIds = useMemo(
+    () =>
+      comments
+        .filter((c) => Boolean(c.aiReplyDraft.trim()) && c.replyStatus !== "sent" && !c.isHidden)
+        .map((c) => c.id),
+    [comments],
+  );
+  const visibleHideSuggestedIds = useMemo(
+    () =>
+      comments
+        .filter(
+          (c) =>
+            !c.isHidden &&
+            (c.moderationStatus === "escalated" ||
+              ((c.aiRecommendedAction === "auto_hide" ||
+                c.aiRecommendedAction === "hide_and_escalate") &&
+                c.moderationStatus !== "ignored" &&
+                c.moderationStatus !== "unhidden" &&
+                c.moderationStatus !== "replied")),
+        )
+        .map((c) => c.id),
+    [comments],
+  );
 
   const totalAnalyzedSentiment =
     summary.sentimentCounts.positive +
@@ -453,9 +661,7 @@ export default function SocialCommentsView({
   const neuPct = totalAnalyzedSentiment
     ? Math.round((summary.sentimentCounts.neutralMixed / totalAnalyzedSentiment) * 100)
     : 0;
-  const negPct = totalAnalyzedSentiment
-    ? Math.max(0, 100 - posPct - neuPct)
-    : 0;
+  const negPct = totalAnalyzedSentiment ? Math.max(0, 100 - posPct - neuPct) : 0;
 
   const hasSimulated = comments.some((c) => c.externalCommentId.startsWith("sim_"));
   const igConn = connections.find((c) => c.channel === "instagram");
@@ -464,137 +670,47 @@ export default function SocialCommentsView({
     typeof approvalModeEnabled === "boolean"
       ? approvalModeEnabled
       : settings?.approvalModeEnabled !== false;
+  const allVisibleSelected = comments.length > 0 && selectedIds.size === comments.length;
 
   return (
-    <div className="space-y-4" data-testid="social-comments-view">
-      {/* Header + Summary KPIs */}
-      <div className="panel p-4 space-y-4">
-        {effectiveApprovalMode && (
-          <div
-            data-testid="comments-approval-mode-banner"
-            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/10 px-3.5 py-2 text-xs text-primary"
-          >
-            <div className="flex items-center gap-2">
-              <ShieldCheck size={15} className="shrink-0" />
-              <span>
-                <strong>Approval Mode is ON (Suggest-Only):</strong> AI only{" "}
-                <strong>suggests replies</strong> and <strong>suggests which comments to hide</strong>{" "}
-                — it will <strong>never</strong> hide, reply to, or like any comment on Instagram or
-                Facebook on its own.
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {summary.escalatedCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStatusFilter("escalated");
-                    setPage(1);
-                  }}
-                  className="rounded-full bg-orange-600 px-2.5 py-0.5 text-[11px] font-bold text-white hover:opacity-90 cursor-pointer"
-                >
-                  Review {summary.escalatedCount} Hide Suggestion
-                  {summary.escalatedCount === 1 ? "" : "s"}
-                </button>
-              )}
-              {summary.draftReadyCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setStatusFilter("draft_ready");
-                    setPage(1);
-                  }}
-                  className="rounded-full bg-primary px-2.5 py-0.5 text-[11px] font-bold text-primary-foreground hover:opacity-90 cursor-pointer"
-                >
-                  Review {summary.draftReadyCount} Pending Draft
-                  {summary.draftReadyCount === 1 ? "" : "s"}
-                </button>
-              )}
-              {(summary.draftReadyCount > 0 || summary.escalatedCount > 0) && (
-                <button
-                  type="button"
-                  disabled={Boolean(busyAction)}
-                  onClick={() =>
-                    void runGlobalAction(
-                      "social_comment_analyze",
-                      { reanalyzeDrafts: true, limit: 60 },
-                      "redraft_all",
-                    )
-                  }
-                  className="rounded-full border border-primary/40 bg-background px-2.5 py-0.5 text-[11px] font-semibold text-primary hover:bg-primary/10 disabled:opacity-50 cursor-pointer"
-                  title="Re-run AI moderation on all pending drafts & hide suggestions using live store prices and rules"
-                >
-                  {busyAction === "redraft_all" ? "Refreshing…" : "Refresh Drafts with Live Prices"}
-                </button>
-              )}
-              {summary.autoHiddenCount > 0 && (
-                <button
-                  type="button"
-                  disabled={Boolean(busyAction)}
-                  onClick={() =>
-                    void runGlobalAction("social_comment_revert_ai_hides", {}, "revert_ai_hides")
-                  }
-                  className="rounded-full border border-destructive/50 bg-destructive px-2.5 py-0.5 text-[11px] font-bold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
-                  title="Unhide all comments previously hidden by AI on Instagram & Facebook"
-                >
-                  {busyAction === "revert_ai_hides"
-                    ? "Unhiding…"
-                    : `Unhide ${summary.autoHiddenCount} AI-Hidden`}
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="flex items-start gap-3">
-            <span className="flex size-10 shrink-0 items-center justify-center rounded-2xl bg-pink-500/15 text-pink-600 dark:text-pink-300 border border-pink-500/30">
-              <MessageCircle size={20} />
+    <div className="space-y-3 pb-16" data-testid="social-comments-view">
+      {/* Compact Header & Clickable KPI Strip */}
+      <div className="panel p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-pink-500/15 text-pink-600 dark:text-pink-300 border border-pink-500/30">
+              <MessageCircle size={18} />
             </span>
-            <div>
+            <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-2">
                 <h1 className="text-base font-bold text-foreground">
                   Social Comments &amp; AI Moderation
                 </h1>
-                <span className="rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-[10px] font-semibold text-primary">
+                <span className="rounded-full border border-primary/30 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">
                   Separated from DMs &amp; Tickets
                 </span>
               </div>
-              <p className="text-xs text-muted-foreground mt-0.5">
-                Instagram &amp; Facebook post comments with AI intent classification, post-referenced
-                emoji analysis, sentiment triage, auto-hiding for negative/abusive/harmful comments,
-                and smart reply or like-and-leave-be actions.
-              </p>
-              <div className="flex flex-wrap items-center gap-3 mt-1.5 text-[11px] text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-3 mt-0.5 text-[11px] text-muted-foreground">
                 <span className="inline-flex items-center gap-1.5">
                   <span
                     className={`size-2 rounded-full ${igConn?.connected ? "bg-success" : "bg-amber-500"}`}
                   />
-                  Instagram: {igConn?.connected ? igConn.username || igConn.accountName : "Not connected"}
+                  IG: {igConn?.connected ? igConn.username || igConn.accountName : "Disconnected"}
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span
                     className={`size-2 rounded-full ${fbConn?.connected ? "bg-success" : "bg-amber-500"}`}
                   />
-                  Facebook: {fbConn?.connected ? fbConn.accountName : "Not connected"}
+                  FB: {fbConn?.connected ? fbConn.accountName : "Disconnected"}
                 </span>
                 {settings && (
                   <span className="inline-flex items-center gap-1 text-foreground/80 font-medium">
-                    {effectiveApprovalMode ? (
-                      <>
-                        <ShieldCheck size={12} className="text-primary" />
-                        Suggest-Only Mode (Approval ON — no auto-hide or auto-reply)
-                      </>
-                    ) : settings.autoHideNegativeHarmful ? (
-                      <>
-                        <ShieldCheck size={12} className="text-success" />
-                        Auto-Hide ON ({settings.autoHideSensitivity})
-                      </>
-                    ) : (
-                      <>
-                        <ShieldAlert size={12} className="text-amber-600" />
-                        Auto-Hide OFF
-                      </>
-                    )}
+                    <ShieldCheck size={12} className="text-primary" />
+                    {effectiveApprovalMode
+                      ? "Approval Mode ON (Suggest-Only)"
+                      : settings.autoHideNegativeHarmful
+                        ? `Auto-Hide ON (${settings.autoHideSensitivity})`
+                        : "Auto-Hide OFF"}
                   </span>
                 )}
               </div>
@@ -607,12 +723,12 @@ export default function SocialCommentsView({
               variant="secondary"
               size="sm"
               disabled={Boolean(busyAction)}
-              title="Sync all-time comments across all Instagram & Facebook posts"
+              title="Sync new comments AND refresh live hidden/replied statuses from Instagram & Facebook"
               onClick={() => void runGlobalAction("social_comments_sync", { lookbackDays: 0 }, "sync")}
               className="h-8 px-3 text-xs"
             >
               <RefreshCw size={13} className={busyAction === "sync" ? "spin" : ""} />
-              Sync All Comments
+              {busyAction === "sync" ? "Syncing…" : "Sync Live Status"}
             </Button>
 
             <Button
@@ -624,7 +740,9 @@ export default function SocialCommentsView({
               className="h-8 px-3 text-xs"
             >
               <Sparkles size={13} />
-              Analyze Pending{summary.pendingCount > 0 ? ` (${summary.pendingCount})` : ""}
+              {busyAction === "analyze_all"
+                ? "Analyzing…"
+                : `Analyze Pending${summary.pendingCount > 0 ? ` (${summary.pendingCount})` : ""}`}
             </Button>
 
             {canManage && (
@@ -634,7 +752,7 @@ export default function SocialCommentsView({
                   variant={simulatorOpen ? "primary" : "secondary"}
                   size="sm"
                   onClick={() => setSimulatorOpen((v) => !v)}
-                  className="h-8 px-3 text-xs"
+                  className="h-8 px-2.5 text-xs"
                   data-testid="toggle-comment-simulator"
                 >
                   <FlaskConical size={13} />
@@ -658,7 +776,7 @@ export default function SocialCommentsView({
                     }
                     setRulesOpen((v) => !v);
                   }}
-                  className="h-8 px-3 text-xs"
+                  className="h-8 px-2.5 text-xs"
                   data-testid="toggle-comment-rules"
                 >
                   <SlidersHorizontal size={13} />
@@ -669,91 +787,191 @@ export default function SocialCommentsView({
           </div>
         </div>
 
-        {/* KPI Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-          <div className="rounded-xl border border-border bg-muted/30 p-3">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-              Total Comments
+        {effectiveApprovalMode && (
+          <div
+            data-testid="comments-approval-mode-banner"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/8 px-3 py-1.5 text-[11px] text-primary"
+          >
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck size={14} className="shrink-0" />
+              <span>
+                <strong>Approval Mode is ON:</strong> AI suggests replies &amp; hides only —
+                nothing is posted or hidden on IG/FB without your click.
+              </span>
             </div>
-            <div className="mt-1 text-2xl font-bold text-foreground font-mono">
-              {summary.total}
-            </div>
-            <div className="text-[10px] text-muted-foreground mt-0.5">
-              IG {summary.instagramCount} · FB {summary.facebookCount}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(summary.draftReadyCount > 0 || summary.escalatedCount > 0) && (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() =>
+                    void runGlobalAction(
+                      "social_comment_analyze",
+                      { reanalyzeDrafts: true, limit: 60 },
+                      "redraft_all",
+                    )
+                  }
+                  className="rounded-full border border-primary/35 bg-background px-2.5 py-0.5 text-[11px] font-semibold text-primary hover:bg-primary/10 disabled:opacity-50 cursor-pointer"
+                >
+                  {busyAction === "redraft_all" ? "Refreshing…" : "Refresh Drafts"}
+                </button>
+              )}
+              {canManage && summary.autoHiddenCount > 0 && (
+                <button
+                  type="button"
+                  disabled={Boolean(busyAction)}
+                  onClick={() =>
+                    void runGlobalAction("social_comment_revert_ai_hides", {}, "revert_ai_hides")
+                  }
+                  className="rounded-full bg-destructive px-2.5 py-0.5 text-[11px] font-bold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  {busyAction === "revert_ai_hides"
+                    ? "Unhiding…"
+                    : `Unhide ${summary.autoHiddenCount} AI-Hidden`}
+                </button>
+              )}
             </div>
           </div>
+        )}
 
-          <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3">
+        {/* Clickable KPI Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter("all");
+              setPage(1);
+            }}
+            className={`text-left rounded-xl border p-2.5 transition cursor-pointer ${
+              statusFilter === "all"
+                ? "border-primary bg-primary/5"
+                : "border-border bg-muted/25 hover:border-primary/40"
+            }`}
+          >
+            <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+              Total
+            </div>
+            <div className="mt-0.5 text-xl font-bold text-foreground font-mono">
+              {summary.total}
+            </div>
+            <div className="text-[10px] text-muted-foreground">
+              IG {summary.instagramCount} · FB {summary.facebookCount}
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter("needs_review");
+              setPage(1);
+            }}
+            className={`text-left rounded-xl border p-2.5 transition cursor-pointer ${
+              statusFilter === "needs_review"
+                ? "border-amber-500 bg-amber-500/10"
+                : "border-amber-500/30 bg-amber-500/5 hover:border-amber-500/60"
+            }`}
+          >
             <div className="text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-300">
               Needs Review
             </div>
-            <div className="mt-1 text-2xl font-bold text-foreground font-mono">
+            <div className="mt-0.5 text-xl font-bold text-foreground font-mono">
               {summary.needsReviewCount}
             </div>
-            <div className="text-[10px] text-muted-foreground mt-0.5">
-              {summary.draftReadyCount} draft · {summary.escalatedCount} hide · {summary.pendingCount} pending
+            <div className="text-[10px] text-muted-foreground">
+              {summary.draftReadyCount} draft · {summary.escalatedCount} hide
             </div>
-          </div>
+          </button>
 
-          <div className="rounded-xl border border-destructive/30 bg-destructive/5 p-3">
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter("hidden");
+              setPage(1);
+            }}
+            className={`text-left rounded-xl border p-2.5 transition cursor-pointer ${
+              statusFilter === "hidden"
+                ? "border-destructive bg-destructive/10"
+                : "border-destructive/30 bg-destructive/5 hover:border-destructive/60"
+            }`}
+          >
             <div className="text-[10px] font-bold uppercase tracking-wider text-destructive">
-              {effectiveApprovalMode ? "Hide Suggested" : "Auto-Hidden"}
+              Hidden on IG/FB
             </div>
-            <div className="mt-1 text-2xl font-bold text-foreground font-mono">
-              {effectiveApprovalMode ? summary.escalatedCount : summary.autoHiddenCount}
+            <div className="mt-0.5 text-xl font-bold text-foreground font-mono">
+              {summary.totalHiddenCount}
             </div>
-            <div className="text-[10px] text-muted-foreground mt-0.5">
-              {summary.totalHiddenCount} hidden on IG/FB · {summary.harmfulCount} harmful
+            <div className="text-[10px] text-muted-foreground">
+              {summary.escalatedCount} suggested · {summary.harmfulCount} harmful
             </div>
-          </div>
+          </button>
 
-          <div className="rounded-xl border border-purple-500/30 bg-purple-500/5 p-3">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-purple-700 dark:text-purple-300">
-              Emoji Comments
-            </div>
-            <div className="mt-1 text-2xl font-bold text-foreground font-mono">
-              {summary.emojiCommentsCount}
-            </div>
-            <div className="text-[10px] text-muted-foreground mt-0.5">
-              {summary.emojiOnlyCount} emoji-only analyzed
-            </div>
-          </div>
-
-          <div className="rounded-xl border border-success/30 bg-success/5 p-3">
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter("replied");
+              setPage(1);
+            }}
+            className={`text-left rounded-xl border p-2.5 transition cursor-pointer ${
+              statusFilter === "replied"
+                ? "border-success bg-success/10"
+                : "border-success/30 bg-success/5 hover:border-success/60"
+            }`}
+          >
             <div className="text-[10px] font-bold uppercase tracking-wider text-success">
               Replied / Liked
             </div>
-            <div className="mt-1 text-2xl font-bold text-foreground font-mono">
+            <div className="mt-0.5 text-xl font-bold text-foreground font-mono">
               {summary.repliedCount}
-              <span className="text-sm font-normal text-muted-foreground">
+              <span className="text-xs font-normal text-muted-foreground">
                 {" "}
                 / {summary.likedOnlyCount}
               </span>
             </div>
-            <div className="text-[10px] text-muted-foreground mt-0.5">
-              {summary.ignoredCount} left be
-            </div>
-          </div>
+            <div className="text-[10px] text-muted-foreground">{summary.ignoredCount} left be</div>
+          </button>
 
-          <div className="rounded-xl border border-border bg-card p-3">
+          <button
+            type="button"
+            onClick={() => {
+              setStatusFilter("declined");
+              setPage(1);
+            }}
+            className={`text-left rounded-xl border p-2.5 transition cursor-pointer ${
+              statusFilter === "declined"
+                ? "border-rose-500 bg-rose-500/10"
+                : "border-rose-500/30 bg-rose-500/5 hover:border-rose-500/60"
+            }`}
+          >
+            <div className="text-[10px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+              Declined Audit
+            </div>
+            <div className="mt-0.5 text-xl font-bold text-foreground font-mono">
+              {summary.declinedCount}
+            </div>
+            <div className="text-[10px] text-muted-foreground">
+              {isAdmin ? "Reasons visible" : "Logged for Admin"}
+            </div>
+          </button>
+
+          <div className="rounded-xl border border-border bg-card p-2.5">
             <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
               Sentiment Split
             </div>
-            <div className="mt-1.5 flex h-2.5 w-full overflow-hidden rounded-full bg-muted">
+            <div className="mt-2 flex h-2 w-full overflow-hidden rounded-full bg-muted">
               {totalAnalyzedSentiment > 0 && (
                 <>
                   <div
-                    className="bg-emerald-500 transition-all"
+                    className="bg-emerald-500"
                     style={{ width: `${posPct}%` }}
                     title={`Positive: ${summary.sentimentCounts.positive} (${posPct}%)`}
                   />
                   <div
-                    className="bg-amber-400 transition-all"
+                    className="bg-amber-400"
                     style={{ width: `${neuPct}%` }}
                     title={`Neutral/Mixed: ${summary.sentimentCounts.neutralMixed} (${neuPct}%)`}
                   />
                   <div
-                    className="bg-destructive transition-all"
+                    className="bg-destructive"
                     style={{ width: `${negPct}%` }}
                     title={`Negative: ${summary.sentimentCounts.negative} (${negPct}%)`}
                   />
@@ -768,17 +986,17 @@ export default function SocialCommentsView({
           </div>
         </div>
 
-        {/* Banners */}
+        {/* Top Error/Notice Banners */}
         {error && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2 text-xs text-destructive"
+            className="flex items-center justify-between gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
           >
             <span>{error}</span>
             <button
               type="button"
               onClick={() => setError("")}
-              className="rounded px-2 py-0.5 text-[11px] font-semibold hover:bg-destructive/15 cursor-pointer"
+              className="rounded px-2 py-0.5 text-[11px] font-semibold hover:bg-destructive/15 cursor-pointer shrink-0"
             >
               Dismiss
             </button>
@@ -787,13 +1005,13 @@ export default function SocialCommentsView({
         {notice && (
           <div
             role="status"
-            className="flex items-center justify-between gap-2 rounded-xl border border-success/30 bg-success/10 px-3.5 py-2 text-xs text-success"
+            className="flex items-center justify-between gap-2 rounded-xl border border-success/30 bg-success/10 px-3 py-2 text-xs text-success"
           >
             <span>{notice}</span>
             <button
               type="button"
               onClick={() => setNotice("")}
-              className="rounded px-2 py-0.5 text-[11px] font-semibold hover:bg-success/15 cursor-pointer"
+              className="rounded px-2 py-0.5 text-[11px] font-semibold hover:bg-success/15 cursor-pointer shrink-0"
             >
               OK
             </button>
@@ -869,8 +1087,8 @@ export default function SocialCommentsView({
                   comments on Instagram &amp; Facebook immediately.
                   {effectiveApprovalMode && (
                     <span className="block text-primary font-medium mt-0.5">
-                      Locked to Suggest-Only by Approval Mode: ON (top bar) — AI will only suggest
-                      which comments to hide until you click Approve &amp; Hide.
+                      Locked to Suggest-Only by Approval Mode: ON — AI only suggests hides until
+                      approved.
                     </span>
                   )}
                 </span>
@@ -894,12 +1112,6 @@ export default function SocialCommentsView({
                 <span className="text-muted-foreground">
                   Automatically like short compliments, hype emojis, and friend tags without posting
                   unnecessary replies.
-                  {effectiveApprovalMode && (
-                    <span className="block text-primary font-medium mt-0.5">
-                      Locked to Suggest-Only by Approval Mode: ON (top bar) — AI will not auto-like
-                      comments on Instagram/Facebook without your click.
-                    </span>
-                  )}
                 </span>
               </label>
             </div>
@@ -919,18 +1131,6 @@ export default function SocialCommentsView({
                 <span className="text-muted-foreground">
                   When OFF (recommended), AI stages replies in &ldquo;Draft Ready&rdquo; for
                   Approve / Decline review.
-                  {effectiveApprovalMode && (
-                    <span className="block text-primary font-medium mt-0.5">
-                      Locked by Approval Mode: ON (top bar) — no comment reply will auto-send until
-                      you Approve &amp; Send.
-                    </span>
-                  )}
-                  {settings && !settings.envLiveOutboundEnabled && (
-                    <span className="block text-amber-700 dark:text-amber-300 mt-0.5">
-                      Note: AI_LIVE_OUTBOUND_ENABLED is currently false, so live Meta auto-replies
-                      stay safely staged as drafts.
-                    </span>
-                  )}
                 </span>
               </label>
             </div>
@@ -953,15 +1153,9 @@ export default function SocialCommentsView({
                 }
                 className="h-8 w-full rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
               >
-                <option value="balanced">
-                  Balanced (Recommended — hides negative, abusive, malicious &amp; hostile emojis)
-                </option>
-                <option value="strict">
-                  Strict (Also hides negative-leaning mixed or mildly skeptical comments)
-                </option>
-                <option value="conservative">
-                  Conservative (Hides abusive, malicious, spam &amp; very negative only)
-                </option>
+                <option value="balanced">Balanced (Recommended)</option>
+                <option value="strict">Strict</option>
+                <option value="conservative">Conservative</option>
               </select>
             </div>
 
@@ -983,8 +1177,8 @@ export default function SocialCommentsView({
                   Instagram Like Fallback (Heart Reply &ldquo;❤️✨&rdquo;)
                 </strong>
                 <span className="text-muted-foreground">
-                  Meta&rsquo;s Instagram Graph API does not expose a comment-like endpoint. Enable
-                  this to post a crisp &ldquo;❤️✨&rdquo; reply instead when Auto-Reply is ON.
+                  Meta&rsquo;s IG Graph API lacks a comment-like endpoint; enable to post
+                  &ldquo;❤️✨&rdquo; when Auto-Reply is ON.
                 </span>
               </label>
             </div>
@@ -1044,9 +1238,7 @@ export default function SocialCommentsView({
                 Comment &amp; Post-Referenced Emoji Simulator
               </h2>
               <p className="text-xs text-muted-foreground">
-                Test any Instagram or Facebook post caption + comment (including emoji-only
-                comments) through the live AI intent, sentiment, and auto-hide pipeline safely in
-                dry-run mode.
+                Test any Instagram or Facebook post caption + comment safely in dry-run mode.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -1075,7 +1267,6 @@ export default function SocialCommentsView({
             </div>
           </div>
 
-          {/* Preset pills */}
           <div className="flex flex-wrap gap-1.5">
             {SIMULATOR_PRESETS.map((preset) => (
               <button
@@ -1187,14 +1378,13 @@ export default function SocialCommentsView({
         </section>
       )}
 
-      {/* Filter Bar */}
-      <div className="panel p-3 space-y-3">
-        {/* Top Row: Platform Separation Tabs + Search */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5">
-          <div className="inline-flex rounded-xl border border-border bg-muted/40 p-1 gap-1">
+      {/* Streamlined Filter & Selection Bar */}
+      <div className="panel p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-xl border border-border bg-muted/40 p-0.5 gap-0.5">
             {(
               [
-                ["all", `All Comments (${summary.instagramCount + summary.facebookCount})`],
+                ["all", `All (${summary.instagramCount + summary.facebookCount})`],
                 ["instagram", `Instagram (${summary.instagramCount})`],
                 ["facebook", `Facebook (${summary.facebookCount})`],
               ] as const
@@ -1207,7 +1397,7 @@ export default function SocialCommentsView({
                   setPostFilter("");
                   setPage(1);
                 }}
-                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition cursor-pointer ${
+                className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition cursor-pointer ${
                   platformFilter === val
                     ? val === "instagram"
                       ? "bg-pink-600 text-white shadow-xs"
@@ -1223,7 +1413,7 @@ export default function SocialCommentsView({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-[240px]">
-            <div className="relative flex-1 max-w-xs min-w-[180px]">
+            <div className="relative flex-1 max-w-xs min-w-[170px]">
               <Search
                 size={13}
                 className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground pointer-events-none"
@@ -1235,7 +1425,7 @@ export default function SocialCommentsView({
                   setSearch(e.target.value);
                   setPage(1);
                 }}
-                placeholder="Search comment, author, post, emoji analysis…"
+                placeholder="Search comment, author, post…"
                 className="h-8 w-full rounded-lg border border-input bg-background pl-8 pr-3 text-xs text-foreground outline-none focus:border-ring"
               />
             </div>
@@ -1247,7 +1437,7 @@ export default function SocialCommentsView({
                 setSentimentFilter(e.target.value);
                 setPage(1);
               }}
-              className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
+              className="h-8 rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
             >
               <option value="all">All Sentiments</option>
               <option value="positive_group">Positive ({summary.sentimentCounts.positive})</option>
@@ -1255,8 +1445,8 @@ export default function SocialCommentsView({
                 Neutral / Mixed ({summary.sentimentCounts.neutralMixed})
               </option>
               <option value="negative_group">Negative ({summary.sentimentCounts.negative})</option>
-              <option value="very_negative">Very Negative Only</option>
-              <option value="pending">Pending Analysis</option>
+              <option value="very_negative">Very Negative</option>
+              <option value="pending">Pending</option>
             </select>
 
             {posts.length > 0 && (
@@ -1267,13 +1457,13 @@ export default function SocialCommentsView({
                   setPostFilter(e.target.value);
                   setPage(1);
                 }}
-                className="h-8 max-w-[220px] rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
+                className="h-8 max-w-[200px] rounded-lg border border-input bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
               >
                 <option value="">All Posts ({posts.length})</option>
                 {posts.map((p) => (
                   <option key={p.id} value={p.id}>
                     [{p.platform === "instagram" ? "IG" : "FB"}]{" "}
-                    {(p.caption || p.externalPostId).slice(0, 42)} ({p.commentCount})
+                    {(p.caption || p.externalPostId).slice(0, 38)} ({p.commentCount})
                   </option>
                 ))}
               </select>
@@ -1281,8 +1471,8 @@ export default function SocialCommentsView({
           </div>
         </div>
 
-        {/* Bottom Row: Status Pills + Emoji / Harmful Toggles */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/70">
+        {/* Status Pills + Compact Toggles */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
@@ -1291,12 +1481,10 @@ export default function SocialCommentsView({
                 ["draft_ready", `Draft Ready (${summary.draftReadyCount})`],
                 ["escalated", `Hide Suggested (${summary.escalatedCount})`],
                 ["hidden", `Hidden (${summary.totalHiddenCount})`],
-                ...(summary.autoHiddenCount > 0
-                  ? ([["auto_hidden", `AI-Hidden (${summary.autoHiddenCount})`]] as const)
-                  : []),
                 ["replied", `Replied (${summary.repliedCount})`],
-                ["liked_only", `Like & Leave Be (${summary.likedOnlyCount})`],
+                ["liked_only", `Liked (${summary.likedOnlyCount})`],
                 ["ignored", `Left Be (${summary.ignoredCount})`],
+                ["declined", `Declined (${summary.declinedCount})`],
               ] as const
             ).map(([val, label]) => (
               <button
@@ -1306,13 +1494,15 @@ export default function SocialCommentsView({
                   setStatusFilter(val);
                   setPage(1);
                 }}
-                className={`rounded-full px-2.5 py-1 text-[11px] font-semibold border transition cursor-pointer ${
+                className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold border transition cursor-pointer ${
                   statusFilter === val
-                    ? val === "auto_hidden" || val === "hidden"
+                    ? val === "hidden"
                       ? "bg-destructive text-white border-destructive"
                       : val === "escalated"
                         ? "bg-orange-600 text-white border-orange-600"
-                        : "bg-primary text-primary-foreground border-primary"
+                        : val === "declined"
+                          ? "bg-rose-600 text-white border-rose-600"
+                          : "bg-primary text-primary-foreground border-primary"
                     : "bg-background text-muted-foreground border-border hover:text-foreground"
                 }`}
               >
@@ -1330,18 +1520,18 @@ export default function SocialCommentsView({
                 );
                 setPage(1);
               }}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold border transition cursor-pointer ${
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold border transition cursor-pointer ${
                 emojiFilter !== "all"
                   ? "border-purple-500/50 bg-purple-500/15 text-purple-700 dark:text-purple-300"
                   : "border-border bg-background text-muted-foreground hover:text-foreground"
               }`}
             >
-              <Smile size={12} />
+              <Smile size={11} />
               {emojiFilter === "emoji_only"
                 ? `Emoji-Only (${summary.emojiOnlyCount})`
                 : emojiFilter === "has_emojis"
                   ? `Has Emojis (${summary.emojiCommentsCount})`
-                  : "Emoji Filter"}
+                  : "Emoji"}
             </button>
 
             <button
@@ -1350,18 +1540,302 @@ export default function SocialCommentsView({
                 setHarmfulOnly((v) => !v);
                 setPage(1);
               }}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold border transition cursor-pointer ${
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold border transition cursor-pointer ${
                 harmfulOnly
                   ? "border-destructive/50 bg-destructive/15 text-destructive"
                   : "border-border bg-background text-muted-foreground hover:text-foreground"
               }`}
             >
-              <ShieldAlert size={12} />
-              Harmful / Abusive ({summary.harmfulCount})
+              <ShieldAlert size={11} />
+              Harmful ({summary.harmfulCount})
             </button>
           </div>
         </div>
+
+        {/* Bulk Selection Toolbar */}
+        {comments.length > 0 && (
+          <div
+            data-testid="social-comments-selection-bar"
+            className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60 text-xs"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="bulk-select-all-btn"
+                onClick={selectAllVisible}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-border bg-background px-2.5 py-1 text-[11px] font-semibold text-foreground hover:bg-muted cursor-pointer"
+              >
+                {allVisibleSelected ? (
+                  <CheckSquare size={13} className="text-primary" />
+                ) : (
+                  <Square size={13} className="text-muted-foreground" />
+                )}
+                {allVisibleSelected ? "Deselect All" : `Select All (${comments.length})`}
+              </button>
+
+              {visibleDraftIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set(visibleDraftIds))}
+                  className="rounded-lg border border-primary/30 bg-primary/5 px-2 py-1 text-[11px] font-medium text-primary hover:bg-primary/10 cursor-pointer"
+                >
+                  Select Drafts ({visibleDraftIds.length})
+                </button>
+              )}
+
+              {visibleHideSuggestedIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set(visibleHideSuggestedIds))}
+                  className="rounded-lg border border-orange-500/35 bg-orange-500/5 px-2 py-1 text-[11px] font-medium text-orange-700 dark:text-orange-300 hover:bg-orange-500/15 cursor-pointer"
+                >
+                  Select Hide Suggested ({visibleHideSuggestedIds.length})
+                </button>
+              )}
+
+              {selectedIds.size > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds(new Set())}
+                  className="text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                >
+                  Clear ({selectedIds.size})
+                </button>
+              )}
+            </div>
+
+            <span className="text-[11px] text-muted-foreground">
+              {selectedIds.size > 0
+                ? `${selectedIds.size} selected for bulk action`
+                : `Showing ${comments.length} of ${filteredTotal} comment${filteredTotal === 1 ? "" : "s"}`}
+            </span>
+          </div>
+        )}
       </div>
+
+      {/* Sticky Bulk Action Bar (visible whenever 1+ comments are selected) */}
+      {selectedIds.size > 0 && (
+        <div
+          data-testid="social-comments-bulk-bar"
+          className="sticky top-2 z-30 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-primary/45 bg-card/95 backdrop-blur px-3.5 py-2.5 shadow-md"
+        >
+          <div className="flex items-center gap-2">
+            <span className="rounded-full bg-primary px-2.5 py-0.5 text-xs font-bold text-primary-foreground">
+              {selectedIds.size} selected
+            </span>
+            <span className="text-xs text-muted-foreground hidden sm:inline">
+              Choose a bulk action — updates sync immediately for Admins &amp; Support Agents
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {selectedDraftCount > 0 && (
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                data-testid="bulk-approve-reply-btn"
+                disabled={Boolean(busyAction)}
+                onClick={() => void runBulkAction("approve_reply")}
+                className="h-7 px-2.5 text-[11px]"
+              >
+                <CheckCircle2 size={12} />
+                {busyAction === "bulk_approve_reply"
+                  ? "Sending…"
+                  : `Approve & Send (${selectedDraftCount})`}
+              </Button>
+            )}
+
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="bulk-decline-btn"
+              disabled={Boolean(busyAction)}
+              onClick={() => {
+                setBulkDeclineReason("");
+                setBulkDeclineHide(false);
+                setBulkDeclineOpen(true);
+              }}
+              className="h-7 px-2.5 text-[11px] border-destructive/45 text-destructive hover:bg-destructive/10"
+            >
+              <XCircle size={12} />
+              Bulk Decline…
+            </Button>
+
+            {selectedVisibleCount > 0 && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="bulk-hide-btn"
+                disabled={Boolean(busyAction)}
+                onClick={() => void runBulkAction("hide")}
+                className="h-7 px-2.5 text-[11px] text-destructive hover:bg-destructive/10"
+              >
+                <EyeOff size={12} />
+                {busyAction === "bulk_hide" ? "Hiding…" : `Hide (${selectedVisibleCount})`}
+              </Button>
+            )}
+
+            {selectedHiddenCount > 0 && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="bulk-unhide-btn"
+                disabled={Boolean(busyAction)}
+                onClick={() => void runBulkAction("unhide")}
+                className="h-7 px-2.5 text-[11px]"
+              >
+                <Eye size={12} />
+                {busyAction === "bulk_unhide" ? "Unhiding…" : `Unhide (${selectedHiddenCount})`}
+              </Button>
+            )}
+
+            {selectedVisibleCount > 0 && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="bulk-like-btn"
+                disabled={Boolean(busyAction)}
+                onClick={() => void runBulkAction("like")}
+                className="h-7 px-2.5 text-[11px]"
+              >
+                <Heart size={12} />
+                Like
+              </Button>
+            )}
+
+            {selectedVisibleCount > 0 && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="bulk-ignore-btn"
+                disabled={Boolean(busyAction)}
+                onClick={() => void runBulkAction("ignore")}
+                className="h-7 px-2.5 text-[11px]"
+              >
+                Leave Be
+              </Button>
+            )}
+
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              data-testid="bulk-analyze-btn"
+              disabled={Boolean(busyAction)}
+              onClick={() => void runBulkAction("analyze")}
+              className="h-7 px-2.5 text-[11px]"
+            >
+              <Sparkles size={12} />
+              {busyAction === "bulk_analyze" ? "Analyzing…" : "Re-analyze"}
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk Decline Modal (Mandatory Reason — Visible to Admin) */}
+      {bulkDeclineOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs"
+          role="dialog"
+          aria-modal="true"
+          data-testid="bulk-decline-modal"
+        >
+          <div className="panel w-full max-w-md p-5 space-y-4 shadow-xl border-destructive/35">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-bold text-foreground flex items-center gap-1.5">
+                  <XCircle size={15} className="text-destructive" />
+                  Bulk Decline {selectedIds.size} Comment{selectedIds.size === 1 ? "" : "s"}
+                </h2>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  A reason is <strong>mandatory</strong> and will be logged permanently so
+                  Administrators can review why these suggestions were declined.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setBulkDeclineOpen(false)}
+                className="rounded-lg p-1 text-muted-foreground hover:bg-muted cursor-pointer"
+                aria-label="Close bulk decline dialog"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="bulk-decline-reason-input"
+                className="block text-xs font-semibold text-foreground"
+              >
+                Reason for declining <span className="text-destructive">*</span>
+              </label>
+              <textarea
+                ref={bulkDeclineInputRef}
+                id="bulk-decline-reason-input"
+                rows={3}
+                required
+                value={bulkDeclineReason}
+                onChange={(e) => setBulkDeclineReason(e.target.value)}
+                placeholder="Explain why you are declining these AI suggestions (e.g. already replied manually, wrong pricing mentioned, spam comment)…"
+                className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground outline-none focus:border-ring"
+              />
+              {bulkDeclineReason.trim().length > 0 && bulkDeclineReason.trim().length < 3 && (
+                <p className="text-[11px] text-destructive">
+                  Enter at least 3 characters for the decline reason.
+                </p>
+              )}
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-foreground cursor-pointer">
+              <input
+                type="checkbox"
+                checked={bulkDeclineHide}
+                onChange={(e) => setBulkDeclineHide(e.target.checked)}
+                className="accent-destructive cursor-pointer"
+              />
+              <span>Also hide these comments on Instagram / Facebook</span>
+            </label>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => setBulkDeclineOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                data-testid="confirm-bulk-decline-btn"
+                disabled={Boolean(busyAction) || bulkDeclineReason.trim().length < 3}
+                onClick={() =>
+                  void runBulkAction("decline", {
+                    declineReason: bulkDeclineReason.trim(),
+                    hideAfterDecline: bulkDeclineHide,
+                  })
+                }
+                className="bg-destructive hover:bg-destructive/90 text-white"
+              >
+                <XCircle size={13} />
+                {busyAction === "bulk_decline"
+                  ? "Declining…"
+                  : bulkDeclineHide
+                    ? `Decline & Hide (${selectedIds.size})`
+                    : `Confirm Bulk Decline (${selectedIds.size})`}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Comments Feed */}
       {loading && comments.length === 0 ? (
@@ -1370,25 +1844,21 @@ export default function SocialCommentsView({
         </div>
       ) : comments.length === 0 ? (
         <div className="panel p-10 text-center space-y-2">
-          <MessageCircle size={28} className="mx-auto text-muted-foreground/60" />
-          <p className="text-sm font-semibold text-foreground">No social comments found</p>
+          <MessageCircle size={26} className="mx-auto text-muted-foreground/60" />
+          <p className="text-sm font-semibold text-foreground">No social comments match this filter</p>
           <p className="text-xs text-muted-foreground max-w-md mx-auto">
-            Click <strong>Sync Comments</strong> to pull recent Instagram &amp; Facebook post
-            comments, or use <strong>Test Comment / Emoji</strong> to try the AI sentiment,
-            post-referenced emoji intent, and auto-hide workflow right away.
+            Click <strong>Sync Live Status</strong> to pull the latest Instagram &amp; Facebook
+            comments, replies, and hide states, or clear your filters above.
           </p>
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="space-y-2.5">
           {comments.map((c) => {
             const sentMeta = SENTIMENT_META[c.sentiment] || SENTIMENT_META.pending;
             const rawStatusMeta = STATUS_META[c.moderationStatus] || STATUS_META.pending;
             const statusMeta =
               c.moderationStatus === "liked_only" && !c.isLiked && c.likeStatus === "none"
-                ? {
-                    ...rawStatusMeta,
-                    label: "Suggested: Like & Leave Be",
-                  }
+                ? { ...rawStatusMeta, label: "Like Suggested" }
                 : rawStatusMeta;
             const isHideSuggested =
               !c.isHidden &&
@@ -1399,6 +1869,7 @@ export default function SocialCommentsView({
                   c.moderationStatus !== "unhidden" &&
                   c.moderationStatus !== "replied"));
             const isBusy = busyCommentId === c.id;
+            const isSelected = selectedIds.has(c.id);
             const draftValue =
               replyDrafts[c.id] !== undefined ? replyDrafts[c.id] : c.aiReplyDraft;
             const showComposer =
@@ -1409,609 +1880,654 @@ export default function SocialCommentsView({
                   c.aiRecommendedAction === "reply" ||
                   c.aiRecommendedAction === "like_and_reply"));
             const isSimulated = c.externalCommentId.startsWith("sim_");
+            const showAiDetails = Boolean(expandedDetailsIds[c.id]) || (c.hasEmojis && Boolean(c.emojiIntentAnalysis));
+            const inlineErr = commentErrors[c.id] || c.lastError;
 
             return (
               <article
                 key={c.id}
                 data-testid={`social-comment-card-${c.id}`}
-                className={`panel p-4 space-y-3 transition ${
-                  c.isHidden
-                    ? "border-destructive/35 bg-destructive/[0.02]"
-                    : c.moderationStatus === "draft_ready"
-                      ? "border-primary/35"
-                      : ""
+                className={`panel p-3.5 space-y-2.5 transition ${
+                  isSelected
+                    ? "ring-2 ring-primary/50 border-primary/50"
+                    : c.isHidden
+                      ? "border-destructive/30 bg-destructive/[0.02]"
+                      : c.moderationStatus === "draft_ready"
+                        ? "border-primary/35"
+                        : ""
                 }`}
               >
-                {/* Row 1: Platform, Author, Timestamp & Status Badges */}
+                {/* Zone 1: Clean Header Row (Checkbox, Platform, Author, Time, Status & Sentiment) */}
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      aria-label={`Select comment from ${c.authorName || c.authorUsername || "user"}`}
+                      data-testid={`select-comment-${c.id}`}
+                      onClick={() => toggleSelect(c.id)}
+                      className="shrink-0 text-muted-foreground hover:text-primary cursor-pointer"
+                    >
+                      {isSelected ? (
+                        <CheckSquare size={16} className="text-primary" />
+                      ) : (
+                        <Square size={16} />
+                      )}
+                    </button>
+
                     <span
-                      className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+                      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide shrink-0 ${
                         c.platform === "instagram"
                           ? "bg-pink-500/15 text-pink-700 dark:text-pink-300 border border-pink-500/30"
                           : "bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30"
                       }`}
                     >
-                      {c.platform === "instagram" ? "Instagram" : "Facebook"}
+                      {c.platform === "instagram" ? "IG" : "FB"}
                     </span>
+
                     <span className="text-xs font-bold text-foreground truncate">
                       {c.authorName || c.authorUsername || "User"}
                     </span>
                     {c.authorUsername && c.authorUsername !== c.authorName && (
-                      <span className="text-[11px] text-muted-foreground font-mono">
+                      <span className="text-[11px] text-muted-foreground font-mono hidden sm:inline">
                         {c.authorUsername}
                       </span>
                     )}
-                    <span className="text-[11px] text-muted-foreground">
+                    <span className="text-[11px] text-muted-foreground shrink-0">
                       · {formatCommentTime(c.commentedAt)}
                     </span>
                     {isSimulated && (
-                      <span className="rounded-full border border-purple-500/35 bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold text-purple-700 dark:text-purple-300">
-                        Simulated
+                      <span className="rounded-full border border-purple-500/35 bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-purple-700 dark:text-purple-300">
+                        Sim
                       </span>
                     )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${statusMeta.cls}`}
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${statusMeta.cls}`}
                     >
                       {statusMeta.label}
                     </span>
                     <span
-                      className={`rounded-full border px-2.5 py-0.5 text-[10px] font-bold ${sentMeta.cls}`}
+                      className={`rounded-full border px-2 py-0.5 text-[10px] font-bold ${sentMeta.cls}`}
                     >
                       {sentMeta.label}
-                      {c.sentimentScore !== null && c.sentiment !== "pending"
-                        ? ` (${c.sentimentScore >= 0 ? "+" : ""}${c.sentimentScore.toFixed(2)})`
-                        : ""}
                     </span>
-                  </div>
-                </div>
-
-                {/* Row 2: Referenced Post Context Card */}
-                {c.post && (
-                  <div className="flex items-start gap-3 rounded-xl border border-border/80 bg-muted/30 p-2.5">
-                    {c.post.mediaUrl ? (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img
-                        src={c.post.mediaUrl}
-                        alt="Post preview"
-                        className="size-12 shrink-0 rounded-lg object-cover border border-border"
-                      />
-                    ) : (
-                      <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground border border-border">
-                        <ImageIcon size={16} />
-                      </span>
-                    )}
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
-                          Referenced {c.platform === "instagram" ? "IG" : "FB"}{" "}
-                          {c.post.mediaType || "POST"}
-                        </span>
-                        {c.post.permalink && /^https?:\/\//i.test(c.post.permalink) && (
-                          <a
-                            href={c.post.permalink}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-[10px] font-semibold text-primary hover:underline"
-                          >
-                            View Post <ExternalLink size={10} />
-                          </a>
-                        )}
-                      </div>
-                      <p className="text-xs text-foreground/85 line-clamp-2">
-                        {c.post.caption || "(Post caption unavailable)"}
-                      </p>
-                      {c.parentCommentText && (
-                        <p className="text-[11px] text-muted-foreground italic">
-                          Replying to comment: &ldquo;{c.parentCommentText.slice(0, 140)}&rdquo;
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {/* Row 3: Comment Content + Emoji Badges */}
-                <div className="space-y-2">
-                  <div
-                    className={`rounded-xl border border-border/70 bg-background px-3.5 py-2.5 ${
-                      c.emojiOnly ? "text-2xl tracking-wider" : "text-sm text-foreground"
-                    }`}
-                  >
-                    {c.commentText || <span className="text-xs text-muted-foreground italic">(Empty / media comment)</span>}
-                  </div>
-
-                  {c.hasEmojis && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="inline-flex items-center gap-1 rounded-full border border-purple-500/35 bg-purple-500/10 px-2 py-0.5 text-[10px] font-semibold text-purple-700 dark:text-purple-300">
-                        <Smile size={11} />
-                        {c.emojiOnly ? "Emoji-Only Comment" : "Contains Emojis"}
-                      </span>
-                      {Array.from(new Set(c.emojisExtracted))
-                        .slice(0, 8)
-                        .map((em, idx) => (
-                          <span
-                            key={`${em}-${idx}`}
-                            className="rounded-md border border-border bg-muted/50 px-1.5 py-0.5 text-sm leading-none"
-                          >
-                            {em}
-                          </span>
-                        ))}
-                    </div>
-                  )}
-
-                  {/* Post-Referenced Emoji Intent Callout */}
-                  {c.hasEmojis && c.emojiIntentAnalysis && (
-                    <div className="rounded-xl border border-purple-500/30 bg-purple-500/5 px-3 py-2 text-xs">
-                      <div className="flex items-center gap-1.5 font-semibold text-purple-700 dark:text-purple-300 text-[11px]">
-                        <Sparkles size={12} />
-                        Post-Referenced Emoji Intent Analysis
-                      </div>
-                      <p className="mt-0.5 text-foreground/90">{c.emojiIntentAnalysis}</p>
-                    </div>
-                  )}
-                </div>
-
-                {/* Row 4: AI Intent, Harm Flags, Recommended Action & Reasoning */}
-                <div className="rounded-xl border border-border/70 bg-muted/20 px-3 py-2.5 space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <span className="rounded-md border border-border bg-card px-2 py-0.5 font-semibold text-foreground">
-                      Intent: {INTENT_LABELS[c.intent] || c.intent.replace(/_/g, " ")}
-                    </span>
-                    <span className="rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 font-semibold text-primary">
-                      AI Action: {ACTION_LABELS[c.aiRecommendedAction] || c.aiRecommendedAction}
-                    </span>
-                    {c.aiConfidence !== null && (
-                      <span className="text-[10px] font-mono text-muted-foreground">
-                        {Math.round(c.aiConfidence * 100)}% conf.
-                      </span>
-                    )}
                     {(c.isHarmful || c.harmSeverity !== "none") && (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-destructive/45 bg-destructive/15 px-2 py-0.5 font-bold text-destructive">
-                        <AlertTriangle size={11} />
-                        Harm: {c.harmSeverity.toUpperCase()}
+                      <span className="inline-flex items-center gap-1 rounded-full border border-destructive/45 bg-destructive/15 px-2 py-0.5 text-[10px] font-bold text-destructive">
+                        <AlertTriangle size={10} />
+                        {c.harmSeverity.toUpperCase()}
                       </span>
                     )}
-                    {c.harmFlags.map((flag) => (
-                      <span
-                        key={flag}
-                        className="rounded-md border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 text-[10px] font-mono text-destructive"
-                      >
-                        {flag}
-                      </span>
-                    ))}
                     {c.isLiked && (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-pink-500/35 bg-pink-500/10 px-2 py-0.5 text-[10px] font-semibold text-pink-700 dark:text-pink-300">
+                      <span className="inline-flex items-center gap-1 rounded-full border border-pink-500/35 bg-pink-500/10 px-2 py-0.5 text-[10px] font-semibold text-pink-700 dark:text-pink-300">
                         <Heart size={10} className="fill-current" /> Liked
                       </span>
                     )}
-                    {c.likeStatus === "not_supported_by_ig_api" && (
-                      <span
-                        title="Meta's Instagram Graph API does not expose a comment-like endpoint; acknowledged in dashboard."
-                        className="inline-flex items-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300"
-                      >
-                        IG Like API N/A (Acknowledged)
+                  </div>
+                </div>
+
+                {/* Zone 2: Compact Post Reference + Comment Body + Collapsible AI Insights */}
+                <div className="space-y-2 pl-6">
+                  {c.post && (
+                    <div className="flex items-center gap-2.5 rounded-lg border border-border/70 bg-muted/25 px-2.5 py-1.5">
+                      {c.post.mediaUrl ? (
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img
+                          src={c.post.mediaUrl}
+                          alt="Post preview"
+                          className="size-8 shrink-0 rounded object-cover border border-border"
+                        />
+                      ) : (
+                        <span className="flex size-8 shrink-0 items-center justify-center rounded bg-muted text-muted-foreground border border-border">
+                          <ImageIcon size={13} />
+                        </span>
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[11px] text-foreground/80 truncate">
+                          <span className="font-semibold text-muted-foreground mr-1.5">
+                            {c.post.mediaType || "POST"}:
+                          </span>
+                          {c.post.caption || "(No caption)"}
+                        </p>
+                        {c.parentCommentText && (
+                          <p className="text-[10px] text-muted-foreground italic truncate">
+                            Replying to: &ldquo;{c.parentCommentText.slice(0, 110)}&rdquo;
+                          </p>
+                        )}
+                      </div>
+                      {c.post.permalink && /^https?:\/\//i.test(c.post.permalink) && (
+                        <a
+                          href={c.post.permalink}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 text-[10px] font-semibold text-primary hover:underline shrink-0"
+                        >
+                          Post <ExternalLink size={10} />
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Comment Text */}
+                  <div
+                    className={`rounded-xl border border-border/70 bg-background px-3 py-2 ${
+                      c.emojiOnly ? "text-xl tracking-wider" : "text-sm text-foreground"
+                    }`}
+                  >
+                    {c.commentText || (
+                      <span className="text-xs text-muted-foreground italic">
+                        (Empty / media comment)
                       </span>
                     )}
                   </div>
 
-                  {c.aiReasoning && (
-                    <p className="text-xs text-muted-foreground">{c.aiReasoning}</p>
-                  )}
-
-                  {c.isHidden && (
-                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-destructive pt-0.5">
-                      <EyeOff size={12} />
-                      <span>
-                        Hidden ({c.hiddenBy === "ai_moderator" ? "AI Auto-Hide" : "Manual"}):{" "}
-                        {c.hiddenReason || "Hidden from public post"}
+                  {/* Compact AI Summary Line + Expandable Reasoning */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="rounded-md border border-border bg-muted/40 px-2 py-0.5 font-medium text-foreground/90">
+                        {INTENT_LABELS[c.intent] || c.intent.replace(/_/g, " ")}
                       </span>
-                    </div>
-                  )}
-
-                  {c.lastError && (
-                    <div className="text-[11px] text-destructive font-medium">
-                      Last Meta API notice: {c.lastError}
-                    </div>
-                  )}
-                </div>
-
-                {/* Row 5: Published Reply Display */}
-                {c.replyStatus === "sent" && c.replyText && (
-                  <div className="rounded-xl border border-success/35 bg-success/10 px-3.5 py-2.5 space-y-0.5">
-                    <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-success">
-                      <span>
-                        Published Reply ({c.repliedBy === "ai_moderator" ? "AI" : "Team"})
+                      <span className="rounded-md border border-primary/25 bg-primary/8 px-2 py-0.5 font-medium text-primary">
+                        AI: {ACTION_LABELS[c.aiRecommendedAction] || c.aiRecommendedAction}
                       </span>
-                      {c.repliedAt && <span>{formatCommentTime(c.repliedAt)}</span>}
-                    </div>
-                    <p className="text-xs text-foreground">{c.replyText}</p>
-                  </div>
-                )}
-
-                {/* Row 5b: AI Hide Suggestion Callout — Awaiting Explicit Approval */}
-                {isHideSuggested && (
-                  <div
-                    data-testid={`hide-suggestion-banner-${c.id}`}
-                    className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-orange-500/45 bg-orange-500/10 px-3.5 py-2.5"
-                  >
-                    <div className="space-y-0.5 text-xs">
-                      <div className="flex items-center gap-1.5 font-bold text-orange-800 dark:text-orange-300">
-                        <EyeOff size={13} />
-                        <span>AI Suggests Hiding This Comment — Awaiting Your Approval</span>
-                      </div>
-                      <p className="text-[11px] text-foreground/85">
-                        Still visible publicly on{" "}
-                        {c.platform === "instagram" ? "Instagram" : "Facebook"}. Review and click{" "}
-                        <strong>Approve &amp; Hide</strong> to hide it, or{" "}
-                        <strong>Keep Visible</strong> to dismiss.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
-                        type="button"
-                        variant="primary"
-                        size="sm"
-                        disabled={isBusy}
-                        data-testid={`approve-hide-comment-${c.id}`}
-                        onClick={() =>
-                          void runCommentAction(c.id, "social_comment_hide", {
-                            hide: true,
-                            reason:
-                              c.aiReasoning ||
-                              `Approved AI hide suggestion (${c.intent.replace(/_/g, " ")})`,
-                          })
-                        }
-                        className="h-8 px-3 text-xs bg-destructive hover:bg-destructive/90 text-white"
-                      >
-                        <EyeOff size={12} />
-                        Approve &amp; Hide on {c.platform === "instagram" ? "Instagram" : "Facebook"}
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() => void runCommentAction(c.id, "social_comment_ignore")}
-                        className="h-8 px-3 text-xs"
-                      >
-                        <Eye size={12} />
-                        Keep Visible (Dismiss)
-                      </Button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Row 6: AI Draft Approval / Dashboard Reply Composer */}
-                {showComposer && (
-                  <div className="space-y-2.5 rounded-xl border border-primary/25 bg-primary/[0.03] p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-primary">
-                        <Sparkles size={12} />
-                        {c.replyStatus === "draft" && c.aiReplyDraft
-                          ? "AI Proposed Public Reply — Awaiting Your Approval"
-                          : `Respond to ${c.platform === "instagram" ? "Instagram" : "Facebook"} Comment from Dashboard`}
-                      </span>
-                      {c.replyStatus === "draft" && c.aiReplyDraft && (
-                        <span className="text-[10px] text-muted-foreground">
-                          Edit inline before approving, or click Decline
+                      {c.hasEmojis && (
+                        <span className="inline-flex items-center gap-1 rounded-md border border-purple-500/30 bg-purple-500/10 px-1.5 py-0.5 text-[10px] font-medium text-purple-700 dark:text-purple-300">
+                          {Array.from(new Set(c.emojisExtracted)).slice(0, 5).join(" ")}
+                        </span>
+                      )}
+                      {c.likeStatus === "not_supported_by_ig_api" && (
+                        <span className="rounded-md border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-800 dark:text-amber-300">
+                          IG Like N/A
                         </span>
                       )}
                     </div>
 
-                    <textarea
-                      rows={2}
-                      value={draftValue}
-                      onChange={(e) =>
-                        setReplyDrafts((prev) => ({ ...prev, [c.id]: e.target.value }))
-                      }
-                      placeholder={`Write a crisp public reply for ${c.platform === "instagram" ? "Instagram" : "Facebook"}…`}
-                      className="w-full rounded-xl border border-input bg-background px-3 py-2 text-xs text-foreground outline-none focus:border-ring"
-                    />
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Button
+                    {(c.aiReasoning || c.emojiIntentAnalysis || c.harmFlags.length > 0) && (
+                      <button
                         type="button"
-                        variant="primary"
-                        size="sm"
-                        disabled={isBusy || !draftValue.trim()}
-                        data-testid={`approve-comment-reply-${c.id}`}
                         onClick={() =>
-                          void runCommentAction(c.id, "social_comment_reply", {
-                            replyText: draftValue,
-                            alsoLike: false,
-                          })
+                          setExpandedDetailsIds((prev) => ({ ...prev, [c.id]: !prev[c.id] }))
                         }
-                        className="h-8 px-3 text-xs"
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
                       >
-                        {c.replyStatus === "draft" && c.aiReplyDraft ? (
-                          <>
-                            <CheckCircle2 size={13} />
-                            Approve &amp; Send
-                          </>
-                        ) : (
-                          <>
-                            <Send size={12} />
-                            Send Reply
-                          </>
-                        )}
-                      </Button>
+                        AI Details
+                        {showAiDetails ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+                      </button>
+                    )}
+                  </div>
 
-                      {c.platform === "facebook" && !c.isLiked && (
+                  {showAiDetails && (
+                    <div className="rounded-xl border border-border/60 bg-muted/20 px-3 py-2 space-y-1.5 text-xs">
+                      {c.hasEmojis && c.emojiIntentAnalysis && (
+                        <div>
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-purple-700 dark:text-purple-300">
+                            Post-Referenced Emoji Intent Analysis
+                          </div>
+                          <p className="text-foreground/90">{c.emojiIntentAnalysis}</p>
+                        </div>
+                      )}
+                      {c.aiReasoning && (
+                        <p className="text-muted-foreground">{c.aiReasoning}</p>
+                      )}
+                      {c.harmFlags.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {c.harmFlags.map((flag) => (
+                            <span
+                              key={flag}
+                              className="rounded border border-destructive/30 bg-destructive/10 px-1.5 py-0.5 text-[10px] font-mono text-destructive"
+                            >
+                              {flag}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Hidden Status Indicator */}
+                  {c.isHidden && (
+                    <div className="flex items-center gap-1.5 rounded-lg border border-destructive/30 bg-destructive/8 px-3 py-1.5 text-[11px] font-medium text-destructive">
+                      <EyeOff size={12} className="shrink-0" />
+                      <span>
+                        <strong>{formatHiddenSourceLabel(c.hiddenBy, c.platform)}:</strong>{" "}
+                        {c.hiddenReason || "Hidden from public post"}
+                        {c.hiddenAt ? ` · ${formatCommentTime(c.hiddenAt)}` : ""}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Declined Audit Callout (Visible to Admin & Support Agents) */}
+                  {c.declinedReason && (
+                    <div
+                      data-testid={`declined-reason-callout-${c.id}`}
+                      className="rounded-xl border border-rose-500/35 bg-rose-500/8 px-3 py-2 space-y-1 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] font-bold uppercase tracking-wider text-rose-700 dark:text-rose-300">
+                        <span>
+                          Declined by {c.declinedByName || c.declinedBy || "Team"}
+                        </span>
+                        {c.declinedAt && <span>{formatCommentTime(c.declinedAt)}</span>}
+                      </div>
+                      <p className="text-foreground">
+                        <strong>Reason:</strong> {c.declinedReason}
+                      </p>
+                      {c.declinedDraftSnapshot && (
+                        <p className="text-[11px] text-muted-foreground italic">
+                          Declined AI draft: &ldquo;{c.declinedDraftSnapshot}&rdquo;
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Published Reply Display (Team, AI, OR Native Manual Reply on IG/FB) */}
+                  {c.replyStatus === "sent" && c.replyText && (
+                    <div className="rounded-xl border border-success/35 bg-success/10 px-3 py-2 space-y-0.5">
+                      <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-success">
+                        <span>
+                          Published Reply ({formatReplySourceLabel(c.repliedBy, c.platform)})
+                        </span>
+                        {c.repliedAt && <span>{formatCommentTime(c.repliedAt)}</span>}
+                      </div>
+                      <p className="text-xs text-foreground">{c.replyText}</p>
+                    </div>
+                  )}
+
+                  {/* Inline Meta API / Action Error */}
+                  {inlineErr && (
+                    <div
+                      role="alert"
+                      className="flex items-center gap-1.5 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-1.5 text-[11px] font-medium text-destructive"
+                    >
+                      <AlertTriangle size={12} className="shrink-0" />
+                      <span>{inlineErr}</span>
+                    </div>
+                  )}
+
+                  {/* AI Hide Suggestion Callout */}
+                  {isHideSuggested && (
+                    <div
+                      data-testid={`hide-suggestion-banner-${c.id}`}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-orange-500/45 bg-orange-500/10 px-3 py-2"
+                    >
+                      <div className="text-xs">
+                        <div className="flex items-center gap-1.5 font-bold text-orange-800 dark:text-orange-300">
+                          <EyeOff size={13} />
+                          <span>AI Suggests Hiding This Comment — Awaiting Your Approval</span>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <Button
                           type="button"
-                          variant="secondary"
+                          variant="primary"
                           size="sm"
-                          disabled={isBusy || !draftValue.trim()}
+                          disabled={isBusy}
+                          data-testid={`approve-hide-comment-${c.id}`}
                           onClick={() =>
-                            void runCommentAction(c.id, "social_comment_reply", {
-                              replyText: draftValue,
-                              alsoLike: true,
+                            void runCommentAction(c.id, "social_comment_hide", {
+                              hide: true,
+                              reason:
+                                c.aiReasoning ||
+                                `Approved AI hide suggestion (${c.intent.replace(/_/g, " ")})`,
                             })
                           }
-                          className="h-8 px-3 text-xs"
+                          className="h-7 px-2.5 text-[11px] bg-destructive hover:bg-destructive/90 text-white"
                         >
-                          <ThumbsUp size={12} />
-                          {c.replyStatus === "draft" && c.aiReplyDraft
-                            ? "Approve, Like & Send"
-                            : "Like & Send"}
+                          <EyeOff size={12} />
+                          {isBusy ? "Hiding…" : "Approve & Hide"}
                         </Button>
-                      )}
-
-                      {c.replyStatus === "draft" && c.aiReplyDraft && (
                         <Button
                           type="button"
                           variant="secondary"
                           size="sm"
                           disabled={isBusy}
-                          data-testid={`decline-comment-reply-${c.id}`}
-                          onClick={() =>
-                            setDeclineOpenIds((prev) => ({ ...prev, [c.id]: !prev[c.id] }))
-                          }
-                          className="h-8 px-3 text-xs border-destructive/40 text-destructive hover:bg-destructive/10"
+                          onClick={() => void runCommentAction(c.id, "social_comment_ignore")}
+                          className="h-7 px-2.5 text-[11px]"
                         >
-                          <XCircle size={13} />
-                          Decline
+                          <Eye size={12} />
+                          Keep Visible
                         </Button>
-                      )}
+                      </div>
                     </div>
+                  )}
 
-                    {/* Inline Decline / Rewrite Panel */}
-                    {declineOpenIds[c.id] && (
-                      <div
-                        data-testid={`decline-comment-panel-${c.id}`}
-                        className="mt-2 space-y-2.5 rounded-xl border border-destructive/30 bg-destructive/[0.04] p-3"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-destructive">
-                            Decline AI Draft — Discard, Rewrite, or Replace
-                          </span>
+                  {/* AI Draft Approval / Dashboard Reply Composer */}
+                  {showComposer && (
+                    <div className="space-y-2 rounded-xl border border-primary/25 bg-primary/[0.03] p-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-primary">
+                          <Sparkles size={12} />
+                          {c.replyStatus === "draft" && c.aiReplyDraft
+                            ? "AI Proposed Public Reply — Awaiting Your Approval"
+                            : `Reply on ${c.platform === "instagram" ? "Instagram" : "Facebook"}`}
+                        </span>
+                        {openComposerIds[c.id] && !(c.replyStatus === "draft" && c.aiReplyDraft) && (
                           <button
                             type="button"
-                            aria-label="Close decline panel"
                             onClick={() =>
-                              setDeclineOpenIds((prev) => ({ ...prev, [c.id]: false }))
+                              setOpenComposerIds((prev) => ({ ...prev, [c.id]: false }))
                             }
-                            className="rounded p-1 text-muted-foreground hover:bg-muted cursor-pointer"
+                            className="text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
                           >
-                            <X size={13} />
+                            Close
                           </button>
-                        </div>
+                        )}
+                      </div>
 
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                          <input
-                            type="text"
-                            value={declineReasons[c.id] || ""}
-                            onChange={(e) =>
-                              setDeclineReasons((prev) => ({ ...prev, [c.id]: e.target.value }))
-                            }
-                            placeholder="Why decline? (e.g. wrong tone, don't reply, mention offer)"
-                            className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
-                          />
-                          <input
-                            type="text"
-                            value={declineInstructions[c.id] || ""}
-                            onChange={(e) =>
-                              setDeclineInstructions((prev) => ({
-                                ...prev,
-                                [c.id]: e.target.value,
-                              }))
-                            }
-                            placeholder="Optional instruction to rewrite draft with AI…"
-                            className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
-                          />
-                        </div>
+                      <textarea
+                        rows={2}
+                        value={draftValue}
+                        onChange={(e) =>
+                          setReplyDrafts((prev) => ({ ...prev, [c.id]: e.target.value }))
+                        }
+                        placeholder={`Write a crisp public reply for ${c.platform === "instagram" ? "Instagram" : "Facebook"}…`}
+                        className="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-ring"
+                      />
 
-                        <div className="flex flex-wrap items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="primary"
+                          size="sm"
+                          disabled={isBusy || !draftValue.trim()}
+                          data-testid={`approve-comment-reply-${c.id}`}
+                          onClick={() =>
+                            void runCommentAction(c.id, "social_comment_reply", {
+                              replyText: draftValue,
+                              alsoLike: false,
+                            })
+                          }
+                          className="h-7 px-2.5 text-[11px]"
+                        >
+                          {c.replyStatus === "draft" && c.aiReplyDraft ? (
+                            <>
+                              <CheckCircle2 size={12} />
+                              {isBusy ? "Sending…" : "Approve & Send"}
+                            </>
+                          ) : (
+                            <>
+                              <Send size={11} />
+                              {isBusy ? "Sending…" : "Send Reply"}
+                            </>
+                          )}
+                        </Button>
+
+                        {c.platform === "facebook" && !c.isLiked && (
                           <Button
                             type="button"
                             variant="secondary"
                             size="sm"
-                            disabled={
-                              isBusy ||
-                              (!(declineReasons[c.id] || "").trim() &&
-                                !(declineInstructions[c.id] || "").trim())
-                            }
+                            disabled={isBusy || !draftValue.trim()}
                             onClick={() =>
-                              void runCommentAction(c.id, "social_comment_redraft", {
-                                declineReason: declineReasons[c.id] || "",
-                                instruction: declineInstructions[c.id] || "",
+                              void runCommentAction(c.id, "social_comment_reply", {
+                                replyText: draftValue,
+                                alsoLike: true,
                               })
                             }
                             className="h-7 px-2.5 text-[11px]"
                           >
-                            <Sparkles size={12} />
-                            Rewrite Draft with AI
+                            <ThumbsUp size={11} />
+                            Like &amp; Send
                           </Button>
+                        )}
 
+                        {c.replyStatus === "draft" && c.aiReplyDraft && (
                           <Button
                             type="button"
                             variant="secondary"
                             size="sm"
                             disabled={isBusy}
-                            data-testid={`confirm-decline-discard-${c.id}`}
+                            data-testid={`decline-comment-reply-${c.id}`}
                             onClick={() =>
-                              void runCommentAction(c.id, "social_comment_decline", {
-                                declineReason: declineReasons[c.id] || "",
-                              })
+                              setDeclineOpenIds((prev) => ({ ...prev, [c.id]: !prev[c.id] }))
                             }
-                            className="h-7 px-2.5 text-[11px] text-destructive border-destructive/40 hover:bg-destructive/10"
+                            className="h-7 px-2.5 text-[11px] border-destructive/40 text-destructive hover:bg-destructive/10"
                           >
                             <XCircle size={12} />
-                            Decline &amp; Discard (Don&rsquo;t Reply)
+                            Decline
                           </Button>
+                        )}
+                      </div>
 
-                          {!c.isHidden && (
+                      {/* Inline Decline / Rewrite Panel */}
+                      {declineOpenIds[c.id] && (
+                        <div
+                          data-testid={`decline-comment-panel-${c.id}`}
+                          className="mt-2 space-y-2 rounded-xl border border-destructive/30 bg-destructive/[0.04] p-2.5"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-destructive">
+                              Decline AI Draft (Reason logged for Admin)
+                            </span>
+                            <button
+                              type="button"
+                              aria-label="Close decline panel"
+                              onClick={() =>
+                                setDeclineOpenIds((prev) => ({ ...prev, [c.id]: false }))
+                              }
+                              className="rounded p-0.5 text-muted-foreground hover:bg-muted cursor-pointer"
+                            >
+                              <X size={12} />
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              value={declineReasons[c.id] || ""}
+                              onChange={(e) =>
+                                setDeclineReasons((prev) => ({ ...prev, [c.id]: e.target.value }))
+                              }
+                              placeholder="Reason for declining (visible to Admin)…"
+                              className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
+                            />
+                            <input
+                              type="text"
+                              value={declineInstructions[c.id] || ""}
+                              onChange={(e) =>
+                                setDeclineInstructions((prev) => ({
+                                  ...prev,
+                                  [c.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Optional instruction to rewrite draft with AI…"
+                              className="h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:border-ring"
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Button
+                              type="button"
+                              variant="secondary"
+                              size="sm"
+                              disabled={
+                                isBusy ||
+                                (!(declineReasons[c.id] || "").trim() &&
+                                  !(declineInstructions[c.id] || "").trim())
+                              }
+                              onClick={() =>
+                                void runCommentAction(c.id, "social_comment_redraft", {
+                                  declineReason: declineReasons[c.id] || "",
+                                  instruction: declineInstructions[c.id] || "",
+                                })
+                              }
+                              className="h-7 px-2 text-[11px]"
+                            >
+                              <Sparkles size={11} />
+                              Rewrite with AI
+                            </Button>
+
                             <Button
                               type="button"
                               variant="secondary"
                               size="sm"
                               disabled={isBusy}
+                              data-testid={`confirm-decline-discard-${c.id}`}
                               onClick={() =>
                                 void runCommentAction(c.id, "social_comment_decline", {
                                   declineReason: declineReasons[c.id] || "",
-                                  hideAfterDecline: true,
                                 })
                               }
-                              className="h-7 px-2.5 text-[11px] text-destructive border-destructive/40 hover:bg-destructive/10"
+                              className="h-7 px-2 text-[11px] text-destructive border-destructive/40 hover:bg-destructive/10"
                             >
-                              <EyeOff size={12} />
-                              Decline &amp; Hide Comment
+                              <XCircle size={11} />
+                              Decline &amp; Discard
                             </Button>
-                          )}
 
-                          {draftValue.trim() && draftValue.trim() !== c.aiReplyDraft.trim() && (
-                            <Button
-                              type="button"
-                              variant="primary"
-                              size="sm"
-                              disabled={isBusy}
-                              onClick={() =>
-                                void runCommentAction(c.id, "social_comment_decline", {
-                                  declineReason: declineReasons[c.id] || "",
-                                  correctedReply: draftValue.trim(),
-                                })
-                              }
-                              className="h-7 px-2.5 text-[11px]"
-                            >
-                              <Send size={12} />
-                              Decline &amp; Send Edited Reply
-                            </Button>
-                          )}
+                            {!c.isHidden && (
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void runCommentAction(c.id, "social_comment_decline", {
+                                    declineReason: declineReasons[c.id] || "",
+                                    hideAfterDecline: true,
+                                  })
+                                }
+                                className="h-7 px-2 text-[11px] text-destructive border-destructive/40 hover:bg-destructive/10"
+                              >
+                                <EyeOff size={11} />
+                                Decline &amp; Hide
+                              </Button>
+                            )}
+
+                            {draftValue.trim() && draftValue.trim() !== c.aiReplyDraft.trim() && (
+                              <Button
+                                type="button"
+                                variant="primary"
+                                size="sm"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  void runCommentAction(c.id, "social_comment_decline", {
+                                    declineReason: declineReasons[c.id] || "",
+                                    correctedReply: draftValue.trim(),
+                                  })
+                                }
+                                className="h-7 px-2 text-[11px]"
+                              >
+                                <Send size={11} />
+                                Decline &amp; Send Edited
+                              </Button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      )}
+                    </div>
+                  )}
+
+                  {/* Zone 3: Clean Action Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border/50">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!showComposer && (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={isBusy}
+                          onClick={() =>
+                            setOpenComposerIds((prev) => ({ ...prev, [c.id]: true }))
+                          }
+                          className="h-7 px-2.5 text-[11px]"
+                        >
+                          <MessageCircle size={11} />
+                          {c.replyStatus === "sent" ? "Reply Again" : "Reply"}
+                        </Button>
+                      )}
+
+                      {!c.isLiked && !c.isHidden && (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={isBusy}
+                          onClick={() => void runCommentAction(c.id, "social_comment_like")}
+                          className="h-7 px-2.5 text-[11px]"
+                        >
+                          <Heart size={11} />
+                          Like
+                        </Button>
+                      )}
+
+                      {c.isHidden ? (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={isBusy}
+                          data-testid={`unhide-comment-${c.id}`}
+                          onClick={() =>
+                            void runCommentAction(c.id, "social_comment_hide", { hide: false })
+                          }
+                          className="h-7 px-2.5 text-[11px]"
+                        >
+                          <Eye size={11} />
+                          {isBusy ? "Working…" : "Unhide"}
+                        </Button>
+                      ) : (
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          disabled={isBusy}
+                          data-testid={`hide-comment-${c.id}`}
+                          onClick={() =>
+                            void runCommentAction(c.id, "social_comment_hide", {
+                              hide: true,
+                              reason: "Hidden manually from Social Comments dashboard",
+                            })
+                          }
+                          className="h-7 px-2.5 text-[11px] text-destructive hover:bg-destructive/10"
+                        >
+                          <EyeOff size={11} />
+                          {isBusy ? "Hiding…" : "Hide"}
+                        </Button>
+                      )}
+
+                      {c.moderationStatus !== "ignored" &&
+                        !c.isHidden &&
+                        c.replyStatus !== "sent" && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            disabled={isBusy}
+                            onClick={() => void runCommentAction(c.id, "social_comment_ignore")}
+                            className="h-7 px-2.5 text-[11px]"
+                          >
+                            Leave Be
+                          </Button>
+                        )}
+                    </div>
+
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void runCommentAction(c.id, "social_comment_analyze")}
+                      className="h-7 px-2.5 text-[11px]"
+                    >
+                      <Sparkles size={11} />
+                      {isBusy ? "Working…" : "Re-analyze"}
+                    </Button>
                   </div>
-                )}
-
-                {/* Row 7: Moderation Action Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border/60">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {!showComposer && (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() =>
-                          setOpenComposerIds((prev) => ({ ...prev, [c.id]: true }))
-                        }
-                        className="h-7 px-2.5 text-[11px]"
-                      >
-                        <MessageCircle size={12} />
-                        {c.replyStatus === "sent" ? "Reply Again" : "Respond from Dashboard"}
-                      </Button>
-                    )}
-
-                    {!c.isLiked && !c.isHidden && (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() => void runCommentAction(c.id, "social_comment_like")}
-                        className="h-7 px-2.5 text-[11px]"
-                      >
-                        <Heart size={12} />
-                        Like &amp; Leave Be
-                      </Button>
-                    )}
-
-                    {c.isHidden ? (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() =>
-                          void runCommentAction(c.id, "social_comment_hide", { hide: false })
-                        }
-                        className="h-7 px-2.5 text-[11px]"
-                      >
-                        <Eye size={12} />
-                        Unhide
-                      </Button>
-                    ) : (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() =>
-                          void runCommentAction(c.id, "social_comment_hide", {
-                            hide: true,
-                            reason: "Hidden manually from Social Comments dashboard",
-                          })
-                        }
-                        className="h-7 px-2.5 text-[11px] text-destructive hover:bg-destructive/10"
-                      >
-                        <EyeOff size={12} />
-                        Hide Comment
-                      </Button>
-                    )}
-
-                    {c.moderationStatus !== "ignored" && !c.isHidden && c.replyStatus !== "sent" && (
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        disabled={isBusy}
-                        onClick={() => void runCommentAction(c.id, "social_comment_ignore")}
-                        className="h-7 px-2.5 text-[11px]"
-                      >
-                        Leave Be
-                      </Button>
-                    )}
-                  </div>
-
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    disabled={isBusy}
-                    onClick={() => void runCommentAction(c.id, "social_comment_analyze")}
-                    className="h-7 px-2.5 text-[11px]"
-                  >
-                    <Sparkles size={12} />
-                    {isBusy ? "Working…" : "Re-analyze AI"}
-                  </Button>
                 </div>
               </article>
             );
           })}
 
-          {/* Pagination & Page Size Footer */}
+          {/* Pagination Footer */}
           {filteredTotal > 0 && (
-            <div className="panel px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="panel px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
               <span className="text-muted-foreground">
                 Showing{" "}
                 <strong className="text-foreground">
                   {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, filteredTotal)}
                 </strong>{" "}
-                of <strong className="text-foreground">{filteredTotal}</strong> matching comment
-                {filteredTotal === 1 ? "" : "s"} (all-time)
+                of <strong className="text-foreground">{filteredTotal}</strong> comment
+                {filteredTotal === 1 ? "" : "s"}
               </span>
               <div className="flex items-center gap-2">
                 <select
@@ -2056,6 +2572,50 @@ export default function SocialCommentsView({
                   </div>
                 )}
               </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Floating Bottom-Right Toast so action results & Meta errors are ALWAYS visible even when scrolled */}
+      {(notice || error) && (
+        <div className="fixed bottom-4 right-4 z-40 max-w-md space-y-2">
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-3 rounded-xl border border-destructive/45 bg-card px-3.5 py-2.5 text-xs text-destructive shadow-lg"
+            >
+              <div className="flex items-start gap-2">
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span>{error}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setError("")}
+                className="rounded p-0.5 hover:bg-destructive/10 cursor-pointer shrink-0"
+                aria-label="Dismiss error toast"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          {notice && (
+            <div
+              role="status"
+              className="flex items-start justify-between gap-3 rounded-xl border border-success/45 bg-card px-3.5 py-2.5 text-xs text-success shadow-lg"
+            >
+              <div className="flex items-start gap-2">
+                <CheckCircle2 size={14} className="shrink-0 mt-0.5" />
+                <span>{notice}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNotice("")}
+                className="rounded p-0.5 hover:bg-success/10 cursor-pointer shrink-0"
+                aria-label="Dismiss notice toast"
+              >
+                <X size={13} />
+              </button>
             </div>
           )}
         </div>

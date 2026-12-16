@@ -79,6 +79,7 @@ import {
 import {
   analyzeAndModerateSocialComment,
   analyzePendingSocialComments,
+  bulkModerateSocialComments,
   declineSocialCommentDraft,
   deleteSimulatedSocialComments,
   ignoreSocialComment,
@@ -92,6 +93,7 @@ import {
   syncAndModerateSocialComments,
   updateSocialCommentSettings,
   type AutoHideSensitivity,
+  type SocialCommentBulkAction,
   type SocialPlatform,
 } from "../../../lib/operations/social-comments";
 
@@ -1887,7 +1889,6 @@ async function POSTHandler(r: Request) {
     }
 
     if (b.action === "social_comments_sync") {
-      if (!manager(u)) throw new HttpError(403, "Manager access required to sync social comments");
       const lookbackDays =
         b.lookbackDays !== undefined && Number(b.lookbackDays) > 0
           ? Math.min(3650, Number(b.lookbackDays))
@@ -1904,11 +1905,34 @@ async function POSTHandler(r: Request) {
       const modSummary = mod.processed
         ? ` AI analyzed ${mod.processed} (${mod.hideSuggested} hide suggested, ${mod.autoHidden} auto-hidden, ${mod.draftsReady} reply drafts, ${mod.likedOnly} like suggested/liked, ${mod.replied} replied).`
         : "";
+      const updatedPart =
+        res.updatedExisting > 0
+          ? `, refreshed ${res.updatedExisting} existing comment status${res.updatedExisting === 1 ? "" : "es"}`
+          : "";
       return Response.json({
         ...res,
         ok: true,
-        notice: `Synced ${res.postsSynced} social post(s) & ${res.imported} new comment(s).${modSummary}`,
+        notice: `Synced ${res.postsSynced} post(s), ${res.imported} new comment(s)${updatedPart}.${modSummary}`,
         ...(channelNotes.length ? { warning: channelNotes.join(" | ") } : {}),
+      });
+    }
+
+    if (b.action === "social_comment_bulk") {
+      const commentIds = Array.isArray(b.commentIds) ? b.commentIds.map(String) : [];
+      const bulkAction = String(b.bulkAction || "").trim() as SocialCommentBulkAction;
+      const res = await bulkModerateSocialComments({
+        commentIds,
+        bulkAction,
+        declineReason: b.declineReason ? String(b.declineReason) : "",
+        hideAfterDecline: Boolean(b.hideAfterDecline),
+        hideReason: b.hideReason ? String(b.hideReason) : "",
+        actorId: u.id,
+        actorName: u.name || u.email,
+      });
+      return Response.json({
+        ok: true,
+        ...res,
+        ...(res.errors.length ? { warning: res.errors.join(" | ") } : {}),
       });
     }
 
@@ -1943,7 +1967,6 @@ async function POSTHandler(r: Request) {
           notice: actionLabel,
         });
       }
-      if (!manager(u)) throw new HttpError(403, "Manager access required for batch comment analysis");
       const reanalyzeDrafts = Boolean(b.reanalyzeDrafts);
       const batch = await analyzePendingSocialComments({
         limit: Math.max(1, Math.min(60, Number(b.limit || 30))),
@@ -2040,13 +2063,16 @@ async function POSTHandler(r: Request) {
         hide,
         reason: b.reason ? String(b.reason) : undefined,
         actorId: u.id,
+        actorName: u.name || u.email,
       });
       return Response.json({
         ok: true,
         ...res,
-        notice: hide
-          ? `Comment hidden on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"}.`
-          : `Comment unhidden on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"}.`,
+        notice: res.notFoundOnPlatform
+          ? `Comment was already deleted on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"} — marked hidden in dashboard.`
+          : hide
+            ? `Comment hidden on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"}.`
+            : `Comment unhidden on ${res.comment.platform === "instagram" ? "Instagram" : "Facebook"}.`,
       });
     }
 

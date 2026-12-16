@@ -18,6 +18,8 @@ import {
   POST as metaWebhookPOST,
 } from "../app/api/support/meta/webhook/route";
 import { POST as gmailPushPOST } from "../app/api/support/gmail/push/route";
+import { hideMetaComment, syncMetaSocialComments } from "../lib/operations/meta";
+import { encrypt as encryptTestToken } from "../lib/operations/gmail";
 
 // Safety hard-lock: never allow live outbound during integration testing
 process.env.AI_LIVE_OUTBOUND_ENABLED = "false";
@@ -1432,6 +1434,371 @@ test("Layer 3: API, Concurrency, Security & Failure-Injection Integration Suite"
           assert.equal(declineDiscardJson.comment.replyStatus, "none");
           assert.equal(declineDiscardJson.comment.replyText, "");
           assert.equal(declineDiscardJson.comment.aiReplyDraft, "");
+
+          // 7. Bulk moderation actions, mandatory decline reason, audit visibility & agent parity
+          const bulkSeedIds: string[] = [];
+          for (let i = 0; i < 3; i++) {
+            const simRes = await supportPOST(
+              makeAuthedRequest("/api/support", {
+                method: "POST",
+                cookie: managerCookie, // Seed test comments as manager, then moderate as support_agent
+                body: {
+                  action: "social_comment_simulate",
+                  platform: "instagram",
+                  postCaption: "Satmi Herbal Glow Oil — cold pressed botanical care",
+                  authorUsername: `@bulk_user_${i}_${suffix}`,
+                  commentText: `How much does bottle #${i + 1} cost and is it good for winter?`,
+                  autoAnalyze: true,
+                },
+              }),
+            );
+            assert.equal(simRes.status, 200);
+            const simJson = (await simRes.json()) as {
+              ok: boolean;
+              comment: { id: string; postId: string; moderationStatus: string };
+            };
+            bulkSeedIds.push(simJson.comment.id);
+            createdCommentIds.push(simJson.comment.id);
+            if (simJson.comment.postId) createdPostIds.push(simJson.comment.postId);
+            assert.equal(simJson.comment.moderationStatus, "draft_ready");
+          }
+
+          // 7a. Support agent is NOT 403 on batch social_comment_analyze
+          const agentAnalyzeRes = await supportPOST(
+            makeAuthedRequest("/api/support", {
+              method: "POST",
+              cookie: agentCookie,
+              body: { action: "social_comment_analyze", limit: 2 },
+            }),
+          );
+          assert.equal(agentAnalyzeRes.status, 200);
+
+          // 7b. Bulk decline MUST fail with 400 if declineReason is missing or < 3 chars
+          const badBulkDeclineRes = await supportPOST(
+            makeAuthedRequest("/api/support", {
+              method: "POST",
+              cookie: agentCookie,
+              body: {
+                action: "social_comment_bulk",
+                bulkAction: "decline",
+                commentIds: [bulkSeedIds[0]],
+                declineReason: "no",
+              },
+            }),
+          );
+          assert.equal(badBulkDeclineRes.status, 400);
+
+          // 7c. Bulk decline WITH valid mandatory reason persists audit metadata visible to Admin & Agent
+          const bulkDeclineReason = "Already handled via customer phone call — no public reply needed";
+          const okBulkDeclineRes = await supportPOST(
+            makeAuthedRequest("/api/support", {
+              method: "POST",
+              cookie: agentCookie,
+              body: {
+                action: "social_comment_bulk",
+                bulkAction: "decline",
+                commentIds: [bulkSeedIds[0], bulkSeedIds[1]],
+                declineReason: bulkDeclineReason,
+                hideAfterDecline: false,
+              },
+            }),
+          );
+          assert.equal(okBulkDeclineRes.status, 200);
+          const okBulkDeclineJson = (await okBulkDeclineRes.json()) as {
+            ok: boolean;
+            succeeded: number;
+            failed: number;
+            notice: string;
+          };
+          assert.equal(okBulkDeclineJson.succeeded, 2);
+          assert.equal(okBulkDeclineJson.failed, 0);
+
+          // Both Admin and Agent see declined items via status=declined filter & summary.declinedCount
+          for (const cookie of [adminCookie, agentCookie]) {
+            const declinedListRes = await supportGET(
+              makeAuthedRequest("/api/support?mode=social_comments&status=declined", { cookie }),
+            );
+            assert.equal(declinedListRes.status, 200);
+            const declinedListJson = (await declinedListRes.json()) as {
+              comments: Array<{
+                id: string;
+                declinedReason: string;
+                declinedByName: string;
+                declinedAt: string | null;
+                declinedDraftSnapshot: string;
+                aiReplyDraft: string;
+              }>;
+              summary: { declinedCount: number };
+            };
+            assert.ok(declinedListJson.summary.declinedCount >= 2);
+            for (const targetId of [bulkSeedIds[0], bulkSeedIds[1]]) {
+              const found = declinedListJson.comments.find((c) => c.id === targetId);
+              assert.ok(found, `Declined comment ${targetId} should appear in status=declined view`);
+              assert.equal(found.declinedReason, bulkDeclineReason);
+              assert.equal(found.declinedByName, agentUser.name);
+              assert.ok(found.declinedAt);
+              assert.ok(found.declinedDraftSnapshot.length > 5);
+              assert.equal(found.aiReplyDraft, "");
+            }
+          }
+
+          // 7d. Bulk hide -> clears draft & marks hidden_manual; Bulk unhide -> restores unhidden
+          const bulkHideRes = await supportPOST(
+            makeAuthedRequest("/api/support", {
+              method: "POST",
+              cookie: agentCookie,
+              body: {
+                action: "social_comment_bulk",
+                bulkAction: "hide",
+                commentIds: [bulkSeedIds[2]],
+              },
+            }),
+          );
+          assert.equal(bulkHideRes.status, 200);
+          const bulkHideJson = (await bulkHideRes.json()) as { succeeded: number; failed: number };
+          assert.equal(bulkHideJson.succeeded, 1);
+          assert.equal(bulkHideJson.failed, 0);
+
+          const hiddenCheckRes = await supportGET(
+            makeAuthedRequest("/api/support?mode=social_comments&status=hidden", { cookie: adminCookie }),
+          );
+          assert.equal(hiddenCheckRes.status, 200);
+          const hiddenCheckJson = (await hiddenCheckRes.json()) as {
+            comments: Array<{ id: string; isHidden: boolean; moderationStatus: string; aiReplyDraft: string }>;
+          };
+          const hidden2 = hiddenCheckJson.comments.find((c) => c.id === bulkSeedIds[2]);
+          assert.ok(hidden2, "Bulk-hidden comment should appear in hidden view");
+          assert.equal(hidden2.isHidden, true);
+          assert.equal(hidden2.moderationStatus, "hidden_manual");
+          assert.equal(hidden2.aiReplyDraft, "");
+
+          const bulkUnhideRes = await supportPOST(
+            makeAuthedRequest("/api/support", {
+              method: "POST",
+              cookie: adminCookie,
+              body: {
+                action: "social_comment_bulk",
+                bulkAction: "unhide",
+                commentIds: [bulkSeedIds[2]],
+              },
+            }),
+          );
+          assert.equal(bulkUnhideRes.status, 200);
+          const bulkUnhideJson = (await bulkUnhideRes.json()) as { succeeded: number; failed: number };
+          assert.equal(bulkUnhideJson.succeeded, 1);
+          assert.equal(bulkUnhideJson.failed, 0);
+
+          const unhiddenCheckRes = await supportGET(
+            makeAuthedRequest("/api/support?mode=social_comments&status=all", { cookie: agentCookie }),
+          );
+          assert.equal(unhiddenCheckRes.status, 200);
+          const unhiddenCheckJson = (await unhiddenCheckRes.json()) as {
+            comments: Array<{ id: string; isHidden: boolean; moderationStatus: string }>;
+          };
+          const unhidden2 = unhiddenCheckJson.comments.find((c) => c.id === bulkSeedIds[2]);
+          assert.ok(unhidden2);
+          assert.equal(unhidden2.isHidden, false);
+          assert.equal(unhidden2.moderationStatus, "unhidden");
+
+          // 8. Live Meta Graph API form-encoding & native IG manual reply/hide sync on existing comments
+          const prevFetch = globalThis.fetch;
+          let existingIgAccount: Record<string, unknown> | null = null;
+          const livePostExtId = `1790000001${suffix.replace(/[^0-9]/g, "").slice(0, 6)}`;
+          const liveCommentExtId1 = `1800000001${suffix.replace(/[^0-9]/g, "").slice(0, 6)}`;
+          const liveCommentExtId2 = `1800000002${suffix.replace(/[^0-9]/g, "").slice(0, 6)}`;
+          const livePostRowId = `sp_live_${suffix}`;
+          const liveCommentRowId1 = `sc_live_reply_${suffix}`;
+          const liveCommentRowId2 = `sc_live_hide_${suffix}`;
+          createdPostIds.push(livePostRowId);
+          createdCommentIds.push(liveCommentRowId1, liveCommentRowId2, `ig_cmt:reply_native_${suffix}`);
+
+          try {
+            process.env.SUPPORT_TEST_DRY_RUN = "false";
+            await withRequestDatabase(async () => {
+              const db = await operationsDb();
+              existingIgAccount = await db
+                .prepare("SELECT * FROM support_social_accounts WHERE channel = 'instagram'")
+                .first<Record<string, unknown>>();
+              await db
+                .prepare(
+                  `INSERT INTO support_social_accounts
+                     (channel, account_id, account_name, username, page_id, encrypted_access_token, updated_at)
+                   VALUES ('instagram', 'ig_biz_test_acct', 'Satmi Official', 'satmi_official', 'fb_page_test', ?, NOW())
+                   ON CONFLICT (channel) DO UPDATE SET
+                     account_id = EXCLUDED.account_id,
+                     account_name = EXCLUDED.account_name,
+                     username = EXCLUDED.username,
+                     page_id = EXCLUDED.page_id,
+                     encrypted_access_token = EXCLUDED.encrypted_access_token,
+                     updated_at = NOW()`,
+                )
+                .bind(encryptTestToken("test-ig-access-token"))
+                .run();
+
+              // Seed an existing post + 2 existing pending/draft comments as if synced earlier
+              await db
+                .prepare(
+                  `INSERT INTO support_social_posts (id, platform, external_post_id, caption, media_type)
+                   VALUES (?, 'instagram', ?, 'Satmi Festive Launch Post', 'REEL')`,
+                )
+                .bind(livePostRowId, livePostExtId)
+                .run();
+              await db
+                .prepare(
+                  `INSERT INTO support_social_comments
+                     (id, platform, external_comment_id, external_post_id, post_id, author_username, author_name, comment_text, moderation_status, reply_status, ai_reply_draft)
+                   VALUES
+                     (?, 'instagram', ?, ?, ?, '@customer_one', 'Customer One', ?, 'draft_ready', 'draft', 'Old AI draft'),
+                     (?, 'instagram', ?, ?, ?, '@customer_two', 'Customer Two', ?, 'escalated', 'none', '')`,
+                )
+                .bind(
+                  liveCommentRowId1,
+                  liveCommentExtId1,
+                  livePostExtId,
+                  livePostRowId,
+                  "Is this in stock?",
+                  liveCommentRowId2,
+                  liveCommentExtId2,
+                  livePostExtId,
+                  livePostRowId,
+                  "Spam link here",
+                )
+                .run();
+
+              // 8a. Verify hideMetaComment sends form-urlencoded `hide=true`, rejects `{ success: false }`, and flags deleted comments
+              const recordedCalls: Array<{ url: string; contentType: string; body: string }> = [];
+              globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+                const url = String(input);
+                const headers = new Headers(init?.headers);
+                const body = typeof init?.body === "string" ? init.body : "";
+                recordedCalls.push({
+                  url,
+                  contentType: headers.get("content-type") || "",
+                  body,
+                });
+
+                if (url.includes("1800000000999")) {
+                  return new Response(JSON.stringify({ success: false }), { status: 200 });
+                }
+                if (url.includes("1800000000404")) {
+                  return new Response(
+                    JSON.stringify({
+                      error: { message: "Object with ID does not exist", code: 100, error_subcode: 33 },
+                    }),
+                    { status: 400 },
+                  );
+                }
+                if (url.includes("/media?")) {
+                  return new Response(
+                    JSON.stringify({
+                      data: [
+                        {
+                          id: livePostExtId,
+                          caption: "Satmi Festive Launch Post",
+                          media_type: "REEL",
+                          comments: {
+                            data: [
+                              {
+                                id: liveCommentExtId1,
+                                text: "Is this in stock?",
+                                username: "customer_one",
+                                hidden: false,
+                                replies: {
+                                  data: [
+                                    {
+                                      id: `reply_native_${suffix}`,
+                                      text: "Yes, freshly restocked today!",
+                                      username: "satmi_official",
+                                      timestamp: new Date().toISOString(),
+                                    },
+                                  ],
+                                },
+                              },
+                              {
+                                id: liveCommentExtId2,
+                                text: "Spam link here",
+                                username: "customer_two",
+                                hidden: true,
+                              },
+                            ],
+                          },
+                        },
+                      ],
+                    }),
+                    { status: 200 },
+                  );
+                }
+                return new Response(JSON.stringify({ success: true }), { status: 200 });
+              }) as typeof fetch;
+
+              const okHide = await hideMetaComment("instagram", liveCommentExtId2, true);
+              assert.equal(okHide.ok, true);
+              assert.equal(recordedCalls[0].contentType, "application/x-www-form-urlencoded");
+              assert.equal(recordedCalls[0].body, "hide=true");
+
+              const refusedHide = await hideMetaComment("instagram", "1800000000999", true);
+              assert.equal(refusedHide.ok, false);
+              assert.match(refusedHide.error || "", /success: false/i);
+
+              const deletedHide = await hideMetaComment("instagram", "1800000000404", true);
+              assert.equal(deletedHide.ok, false);
+              assert.equal(deletedHide.notFoundOnPlatform, true);
+
+              // 8b. Run syncMetaSocialComments and verify BOTH existing comments pick up native IG reply & native IG hide
+              const syncResult = await syncMetaSocialComments(0);
+              assert.ok(syncResult.updatedExisting >= 2, `Expected >=2 existing comments updated, got ${syncResult.updatedExisting}`);
+
+              const synced1 = await db
+                .prepare("SELECT moderation_status, reply_status, reply_text, replied_by, ai_reply_draft FROM support_social_comments WHERE id = ?")
+                .bind(liveCommentRowId1)
+                .first<{
+                  moderation_status: string;
+                  reply_status: string;
+                  reply_text: string;
+                  replied_by: string;
+                  ai_reply_draft: string;
+                }>();
+              assert.equal(synced1?.moderation_status, "replied");
+              assert.equal(synced1?.reply_status, "sent");
+              assert.equal(synced1?.reply_text, "Yes, freshly restocked today!");
+              assert.equal(synced1?.replied_by, "native_meta");
+              assert.equal(synced1?.ai_reply_draft, "");
+
+              const synced2 = await db
+                .prepare("SELECT is_hidden, moderation_status, hidden_by FROM support_social_comments WHERE id = ?")
+                .bind(liveCommentRowId2)
+                .first<{ is_hidden: boolean; moderation_status: string; hidden_by: string }>();
+              assert.equal(synced2?.is_hidden, true);
+              assert.equal(synced2?.moderation_status, "hidden_manual");
+              assert.equal(synced2?.hidden_by, "native_meta");
+            });
+          } finally {
+            globalThis.fetch = prevFetch;
+            process.env.SUPPORT_TEST_DRY_RUN = "true";
+            await withRequestDatabase(async () => {
+              const db = await operationsDb();
+              if (existingIgAccount) {
+                await db
+                  .prepare(
+                    `UPDATE support_social_accounts
+                     SET account_id = ?, account_name = ?, username = ?, page_id = ?, encrypted_access_token = ?
+                     WHERE channel = 'instagram'`,
+                  )
+                  .bind(
+                    existingIgAccount.account_id,
+                    existingIgAccount.account_name,
+                    existingIgAccount.username,
+                    existingIgAccount.page_id,
+                    existingIgAccount.encrypted_access_token,
+                  )
+                  .run();
+              } else {
+                await db
+                  .prepare("DELETE FROM support_social_accounts WHERE channel = 'instagram'")
+                  .run();
+              }
+            });
+          }
         } finally {
           await withRequestDatabase(async () => {
             const db = await operationsDb();
